@@ -3,6 +3,7 @@ package scan
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,11 +12,14 @@ import (
 
 type countingSource struct {
 	*gm.Fake
+	mu    sync.Mutex
 	reads map[string]int
 }
 
 func (c *countingSource) Messages(ctx context.Context, conv gm.Conversation, page func([]gm.Message) error) error {
+	c.mu.Lock()
 	c.reads[conv.ID]++
+	c.mu.Unlock()
 	return c.Fake.Messages(ctx, conv, page)
 }
 
@@ -29,7 +33,7 @@ func TestScanIsIncrementalAndPersists(t *testing.T) {
 		{ID: "b1", ConversationID: "b", Time: t0, OnPhone: true, Media: []gm.Media{{ID: "n", MimeType: "image/png", Size: 3e6}}},
 		{ID: "b2", ConversationID: "b", Time: t0.Add(time.Minute), System: true},
 	}
-	src := &countingSource{gm.NewFake(convs, msgs), map[string]int{}}
+	src := &countingSource{Fake: gm.NewFake(convs, msgs), reads: map[string]int{}}
 	path := filepath.Join(t.TempDir(), "inventory.json")
 
 	inv := New()
@@ -79,5 +83,34 @@ func TestInventoryNeverStoresText(t *testing.T) {
 	back, err := Load(path)
 	if err != nil || len(back.Convs["c"].Items) != 1 || !back.Convs["c"].Items[0].HasText {
 		t.Fatalf("round trip failed: %v", err)
+	}
+}
+
+func TestParallelScanMatchesSequential(t *testing.T) {
+	phone, err := gm.DemoPhone("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	totals := func(inv *Inventory) (msgs, items int, bytes int64) {
+		for _, c := range inv.Convs {
+			msgs += c.Messages
+			items += len(c.Items)
+			for _, m := range c.Items {
+				bytes += m.MediaSize()
+			}
+		}
+		return
+	}
+	seq, par := New(), New()
+	if _, err := Run(context.Background(), phone, seq, Options{Workers: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), phone, par, Options{Workers: 8}); err != nil {
+		t.Fatal(err)
+	}
+	m1, i1, b1 := totals(seq)
+	m2, i2, b2 := totals(par)
+	if m1 != m2 || i1 != i2 || b1 != b2 || len(seq.Convs) != len(par.Convs) || !par.Complete() {
+		t.Fatalf("parallel scan differs: %d/%d/%d vs %d/%d/%d", m1, i1, b1, m2, i2, b2)
 	}
 }

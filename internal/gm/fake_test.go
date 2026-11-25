@@ -26,7 +26,7 @@ func TestDemoPhoneShape(t *testing.T) {
 		})
 	}
 	t.Logf("demo phone: %d conversations, %d messages, %d media messages, %.1f GB", len(convs), msgs, media, float64(bytes)/1e9)
-	if len(convs) < 40 || msgs < 100000 || bytes < 50e9 {
+	if len(convs) < 40 || msgs < 100000 || media < 20000 || bytes <= 0 {
 		t.Fatalf("demo phone too small")
 	}
 }

@@ -340,23 +340,31 @@ func OpenURL(url string) error {
 	return exec.Command("xdg-open", url).Start()
 }
 
-func clipboardCommand(write bool) (*exec.Cmd, error) {
+type clipMode int
+
+const (
+	clipRead clipMode = iota
+	clipWrite
+	clipClear
+)
+
+func clipboardCommand(mode clipMode) (*exec.Cmd, error) {
 	switch runtime.GOOS {
 	case "darwin":
-		if write {
-			return exec.Command("pbcopy"), nil
+		if mode == clipRead {
+			return exec.Command("pbpaste"), nil
 		}
-		return exec.Command("pbpaste"), nil
+		return exec.Command("pbcopy"), nil
 	case "windows":
-		if write {
-			return exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value ' '"), nil
-		}
-		return exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"), nil
+		script := map[clipMode]string{clipRead: "Get-Clipboard -Raw", clipWrite: "$input | Set-Clipboard",
+			clipClear: "Set-Clipboard -Value ' '"}[mode]
+		return exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script), nil
 	}
-	tools := [][]string{{"wl-paste", "--no-newline"}, {"xclip", "-selection", "clipboard", "-o"}, {"xsel", "--clipboard", "--output"}}
-	if write {
-		tools = [][]string{{"wl-copy", "--clear"}, {"xclip", "-selection", "clipboard", "-i"}, {"xsel", "--clipboard", "--clear"}}
-	}
+	tools := map[clipMode][][]string{
+		clipRead:  {{"wl-paste", "--no-newline"}, {"xclip", "-selection", "clipboard", "-o"}, {"xsel", "--clipboard", "--output"}},
+		clipWrite: {{"wl-copy"}, {"xclip", "-selection", "clipboard", "-i"}, {"xsel", "--clipboard", "--input"}},
+		clipClear: {{"wl-copy", "--clear"}, {"xclip", "-selection", "clipboard", "-i"}, {"xsel", "--clipboard", "--clear"}},
+	}[mode]
 	for _, t := range tools {
 		if p, err := exec.LookPath(t[0]); err == nil {
 			return exec.Command(p, t[1:]...), nil
@@ -367,7 +375,7 @@ func clipboardCommand(write bool) (*exec.Cmd, error) {
 
 // ReadClipboard returns the clipboard's text.
 func ReadClipboard() (string, error) {
-	cmd, err := clipboardCommand(false)
+	cmd, err := clipboardCommand(clipRead)
 	if err != nil {
 		return "", err
 	}
@@ -375,9 +383,19 @@ func ReadClipboard() (string, error) {
 	return string(out), err
 }
 
+// WriteClipboard puts text on the clipboard.
+func WriteClipboard(text string) error {
+	cmd, err := clipboardCommand(clipWrite)
+	if err != nil {
+		return err
+	}
+	cmd.Stdin = strings.NewReader(text)
+	return cmd.Run()
+}
+
 // ClearClipboard empties the clipboard so a copied sign-in doesn't linger there.
 func ClearClipboard() error {
-	cmd, err := clipboardCommand(true)
+	cmd, err := clipboardCommand(clipClear)
 	if err != nil {
 		return err
 	}

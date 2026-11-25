@@ -219,6 +219,10 @@ func DemoPhone(statePath string) (*Fake, error) {
 			if len(msg.Media) > 0 && !msg.Outgoing && rng.Float64() < 0.03 {
 				msg.OnPhone = false // never downloaded / expired
 			}
+			if len(msg.Media) > 0 && end.Sub(when) > 30*24*time.Hour {
+				// Like the real thing: Google only reports sizes for recent attachments.
+				msg.Media[0].Size = 0
+			}
 			msgs = append(msgs, msg)
 		}
 	}
@@ -266,8 +270,22 @@ func demoMedia(rng *rand.Rand, n int, mime string, rcs bool) Media {
 	}
 	size := math.Exp(math.Log(median) + spread*rng.NormFloat64())
 	size = math.Max(lo, math.Min(hi, size))
+	w, h := int64(0), int64(0)
+	switch mime {
+	case "image/jpeg":
+		w, h = 4032, 3024
+		if !rcs {
+			w, h = 1024, 768
+		}
+		size = float64(w*h) * 0.21 * math.Exp(0.3*rng.NormFloat64())
+	case "video/mp4":
+		w, h = 1920, 1080
+		if !rcs {
+			w, h = 640, 480
+		}
+	}
 	return Media{ID: fmt.Sprintf("media%d", n), Name: fmt.Sprintf("file%d.%s", n, ext), MimeType: mime,
-		Size: int64(size), Key: []byte{1}}
+		Size: int64(size), Key: []byte{1}, Width: w, Height: h}
 }
 
 func joinNames(people []string) string {

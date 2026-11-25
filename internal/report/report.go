@@ -27,7 +27,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
 
-	var messages int
+	var messages, exact, estimated int
 	var onPhone, withText, deletable, notOnPhone tally
 	byType := map[string]*tally{}
 	byYear := map[int]*tally{}
@@ -38,6 +38,13 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 			if !m.OnPhone {
 				notOnPhone.add(size)
 				continue
+			}
+			for _, x := range m.Media {
+				if x.Estimated {
+					estimated++
+				} else {
+					exact++
+				}
 			}
 			onPhone.add(size)
 			if m.HasText {
@@ -64,10 +71,19 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		w("  Note: your phone says Messages is still restoring from a backup; scan again when it's done.")
 	}
 	w("")
+	sz := ui.Size
+	if estimated > 0 {
+		sz = func(n int64) string { return "≈ " + ui.Size(n) }
+	}
 	w("WHERE THE SPACE IS")
-	w("  %-38s %9s   in %s messages", "Photos, videos & files on your phone", ui.Size(onPhone.bytes), ui.Count(onPhone.n))
-	w("  %-38s %9s   %s", "  in photo/video-only messages", ui.Size(deletable.bytes), "msgprune can delete these")
-	w("  %-38s %9s   %s", "  in messages that also have text", ui.Size(withText.bytes), "always kept")
+	w("  %-38s %11s   in %s messages", "Photos, videos & files on your phone", sz(onPhone.bytes), ui.Count(onPhone.n))
+	w("  %-38s %11s   %s", "  in photo/video-only messages", sz(deletable.bytes), "msgprune can delete these")
+	w("  %-38s %11s   %s", "  in messages that also have text", sz(withText.bytes), "always kept")
+	if estimated > 0 {
+		w("  ≈ Google reports sizes only for recent attachments: %s exact, %s estimated from their",
+			ui.Count(exact), ui.Count(estimated))
+		w("    type and dimensions. Counts are exact; video sizes especially are rough.")
+	}
 	if notOnPhone.n > 0 {
 		w("  Plus %s never downloaded or expired, so not using space", ui.Plural(notOnPhone.n, "attachment that was", "attachments that were"))
 	}
@@ -79,7 +95,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		if t == nil {
 			t = &tally{}
 		}
-		w("    %-22s %10s %11s", categoryNames[c], ui.Count(t.n), ui.Size(t.bytes))
+		w("    %-22s %10s %11s", categoryNames[c], ui.Count(t.n), sz(t.bytes))
 	}
 	w("")
 
@@ -98,7 +114,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 				}
 			}
 		}
-		w("    %-22s %10s %11s", bk.label, ui.Count(t.n), ui.Size(t.bytes))
+		w("    %-22s %10s %11s", bk.label, ui.Count(t.n), sz(t.bytes))
 	}
 	w("")
 
@@ -116,7 +132,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		if min == def.MinSize {
 			mark = "   <- default"
 		}
-		w("    --min-size %-8s %9s messages %11s%s", sizeArg(min), ui.Count(len(sel)), ui.Size(total), mark)
+		w("    --min-size %-8s %9s messages %11s%s", sizeArg(min), ui.Count(len(sel)), sz(total), mark)
 	}
 	w("")
 
@@ -124,7 +140,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 	if len(convs) > 0 {
 		shown := min(top, len(convs))
 		w("  Biggest conversations (top %d of %s)", shown, ui.Count(len(convs)))
-		w("    %9s %8s  %s", "size", "messages", "conversation")
+		w("    %11s %8s  %s", "size", "messages", "conversation")
 		for _, c := range convs[:shown] {
 			n := 0
 			for _, m := range c.Items {
@@ -139,7 +155,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 			if c.Folder == "archive" {
 				label += "  [archived]"
 			}
-			w("    %9s %8s  %s", ui.Size(c.MediaOnPhone()), ui.Count(n), truncate(label, 70))
+			w("    %11s %8s  %s", sz(c.MediaOnPhone()), ui.Count(n), truncate(label, 70))
 		}
 		w("")
 	}
@@ -152,14 +168,14 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		sort.Ints(years)
 		w("  %-24s %10s %11s", "By year", "messages", "size")
 		for _, y := range years {
-			w("    %-22d %10s %11s", y, ui.Count(byYear[y].n), ui.Size(byYear[y].bytes))
+			w("    %-22d %10s %11s", y, ui.Count(byYear[y].n), sz(byYear[y].bytes))
 		}
 		w("")
 	}
 
 	w("NEXT")
-	w("  Preview a cleanup (changes nothing):   msgprune prune --min-size 20MB")
-	w("  Only videos, only older than a year:   msgprune prune --types video --older-than 1y")
+	w("  Preview a cleanup (changes nothing):   msgprune prune --types video --older-than 1y")
+	w("  Big photos and videos of any age:      msgprune prune --min-size 20MB")
 	return b.String()
 }
 

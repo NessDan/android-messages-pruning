@@ -28,6 +28,11 @@ type Media struct {
 	Name     string `json:"name,omitempty"`
 	MimeType string `json:"mime,omitempty"`
 	Size     int64  `json:"size"`
+	// Estimated is set when the phone didn't report a size (it only does for recent attachments)
+	// and Size is msgprune's estimate from the type and dimensions.
+	Estimated bool  `json:"est,omitempty"`
+	Width     int64 `json:"w,omitempty"`
+	Height    int64 `json:"h,omitempty"`
 }
 
 // Category is "image", "video", "audio" or "other".
@@ -67,6 +72,16 @@ func (m Message) MediaSize() int64 {
 	return n
 }
 
+// HasEstimate reports whether any attachment size is an estimate.
+func (m Message) HasEstimate() bool {
+	for _, x := range m.Media {
+		if x.Estimated {
+			return true
+		}
+	}
+	return false
+}
+
 // Category of the message: the category of its largest attachment.
 func (m Message) Category() string {
 	best, cat := int64(-1), "other"
@@ -98,4 +113,7 @@ var (
 	ErrUnpaired      = errors.New("your phone ended this pairing (or it expired): run `msgprune pair` again")
 	ErrNoResponse    = errors.New("your phone didn't answer. Check that it's on, unlocked recently, connected to the internet, and that Messages is installed and set up")
 	ErrDeleteRefused = errors.New("the phone said it couldn't delete the message")
+	ErrSignInEnded   = errors.New("Google ended msgprune's sign-in. That usually means it was copied from a " +
+		"browser window that's still in use: browsers refresh their sign-ins, which logs out other copies. " +
+		"Pair again with `msgprune pair`, copying from a private window that you then close (without signing out)")
 )

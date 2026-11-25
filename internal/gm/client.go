@@ -39,6 +39,9 @@ type Notice func(string)
 
 // Client is a Source backed by a real phone.
 type Client struct {
+	// PageSize is how many messages to ask for per request (default 100).
+	PageSize int64
+
 	cli       *libgm.Client
 	auth      *libgm.AuthData
 	path      string
@@ -51,6 +54,7 @@ type Client struct {
 	saidOnce  sync.Map
 	lastClaim atomic.Int64
 	saveLock  sync.Mutex
+	ended     atomic.Bool // Google ended the sign-in; the session file is useless now
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -191,7 +195,8 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	if err := c.cli.FetchConfig(ctx); err != nil {
 		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
 	} else if auth.IsGoogleAccount() && c.cli.Config.GetDeviceInfo().GetEmail() == "" {
-		return nil, errors.New("msgprune's Google sign-in has expired: run `msgprune pair` again")
+		retireSession(sessionPath)
+		return nil, ErrSignInEnded
 	}
 	if err := c.cli.Connect(ctx); err != nil {
 		if isCredentialError(err) {
@@ -266,8 +271,12 @@ func (c *Client) handleEvent(evt any) {
 		} else {
 			c.fail(fmt.Errorf("lost the connection to Google Messages: %w", e.Error))
 		}
-	case *gmproto.RevokePairData, *events.GaiaLoggedOut:
+	case *gmproto.RevokePairData:
+		c.ended.Store(true)
 		c.fail(ErrUnpaired)
+	case *events.GaiaLoggedOut:
+		c.ended.Store(true)
+		c.fail(ErrSignInEnded)
 	case *events.AuthTokenRefreshed:
 		c.save()
 	default:
@@ -334,7 +343,11 @@ func (c *Client) Messages(ctx context.Context, conv Conversation, page func([]Me
 	for {
 		var resp *gmproto.ListMessagesResponse
 		err := c.retry(ctx, "reading "+conv.Name, func(ctx context.Context) (err error) {
-			resp, err = c.cli.FetchMessages(ctx, conv.ID, messagePageSize, cursor)
+			size := c.PageSize
+			if size <= 0 {
+				size = messagePageSize
+			}
+			resp, err = c.cli.FetchMessages(ctx, conv.ID, size, cursor)
 			return err
 		})
 		if err != nil {
@@ -404,9 +417,19 @@ func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, err
 }
 
 func (c *Client) Close() error {
-	c.save()
 	c.cli.Disconnect()
+	if c.ended.Load() {
+		retireSession(c.path)
+		return nil
+	}
+	c.save()
 	return nil
+}
+
+// retireSession moves a session Google no longer accepts out of the way, so `msgprune pair`
+// starts fresh (the old file is kept next to it for troubleshooting).
+func retireSession(path string) {
+	_ = os.Rename(path, path+".ended")
 }
 
 // retry runs one request with a timeout, retrying twice on errors that aren't about credentials.
@@ -433,6 +456,7 @@ func (c *Client) retry(ctx context.Context, what string, fn func(context.Context
 			return err
 		}
 		if isCredentialError(err) {
+			c.ended.Store(true)
 			return ErrUnpaired
 		}
 		c.log.Warn().Err(err).Int("attempt", attempt+1).Str("what", what).Msg("Request failed")
@@ -573,6 +597,8 @@ func convertMessage(m *gmproto.Message, convID string) Message {
 				Name:     mc.GetMediaName(),
 				MimeType: mimeOf(mc),
 				Size:     mc.GetSize(),
+				Width:    mc.GetDimensions().GetWidth(),
+				Height:   mc.GetDimensions().GetHeight(),
 			})
 		}
 	}
@@ -599,4 +625,82 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// MediaDebug is an anonymized description of one attachment, for `msgprune inspect`.
+type MediaDebug struct {
+	Kind     string // sms, mms, rcs
+	Status   int32
+	Mime     string
+	Format   string
+	Size     int64
+	HasID    bool
+	HasKey   bool
+	Width    int64
+	Height   int64
+	Inline   int  // bytes of thumbnail/data sent inline
+	HasThumb bool // a separate thumbnail id
+	HasText  bool // the same message also has text
+	Age      time.Duration
+	NameExt  string
+}
+
+// InspectMedia reads up to pages pages of a conversation and describes its attachments.
+func (c *Client) InspectMedia(ctx context.Context, conv Conversation, pages int) ([]MediaDebug, int, error) {
+	var out []MediaDebug
+	var cursor *gmproto.Cursor
+	total := 0
+	for p := 0; p < pages; p++ {
+		var resp *gmproto.ListMessagesResponse
+		err := c.retry(ctx, "inspecting", func(ctx context.Context) (err error) {
+			resp, err = c.cli.FetchMessages(ctx, conv.ID, messagePageSize, cursor)
+			return err
+		})
+		if err != nil {
+			return out, total, err
+		}
+		for _, m := range resp.GetMessages() {
+			total++
+			conv := convertMessage(m, conv.ID)
+			for _, info := range m.GetMessageInfo() {
+				mc, ok := info.GetData().(*gmproto.MessageInfo_MediaContent)
+				if !ok {
+					continue
+				}
+				x := mc.MediaContent
+				out = append(out, MediaDebug{
+					Kind: conv.Kind, Status: int32(m.GetMessageStatus().GetStatus()), Mime: x.GetMimeType(),
+					Format: x.GetFormat().String(), Size: x.GetSize(), HasID: x.GetMediaID() != "",
+					HasKey: len(x.GetDecryptionKey()) > 0, Width: x.GetDimensions().GetWidth(),
+					Height: x.GetDimensions().GetHeight(), Inline: len(x.GetMediaData()),
+					HasThumb: x.GetThumbnailMediaID() != "", HasText: conv.HasText, Age: time.Since(conv.Time),
+					NameExt: strings.ToLower(filepath.Ext(x.GetMediaName())),
+				})
+			}
+		}
+		if resp.GetCursor() == nil || len(resp.GetMessages()) == 0 {
+			break
+		}
+		cursor = resp.GetCursor()
+	}
+	return out, total, nil
+}
+
+// RecentConversations lists the n most recently active inbox conversations (one request).
+func (c *Client) RecentConversations(ctx context.Context, n int) ([]Conversation, error) {
+	var resp *gmproto.ListConversationsResponse
+	err := c.retry(ctx, "listing conversations", func(ctx context.Context) (err error) {
+		resp, err = c.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{
+			Count: int64(n), Folder: gmproto.ListConversationsRequest_INBOX,
+		})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []Conversation
+	for _, conv := range resp.GetConversations() {
+		out = append(out, convertConversation(conv, "inbox"))
+	}
+	return out, nil
 }

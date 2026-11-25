@@ -179,6 +179,13 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 		title = "PRUNE PLAN"
 	}
 	var total int64
+	sz := ui.Size
+	for _, c := range cands {
+		if c.Msg.HasEstimate() {
+			sz = func(n int64) string { return "≈ " + ui.Size(n) }
+			break
+		}
+	}
 	byType := map[string][2]int64{}
 	byConv := map[*scan.Conv][2]int64{}
 	for _, c := range cands {
@@ -198,13 +205,13 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 		}
 		fmt.Fprintf(w, "  Limited to the %s %d.\n", order, f.Limit)
 	}
-	fmt.Fprintf(w, "  Matches %s: %s\n", ui.Plural(len(cands), "message", "messages"), ui.Size(total))
+	fmt.Fprintf(w, "  Matches %s: %s\n", ui.Plural(len(cands), "message", "messages"), sz(total))
 	if len(cands) == 0 {
 		return
 	}
 	for _, k := range []string{"video", "image", "audio", "other"} {
 		if t, ok := byType[k]; ok {
-			fmt.Fprintf(w, "    %-10s %9s %11s\n", capitalize(typeNames[k][1]), ui.Count(int(t[0])), ui.Size(t[1]))
+			fmt.Fprintf(w, "    %-10s %9s %11s\n", capitalize(typeNames[k][1]), ui.Count(int(t[0])), sz(t[1]))
 		}
 	}
 	type convTotal struct {
@@ -219,7 +226,7 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 	sort.Slice(convs, func(i, j int) bool { return convs[i].size > convs[j].size })
 	fmt.Fprintln(w, "  Conversations most affected:")
 	for _, ct := range convs[:min(8, len(convs))] {
-		fmt.Fprintf(w, "    %9s %8s  %s\n", ui.Size(ct.size), ui.Count(int(ct.n)), truncate(ct.c.Name, 70))
+		fmt.Fprintf(w, "    %11s %8s  %s\n", sz(ct.size), ui.Count(int(ct.n)), truncate(ct.c.Name, 70))
 	}
 	if len(convs) > 8 {
 		fmt.Fprintf(w, "    … and %s more conversations\n", ui.Count(len(convs)-8))
@@ -242,10 +249,17 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 		if c.Msg.Outgoing {
 			dir = "sent"
 		}
-		fmt.Fprintf(w, "    %9s  %-5s  %s  %-8s  %s\n", ui.Size(c.Size), typeNames[c.Msg.Category()][0],
+		size := ui.Size(c.Size)
+		if c.Msg.HasEstimate() {
+			size = "≈ " + size
+		}
+		fmt.Fprintf(w, "    %11s  %-5s  %s  %-8s  %s\n", size, typeNames[c.Msg.Category()][0],
 			c.Msg.Time.Format("2006-01-02"), dir, truncate(c.Conv.Name, 50))
 	}
 	fmt.Fprintln(w, "  Only messages that are just a photo/video/file are deleted. Every message with text stays.")
+	if total > 0 && strings.HasPrefix(sz(1), "≈") {
+		fmt.Fprintln(w, "  ≈ Most sizes are estimates (Google only reports sizes for recent attachments).")
+	}
 	if saveTo != "" {
 		fmt.Fprintf(w, "  A copy of each is downloaded to %s first.\n", ui.Home(saveTo))
 	}

@@ -35,7 +35,7 @@ const usage = `msgprune: free up space in Google Messages by deleting big photos
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
-  msgprune pair              Link to your phone (copy your Google sign-in, tap the matching emoji)
+  msgprune pair              Link to your phone (sign in from a private window, tap the emoji)
   msgprune scan              See what's using the space (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
   msgprune status            Show pairing and the last scan
@@ -168,6 +168,8 @@ func run(args []string) int {
 		err = cmdStatus(rest)
 	case "unpair":
 		err = cmdUnpair(ctx, rest)
+	case "inspect": // hidden: anonymized attachment details for troubleshooting
+		err = cmdInspect(ctx, rest)
 	case "version":
 		fmt.Println("msgprune", version)
 	case "help":
@@ -204,13 +206,12 @@ func newFlags(name, help string) *flag.FlagSet {
 func cmdPair(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("pair", "msgprune pair: link msgprune to your phone through your Google account, the way\n"+
-		"Messages for Web pairs. You copy one request from your own browser (where you're already signed in),\n"+
-		"then tap a matching emoji on your phone.")
+		"Messages for Web pairs. You sign in to Google in a private window of your own browser, copy one\n"+
+		"request from it, then tap a matching emoji on your phone.")
 	c.register(fs)
 	force := fs.Bool("force", false, "pair again even if already paired")
 	window := fs.Bool("window", false, "instead, sign in to Google in a separate temporary browser window msgprune opens")
 	paste := fs.Bool("paste", false, "paste the copied request into the terminal instead of reading it from the clipboard")
-	noOpen := fs.Bool("no-open", false, "don't open the sign-in page in your browser (open it yourself)")
 	qrMode := fs.Bool("qr", false, "use the older QR-code pairing (only if your phone still shows \"QR code scanner\")")
 	png := fs.String("png", "", "with --qr: also save the QR code as a PNG image at this path")
 	if err := fs.Parse(args); err != nil {
@@ -238,7 +239,7 @@ func cmdPair(ctx context.Context, args []string) error {
 	if *window {
 		cookies, err = signInWithWindow(ctx)
 	} else {
-		cookies, err = signInWithOwnBrowser(ctx, *paste, *noOpen)
+		cookies, err = signInWithOwnBrowser(ctx, *paste)
 	}
 	if err != nil {
 		return err
@@ -265,30 +266,33 @@ func cmdPair(ctx context.Context, args []string) error {
 	return nil
 }
 
-// signInWithOwnBrowser has the person copy one request from a normal tab of their own browser,
-// where they're already signed in to Google. Nothing new is signed in to.
-func signInWithOwnBrowser(ctx context.Context, paste, noOpen bool) (map[string]string, error) {
-	fmt.Println("Step 1 of 2: copy your Google sign-in from your own browser")
-	fmt.Println("  1. This page opens in your usual browser. If Google asks you to choose an account,")
-	fmt.Println("     pick the one your phone's Messages uses (no password needed if you're signed in):")
+// signInWithOwnBrowser has the person sign in to Google in a private window of their own browser
+// and copy one request from it. msgprune needs a sign-in nothing else uses: a browser that keeps
+// using the same sign-in refreshes it, which logs msgprune out within minutes.
+func signInWithOwnBrowser(ctx context.Context, paste bool) (map[string]string, error) {
+	onClipboard := signin.WriteClipboard(signin.LoginURL) == nil
+	fmt.Println("Step 1 of 2: copy a Google sign-in from a private window")
+	fmt.Println("  msgprune needs a Google sign-in of its own. If it shares one with a browser window you")
+	fmt.Println("  keep using, the browser refreshes it and msgprune gets logged out within minutes. A private")
+	fmt.Println("  window that you close afterwards gives it one nothing else touches.")
+	fmt.Println()
+	fmt.Println("  1. Open a private window (Safari or Firefox work best: Chrome can lock sign-ins to itself,")
+	fmt.Println("     which stops msgprune using them). Go to this address" + map[bool]string{true: " (it's on your clipboard):", false: ":"}[onClipboard])
 	fmt.Println("       " + signin.LoginURL)
-	fmt.Println("     It ends on a page of plain text from messages.google.com. That's expected.")
-	fmt.Println("  2. On that tab, open the developer tools (Chrome: Cmd-Option-I on a Mac, Ctrl-Shift-I")
-	fmt.Println("     elsewhere), click Network and tick \"Disable cache\". Then, with them still open, reload")
-	fmt.Println("     the page (Cmd-R / Ctrl-R). A request named \"config\" appears.")
-	fmt.Println("  3. Right-click \"config\" > Copy > Copy all as cURL (on Windows: \"Copy all as cURL (bash)\").")
+	fmt.Println("     Sign in with the Google account your phone's Messages uses. It ends on a plain-text page.")
+	fmt.Println("  2. Open the developer tools, click Network, and reload the page so a \"config\" request appears.")
+	fmt.Println("       Safari: Develop > Show Web Inspector (turn on Settings > Advanced > \"Show features for")
+	fmt.Println("               web developers\" first).  Firefox or Chrome: Cmd-Option-I (Ctrl-Shift-I on Windows).")
+	fmt.Println("  3. Right-click \"config\" > Copy as cURL  (Firefox: Copy Value > Copy as cURL;")
+	fmt.Println("     Chrome: Copy > Copy all as cURL; on Windows pick the \"(bash)\" version).")
 	if paste {
-		fmt.Println("  4. Paste it here and press Enter. Nothing is shown while you paste; it holds your sign-in.")
+		fmt.Println("  4. Paste it here and press Enter. Nothing is shown while you paste; it holds a sign-in.")
 	} else {
 		fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
 		fmt.Println("     the clipboard. (If you use a clipboard history app, delete that entry afterwards.)")
 	}
+	fmt.Println("  5. Close the private window. Don't sign out in it first: that would sign msgprune out too.")
 	fmt.Println()
-	if !noOpen {
-		if err := signin.OpenURL(signin.LoginURL); err != nil {
-			fmt.Println("  (Couldn't open your browser; open the link above yourself.)")
-		}
-	}
 	for attempt := 1; ; attempt++ {
 		var text string
 		var err error
@@ -364,17 +368,13 @@ func pairedMessage() {
 func demoPair() {
 	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
 	fmt.Println()
-	fmt.Println("Step 1 of 2: copy your Google sign-in from your own browser")
-	fmt.Println("  1. This page opens in your usual browser. If Google asks you to choose an account,")
-	fmt.Println("     pick the one your phone's Messages uses (no password needed if you're signed in):")
-	fmt.Println("       " + signin.LoginURL)
-	fmt.Println("     It ends on a page of plain text from messages.google.com. That's expected.")
-	fmt.Println("  2. On that tab, open the developer tools (Chrome: Cmd-Option-I on a Mac, Ctrl-Shift-I")
-	fmt.Println("     elsewhere), click Network and tick \"Disable cache\". Then, with them still open, reload")
-	fmt.Println("     the page (Cmd-R / Ctrl-R). A request named \"config\" appears.")
-	fmt.Println("  3. Right-click \"config\" > Copy > Copy all as cURL (on Windows: \"Copy all as cURL (bash)\").")
-	fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
-	fmt.Println("     the clipboard. (If you use a clipboard history app, delete that entry afterwards.)")
+	fmt.Println("Step 1 of 2: copy a Google sign-in from a private window")
+	fmt.Println("  1. Open a private window and go to the address msgprune puts on your clipboard.")
+	fmt.Println("     Sign in with the Google account your phone's Messages uses.")
+	fmt.Println("  2. Open the developer tools, click Network, and reload the page.")
+	fmt.Println("  3. Right-click \"config\" > Copy as cURL.")
+	fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears it.")
+	fmt.Println("  5. Close the private window (without signing out).")
 	fmt.Println()
 	fmt.Println("  Press Enter once it's copied (Ctrl-C to cancel)… ")
 	fmt.Println("  Got it.")
@@ -448,6 +448,8 @@ func cmdScan(ctx context.Context, args []string) error {
 	c.register(fs)
 	refresh := fs.Bool("refresh", false, "re-read every conversation, not just ones with new messages")
 	top := fs.Int("top", 15, "how many conversations to list")
+	workers := fs.Int("workers", 4, "how many conversations to read at the same time")
+	pageSize := fs.Int("page-size", 100, "messages per request (advanced)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -463,7 +465,14 @@ func cmdScan(ctx context.Context, args []string) error {
 		return err
 	}
 	defer src.Close()
-	_, err = scan.Run(ctx, src, inv, scan.Options{Refresh: *refresh, Save: func() error { return inv.Save(invPath) }})
+	if cli, ok := src.(*gm.Client); ok {
+		cli.PageSize = int64(*pageSize)
+	}
+	st, err := scan.Run(ctx, src, inv, scan.Options{Refresh: *refresh, Workers: *workers,
+		Save: func() error { return inv.Save(invPath) }})
+	log.Info().Int("conversations", st.Conversations).Int("reread", st.Reread).Int("reused", st.Reused).
+		Int("messages", st.Messages).Dur("took", st.Duration).Int("workers", *workers).Int("page_size", *pageSize).
+		Msg("Scan finished")
 	if saveErr := inv.Save(invPath); err == nil {
 		err = saveErr
 	}
@@ -605,8 +614,15 @@ func cmdPrune(ctx context.Context, args []string) error {
 	})
 	fmt.Println()
 	if res.Deleted > 0 || res.Failed > 0 {
+		freed := ui.Size(res.Bytes)
+		for _, cd := range cands {
+			if cd.Msg.HasEstimate() {
+				freed = "about " + freed
+				break
+			}
+		}
 		fmt.Printf("Deleted %s (%s). No message with text was touched.\n",
-			ui.Plural(res.Deleted, "message", "messages"), ui.Size(res.Bytes))
+			ui.Plural(res.Deleted, "message", "messages"), freed)
 		if res.Failed > 0 {
 			fmt.Printf("%s couldn't be deleted (details in the journal).\n", ui.Plural(res.Failed, "message", "messages"))
 		}
@@ -691,5 +707,101 @@ func cmdUnpair(ctx context.Context, args []string) error {
 	}
 	fmt.Println("Unpaired. (Your last scan is kept; delete " + ui.Home(c.dir()) + " to remove everything.)")
 	fmt.Println("To also end the Google sign-in msgprune used: Google Account > Security > Your devices.")
+	return nil
+}
+
+// ----- inspect (hidden, for troubleshooting) ------------------------------------------------------
+
+func cmdInspect(ctx context.Context, args []string) error {
+	var c common
+	fs := newFlags("inspect", "msgprune inspect: print anonymized details about attachments in your most recent\n"+
+		"conversations, for troubleshooting. No names, numbers or message text are printed.")
+	c.register(fs)
+	nConvs := fs.Int("conversations", 5, "how many recent conversations")
+	pages := fs.Int("pages", 3, "pages of 100 messages to read from each")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	log, closeLog := c.logger()
+	defer closeLog()
+	src, _, err := c.open(ctx, log)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	cli, ok := src.(*gm.Client)
+	if !ok {
+		return errors.New("inspect needs a real phone")
+	}
+	convs, err := cli.RecentConversations(ctx, *nConvs)
+	if err != nil {
+		return err
+	}
+	type agg struct {
+		n, sized int
+		bytes    int64
+	}
+	byKind := map[string]*agg{}
+	var all []gm.MediaDebug
+	totalMsgs := 0
+	for i, conv := range convs {
+		start := time.Now()
+		items, n, err := cli.InspectMedia(ctx, conv, *pages)
+		fmt.Printf("conversation #%d: %d messages, %d attachments (%.1fs)\n", i+1, n, len(items), time.Since(start).Seconds())
+		if err != nil {
+			fmt.Printf("  error: %v\n", err)
+		}
+		totalMsgs += n
+		all = append(all, items...)
+	}
+	for _, m := range all {
+		k := m.Kind + " " + strings.SplitN(m.Mime+"/", "/", 2)[0]
+		if byKind[k] == nil {
+			byKind[k] = &agg{}
+		}
+		byKind[k].n++
+		if m.Size > 0 {
+			byKind[k].sized++
+			byKind[k].bytes += m.Size
+		}
+	}
+	fmt.Printf("\n%d messages, %d attachments\n", totalMsgs, len(all))
+	fmt.Printf("%-16s %6s %8s %10s\n", "kind/type", "count", "w/ size", "known size")
+	for k, a := range byKind {
+		fmt.Printf("%-16s %6d %8d %10s\n", k, a.n, a.sized, ui.Size(a.bytes))
+	}
+	var ages [4]struct{ n, sized int }
+	for _, m := range all {
+		b := 3
+		switch d := m.Age.Hours() / 24; {
+		case d < 2:
+			b = 0
+		case d < 30:
+			b = 1
+		case d < 365:
+			b = 2
+		}
+		ages[b].n++
+		if m.Size > 0 {
+			ages[b].sized++
+		}
+	}
+	for i, label := range []string{"< 2 days", "2-30 days", "1-12 months", "older"} {
+		fmt.Printf("  age %-12s %5d attachments, %5d with a size\n", label, ages[i].n, ages[i].sized)
+	}
+	fmt.Println("\nsample (kind status mime format size WxH inline id key thumb text age ext):")
+	shown := 0
+	for i, m := range all {
+		if shown >= 30 {
+			break
+		}
+		if i >= 8 && m.Age < 30*24*time.Hour { // a few recent ones, then older ones
+			continue
+		}
+		shown++
+		fmt.Printf("  %-4s %3d %-12s %-14s %9s %5dx%-5d %7d %-5v %-5v %-5v %-5v %5dd %s\n", m.Kind, m.Status, m.Mime,
+			m.Format, ui.Size(m.Size), m.Width, m.Height, m.Inline, m.HasID, m.HasKey, m.HasThumb, m.HasText,
+			int(m.Age.Hours()/24), m.NameExt)
+	}
 	return nil
 }

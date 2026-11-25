@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/NessDan/android-messages-pruning/internal/gm"
@@ -131,7 +132,8 @@ func (c *Conv) RemoveItem(id string) {
 // Options controls a scan.
 type Options struct {
 	Refresh bool         // re-read every conversation, even unchanged ones
-	Save    func() error // called after each conversation so an interrupted scan resumes
+	Save    func() error // called every few seconds and at the end, so an interrupted scan resumes
+	Workers int          // conversations read at the same time (default 1)
 }
 
 // Stats summarizes one scan run.
@@ -140,6 +142,8 @@ type Stats struct {
 	Reread        int
 	Reused        int
 	Messages      int
+	Exact         int // attachments whose size the phone reported
+	Estimated     int // attachments whose size msgprune estimated
 	Duration      time.Duration
 }
 
@@ -177,16 +181,90 @@ func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stat
 			}
 		}
 	}
-	for i, conv := range convs {
-		if err := ctx.Err(); err != nil {
-			progress.Done("")
-			return st, err
-		}
+	// Several conversations are read at once: each request goes to the phone through Google's
+	// relay and back, so most of the time is spent waiting, not working.
+	workers := max(1, opts.Workers)
+	var mu sync.Mutex // guards inv, st, the counters and lastSave
+	done, lastSave := 0, time.Now()
+	show := func() {
+		progress.Update(fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s photos/videos/files (%s)%s",
+			done, len(convs), ui.Count(st.Messages), ui.Count(media), ui.Size(mediaBytes), ui.ETA(start, done, len(convs))))
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan gm.Conversation)
+	var firstErr error
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for conv := range jobs {
+				rec := &Conv{Conversation: conv}
+				err := src.Messages(runCtx, conv, func(page []gm.Message) error {
+					mu.Lock()
+					defer mu.Unlock()
+					for _, m := range page {
+						if m.System {
+							continue
+						}
+						rec.Messages++
+						st.Messages++
+						if len(m.Media) > 0 {
+							rec.Items = append(rec.Items, m)
+							if m.OnPhone {
+								media++
+								mediaBytes += m.MediaSize()
+							}
+						}
+					}
+					show()
+					return nil
+				})
+				mu.Lock()
+				if err != nil {
+					if firstErr == nil && runCtx.Err() == nil {
+						firstErr = fmt.Errorf("while reading %q: %w", conv.Name, err)
+					}
+					// Take back what this unfinished conversation added to the running totals.
+					for _, m := range rec.Items {
+						if m.OnPhone {
+							media--
+							mediaBytes -= m.MediaSize()
+						}
+					}
+					st.Messages -= rec.Messages
+					mu.Unlock()
+					cancel()
+					continue
+				}
+				rec.ScannedAt = time.Now()
+				rec.Complete = true
+				inv.Convs[conv.ID] = rec
+				st.Reread++
+				done++
+				if opts.Save != nil && time.Since(lastSave) > 10*time.Second {
+					if err := opts.Save(); err != nil && firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					lastSave = time.Now()
+				}
+				show()
+				mu.Unlock()
+			}
+		}()
+	}
+feed:
+	for _, conv := range convs {
+		mu.Lock()
 		old := inv.Convs[conv.ID]
 		if old != nil && old.Complete && !opts.Refresh && old.LastTime.Equal(conv.LastTime) {
 			old.Conversation = conv // names may have changed
 			st.Reused++
 			st.Messages += old.Messages
+			done++
+			mu.Unlock()
 			continue
 		}
 		if old != nil && old.Complete {
@@ -197,41 +275,29 @@ func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stat
 				}
 			}
 		}
-		rec := &Conv{Conversation: conv}
-		err := src.Messages(ctx, conv, func(page []gm.Message) error {
-			for _, m := range page {
-				if m.System {
-					continue
-				}
-				rec.Messages++
-				st.Messages++
-				if len(m.Media) > 0 {
-					rec.Items = append(rec.Items, m)
-					if m.OnPhone {
-						media++
-						mediaBytes += m.MediaSize()
-					}
-				}
-			}
-			progress.Update(fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s photos/videos/files (%s)%s",
-				i, len(convs), ui.Count(st.Messages), ui.Count(media), ui.Size(mediaBytes), ui.ETA(start, i, len(convs))))
-			return nil
-		})
-		if err != nil {
-			progress.Done("")
-			return st, fmt.Errorf("while reading %q: %w", conv.Name, err)
-		}
-		rec.ScannedAt = time.Now()
-		rec.Complete = true
-		inv.Convs[conv.ID] = rec
-		st.Reread++
-		if opts.Save != nil {
-			if err := opts.Save(); err != nil {
-				progress.Done("")
-				return st, err
-			}
+		mu.Unlock()
+		select {
+		case jobs <- conv:
+		case <-runCtx.Done():
+			break feed
 		}
 	}
+	close(jobs)
+	wg.Wait()
+	if opts.Save != nil {
+		if err := opts.Save(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		progress.Done("")
+		return st, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		progress.Done("")
+		return st, err
+	}
+	st.Exact, st.Estimated = EstimateSizes(inv)
 	st.Duration = time.Since(start)
 	progress.Done(fmt.Sprintf("Scanned %s conversations · %s messages · %s photos/videos/files (%s)",
 		ui.Count(len(convs)), ui.Count(st.Messages), ui.Count(media), ui.Size(mediaBytes)))
