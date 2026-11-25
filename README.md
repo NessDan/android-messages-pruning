@@ -206,7 +206,8 @@ keeps its files), `--verbose` (debug logs).
     password. `msgprune unpair` removes the pairing and the file.
   - `inventory.json`, the scan: dates, sizes and types only, never message text.
   - `journals/`, a record of every deletion.
-  - `msgprune.log`, debug logs for troubleshooting.
+  - `msgprune.log`, debug logs for troubleshooting: requests, timings and errors (an error can name
+    a conversation), never message text. Look through it before sharing it.
 
 ## Safety
 

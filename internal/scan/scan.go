@@ -53,7 +53,15 @@ type Inventory struct {
 	Version   int              `json:"version"`
 	UpdatedAt time.Time        `json:"updated_at"`
 	Convs     map[string]*Conv `json:"conversations"`
+	// While a scan is unfinished: the conversation list it works from, so running it again
+	// carries on without listing every conversation again.
+	Unfinished bool              `json:"unfinished,omitempty"`
+	List       []gm.Conversation `json:"list,omitempty"`
+	ListedAt   time.Time         `json:"listed_at,omitzero"`
 }
+
+// listLifetime is how long an unfinished scan keeps using its conversation list.
+const listLifetime = time.Hour
 
 func New() *Inventory {
 	return &Inventory{Version: inventoryVersion, Convs: map[string]*Conv{}}
@@ -97,8 +105,11 @@ func (inv *Inventory) Save(path string) error {
 // Empty reports whether nothing has been scanned yet.
 func (inv *Inventory) Empty() bool { return len(inv.Convs) == 0 }
 
-// Complete reports whether every known conversation was fully read.
+// Complete reports whether the last scan finished and every conversation was fully read.
 func (inv *Inventory) Complete() bool {
+	if inv.Unfinished {
+		return false
+	}
 	for _, c := range inv.Convs {
 		if !c.Complete {
 			return false
@@ -161,6 +172,7 @@ type Stats struct {
 	Exact         int // attachments whose size the phone reported
 	Estimated     int // attachments whose size msgprune estimated
 	Duration      time.Duration
+	ListReused    bool // carried on with an unfinished scan's conversation list
 }
 
 // errCaughtUp stops reading a conversation once the messages are ones an earlier scan read.
@@ -210,12 +222,24 @@ type scanner struct {
 // a few seconds of reading.
 func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stats, error) {
 	s := &scanner{src: src, inv: inv, opts: opts, started: time.Now(), lastSave: time.Now(), progress: ui.NewProgress()}
-	s.progress.Update("Listing conversations…")
-	convs, err := src.Conversations(ctx)
-	if err != nil {
-		s.progress.Done("")
-		return Stats{}, err
+	// Listing a few thousand conversations takes minutes on a busy phone, so an unfinished scan
+	// carries on with the list it started from. New conversations are picked up by the next scan.
+	var convs []gm.Conversation
+	reused := inv.Unfinished && !opts.Refresh && len(inv.List) > 0 && time.Since(inv.ListedAt) < listLifetime
+	if reused {
+		convs = inv.List
 	}
+	if convs == nil {
+		s.progress.Update("Listing conversations…")
+		var err error
+		if convs, err = src.Conversations(ctx); err != nil {
+			s.progress.Done("")
+			return Stats{}, err
+		}
+		inv.List, inv.ListedAt = convs, time.Now()
+	}
+	convs = append([]gm.Conversation(nil), convs...)
+	inv.Unfinished = true
 	sort.SliceStable(convs, func(i, j int) bool { return convs[i].LastTime.After(convs[j].LastTime) })
 	live := map[string]bool{}
 	for _, c := range convs {
@@ -226,7 +250,7 @@ func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stat
 			delete(inv.Convs, id)
 		}
 	}
-	st := Stats{Conversations: len(convs)}
+	st := Stats{Conversations: len(convs), ListReused: reused}
 	s.total = len(convs)
 
 	// Several conversations are read at once: each request goes to the phone through Google's
@@ -300,6 +324,13 @@ feed:
 	if err := ctx.Err(); err != nil {
 		s.progress.Done("")
 		return st, err
+	}
+	inv.Unfinished, inv.List, inv.ListedAt = false, nil, time.Time{}
+	if opts.Save != nil {
+		if err := opts.Save(); err != nil {
+			s.progress.Done("")
+			return st, err
+		}
 	}
 	st.Exact, st.Estimated = EstimateSizes(inv)
 	st.Duration = time.Since(s.started)

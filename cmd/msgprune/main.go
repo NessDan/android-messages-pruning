@@ -87,7 +87,7 @@ func (c *common) logger() (zerolog.Logger, func()) {
 	if len(writers) == 0 {
 		return zerolog.Nop(), func() {}
 	}
-	log := zerolog.New(zerolog.MultiLevelWriter(writers...)).With().Timestamp().Logger().Level(zerolog.DebugLevel)
+	log := zerolog.New(redactWriter{zerolog.MultiLevelWriter(writers...)}).With().Timestamp().Logger().Level(zerolog.DebugLevel)
 	return log, func() {
 		if f != nil {
 			f.Close()
@@ -375,15 +375,16 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 		return cookies, err
 	}
 	fmt.Printf("  Signed in again as %s.\n", email)
+	if midRun {
+		return cookies, nil // the scan or prune reconnects right away, which checks the pairing
+	}
 	// Check the phone still knows this pairing.
 	src, _, err := c.open(ctx, log)
 	if err != nil {
 		return cookies, err
 	}
 	src.Close()
-	if !midRun {
-		fmt.Println()
-	}
+	fmt.Println()
 	return cookies, nil
 }
 
@@ -539,7 +540,7 @@ func cmdScan(ctx context.Context, args []string) error {
 		src.Close()
 		log.Info().Int("conversations", st.Conversations).Int("reread", st.Reread).Int("reused", st.Reused).
 			Int("messages", st.Messages).Dur("took", st.Duration).Int("workers", *workers).
-			Int("page_size", *pageSize).Err(err).Msg("Scan pass finished")
+			Int("page_size", *pageSize).Bool("list_reused", st.ListReused).Err(err).Msg("Scan pass finished")
 		if saveErr := inv.Save(invPath); err == nil {
 			err = saveErr
 		}

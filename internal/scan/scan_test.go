@@ -175,6 +175,7 @@ func TestInterruptedScanCarriesOnMidConversation(t *testing.T) {
 		gm.Message{ID: "new3", ConversationID: "big", Time: later.Add(3 * time.Minute), OnPhone: true, HasText: true})
 
 	f.StopAfter, f.Pages = 0, 0
+	inv.ListedAt = time.Now().Add(-2 * listLifetime) // carrying on later: the list is listed again
 	if _, err := Run(context.Background(), f, inv, Options{Workers: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -214,4 +215,29 @@ func TestOlderInventoriesAreReadInFull(t *testing.T) {
 	if p := planFor(conv, old, false); p != reuse {
 		t.Fatalf("an unchanged conversation got plan %d", p)
 	}
+}
+
+func TestUnfinishedScanCarriesOnWithItsConversationList(t *testing.T) {
+	f, _ := longPhone()
+	f.StopAfter = 3
+	inv := New()
+	if _, err := Run(context.Background(), f, inv, Options{Workers: 1}); err == nil {
+		t.Fatal("want the scan to stop")
+	}
+	if inv.Complete() || len(inv.List) != 2 {
+		t.Fatalf("unfinished scan: complete=%v list=%d", inv.Complete(), len(inv.List))
+	}
+	// A message that arrives now is left for the next scan, which lists the conversations again.
+	f.Add(gm.Message{ID: "n", ConversationID: "small", Time: time.Now(), OnPhone: true,
+		Media: []gm.Media{{ID: "n", MimeType: "image/jpeg", Size: 1e6}}})
+	f.StopAfter = 0
+	st, err := Run(context.Background(), f, inv, Options{Workers: 1})
+	if err != nil || !st.ListReused || !inv.Complete() || inv.List != nil || inv.Unfinished {
+		t.Fatalf("carrying on: %+v %v (list %d, unfinished %v)", st, err, len(inv.List), inv.Unfinished)
+	}
+	st, err = Run(context.Background(), f, inv, Options{})
+	if err != nil || st.ListReused || st.Reread != 1 || st.Reused != 1 {
+		t.Fatalf("a new scan should list again and read the new message: %+v %v", st, err)
+	}
+	sameAsFreshScan(t, f, inv)
 }

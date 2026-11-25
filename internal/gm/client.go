@@ -374,17 +374,22 @@ func (c *Client) Messages(ctx context.Context, conv Conversation, from string, p
 	seen := map[string]bool{}
 	for {
 		var resp *gmproto.ListMessagesResponse
+		size := c.PageSize
+		if size <= 0 {
+			size = messagePageSize
+		}
+		var took time.Duration
 		err := c.retry(ctx, "reading "+conv.Name, func(ctx context.Context) (err error) {
-			size := c.PageSize
-			if size <= 0 {
-				size = messagePageSize
-			}
+			began := time.Now()
 			resp, err = c.cli.FetchMessages(ctx, conv.ID, size, cursor)
+			took = time.Since(began)
 			return err
 		})
 		if err != nil {
 			return err
 		}
+		c.log.Debug().Int("got", len(resp.GetMessages())).Int64("asked", size).Int64("total", resp.GetTotalMessages()).
+			Dur("took", took).Msg("Read a page of messages")
 		batch := make([]Message, 0, len(resp.GetMessages()))
 		for _, m := range resp.GetMessages() {
 			if seen[m.GetMessageID()] {
