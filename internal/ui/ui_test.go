@@ -43,3 +43,17 @@ func TestCutoff(t *testing.T) {
 		t.Error(`"6m" is ambiguous (minutes or months) and should be refused`)
 	}
 }
+
+func TestFitKeepsTheStatusLineOnOneRow(t *testing.T) {
+	line := "Scanning 8/2308 conversations · 12,756 messages · 1,598 attachments · 7 min"
+	if got := Fit(line, 200); got != line {
+		t.Fatalf("a line that fits changed: %q", got)
+	}
+	if got := Fit(line, 0); got != line {
+		t.Fatalf("unknown width changed the line: %q", got)
+	}
+	got := Fit(line, 40)
+	if n := len([]rune(got)); n != 39 || got[len(got)-len("…"):] != "…" {
+		t.Fatalf("Fit(40) = %q (%d runes)", got, n)
+	}
+}

@@ -97,8 +97,11 @@ func (m Message) Category() string {
 type Source interface {
 	// Conversations lists every conversation (inbox and archive).
 	Conversations(ctx context.Context) ([]Conversation, error)
-	// Messages pages through a conversation from newest to oldest.
-	Messages(ctx context.Context, conv Conversation, page func([]Message) error) error
+	// Messages pages through a conversation from newest to oldest, starting at from: "" for the
+	// newest message, or a resume point that came with an earlier page. Each page comes with the
+	// resume point just after it ("" once there's nothing left). An error from page stops paging
+	// and is returned as is.
+	Messages(ctx context.Context, conv Conversation, from string, page func(batch []Message, next string) error) error
 	// DeleteMessage deletes one message from the phone.
 	DeleteMessage(ctx context.Context, msg Message) error
 	// StillThere re-reads the phone to see whether a message exists.

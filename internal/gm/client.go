@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,13 @@ const (
 	readyTimeout         = 90 * time.Second
 	rpcTimeout           = 90 * time.Second
 	qrLifetime           = 30 * time.Second
+
+	// Android holds Google Messages back while the phone sits idle with its screen off: requests
+	// that take 3-5 seconds on an awake phone take 20-40 on an idle one. After a few that slow in
+	// a row, msgprune suggests waking the phone (at most every slowNoticeEvery).
+	slowReply       = 20 * time.Second
+	slowRepliesSeen = 3
+	slowNoticeEvery = 10 * time.Minute
 )
 
 // Notice is a message for the person running msgprune (phone offline, battery low, ...).
@@ -54,7 +62,9 @@ type Client struct {
 	saidOnce  sync.Map
 	lastClaim atomic.Int64
 	saveLock  sync.Mutex
-	revoked   atomic.Bool // the phone dropped the pairing: the session file is useless now
+	revoked   atomic.Bool  // the phone dropped the pairing: the session file is useless now
+	slowRun   atomic.Int32 // requests in a row that took longer than slowReply
+	slowSaid  atomic.Int64 // when msgprune last suggested waking the phone (unix seconds)
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -286,6 +296,26 @@ func (c *Client) handleEvent(evt any) {
 	}
 }
 
+// notePace keeps track of how quickly the phone answers and suggests waking it when it keeps
+// answering slowly.
+func (c *Client) notePace(took time.Duration) {
+	if took < slowReply {
+		c.slowRun.Store(0)
+		return
+	}
+	if c.slowRun.Add(1) < slowRepliesSeen {
+		return
+	}
+	now := time.Now().Unix()
+	last := c.slowSaid.Load()
+	if now-last < int64(slowNoticeEvery/time.Second) || !c.slowSaid.CompareAndSwap(last, now) {
+		return
+	}
+	c.log.Info().Dur("took", took).Msg("Phone is answering slowly")
+	c.notice(fmt.Sprintf("Your phone is taking %ds per request. Android holds Messages back while the phone "+
+		"is idle: unlock it, open Google Messages, and leave it on the charger with the screen on.", int(took.Seconds())))
+}
+
 // reclaim makes this computer the active Messages for Web session again (at most once a minute).
 func (c *Client) reclaim() {
 	now := time.Now().Unix()
@@ -339,8 +369,8 @@ func (c *Client) Conversations(ctx context.Context) ([]Conversation, error) {
 	return out, nil
 }
 
-func (c *Client) Messages(ctx context.Context, conv Conversation, page func([]Message) error) error {
-	var cursor *gmproto.Cursor
+func (c *Client) Messages(ctx context.Context, conv Conversation, from string, page func([]Message, string) error) error {
+	cursor := decodeCursor(from)
 	seen := map[string]bool{}
 	for {
 		var resp *gmproto.ListMessagesResponse
@@ -366,15 +396,35 @@ func (c *Client) Messages(ctx context.Context, conv Conversation, page func([]Me
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := page(batch); err != nil {
+		next := resp.GetCursor()
+		if next.GetLastItemID() == "" && next.GetLastItemTimestamp() == 0 {
+			next = nil
+		}
+		if err := page(batch, encodeCursor(next)); err != nil {
 			return err
 		}
-		next := resp.GetCursor()
-		if next == nil || (next.GetLastItemID() == "" && next.GetLastItemTimestamp() == 0) {
+		if next == nil {
 			return nil
 		}
 		cursor = next
 	}
+}
+
+// A resume point is the phone's own paging cursor, written as "timestamp:id".
+func encodeCursor(c *gmproto.Cursor) string {
+	if c == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d:%s", c.GetLastItemTimestamp(), c.GetLastItemID())
+}
+
+func decodeCursor(s string) *gmproto.Cursor {
+	ts, id, ok := strings.Cut(s, ":")
+	n, err := strconv.ParseInt(ts, 10, 64)
+	if !ok || err != nil {
+		return nil
+	}
+	return &gmproto.Cursor{LastItemTimestamp: n, LastItemID: id}
 }
 
 func (c *Client) DeleteMessage(ctx context.Context, msg Message) error {
@@ -509,8 +559,12 @@ func (c *Client) retry(ctx context.Context, what string, fn func(context.Context
 		default:
 		}
 		rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		began := time.Now()
 		err = fn(rctx)
 		cancel()
+		if err == nil {
+			c.notePace(time.Since(began))
+		}
 		if err == nil || ctx.Err() != nil {
 			return err
 		}

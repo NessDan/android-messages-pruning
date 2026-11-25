@@ -14,7 +14,7 @@ func TestDemoPhoneShape(t *testing.T) {
 	var msgs, media int
 	var bytes int64
 	for _, c := range convs {
-		_ = f.Messages(context.Background(), c, func(page []Message) error {
+		_ = f.Messages(context.Background(), c, "", func(page []Message, _ string) error {
 			for _, m := range page {
 				msgs++
 				if len(m.Media) > 0 && m.OnPhone {

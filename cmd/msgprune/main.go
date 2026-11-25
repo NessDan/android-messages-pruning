@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -156,6 +155,10 @@ func run(args []string) int {
 	// SIGHUP too: closing the terminal should still clean up (e.g. the sign-in window's profile).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop() // the first Ctrl-C stops msgprune cleanly; a second one ends it at once
+	}()
 	var err error
 	switch cmd {
 	case "pair":
@@ -319,7 +322,8 @@ func readCopiedSignIn(ctx context.Context, paste bool) (map[string]string, error
 			}
 		} else {
 			fmt.Print("  Press Enter once it's copied (Ctrl-C to cancel)… ")
-			if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			if _, err := ui.ReadLine(ctx); err != nil {
+				fmt.Println()
 				return nil, context.Canceled
 			}
 			text, err = signin.ReadClipboard()
@@ -419,13 +423,12 @@ func pairedMessage() {
 func demoPair() {
 	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
 	fmt.Println()
-	fmt.Println("Step 1 of 2: copy a Google sign-in from a private window")
-	fmt.Println("  1. Open a private window and go to the address msgprune puts on your clipboard.")
-	fmt.Println("     Sign in with the Google account your phone's Messages uses.")
+	fmt.Println("Step 1 of 2: copy a Google sign-in from your browser")
+	fmt.Println("  1. Go to the address msgprune puts on your clipboard and pick the Google account your")
+	fmt.Println("     phone's Messages uses. It ends on a plain-text page.")
 	fmt.Println("  2. Open the developer tools, click Network, and reload the page.")
-	fmt.Println("  3. Right-click \"config\" > Copy as cURL.")
+	fmt.Println("  3. Right-click \"config\" > Copy > Copy all as cURL.")
 	fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears it.")
-	fmt.Println("  5. Close the private window (without signing out).")
 	fmt.Println()
 	fmt.Println("  Press Enter once it's copied (Ctrl-C to cancel)… ")
 	fmt.Println("  Got it.")
@@ -660,7 +663,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 	if !*yes {
 		prompt := fmt.Sprintf("\nType 'delete' to delete %s (%s) from your phone, anything else to cancel: ",
 			ui.Plural(len(cands), "message", "messages"), ui.Size(total))
-		if !ui.Confirm(prompt, "delete") {
+		if !ui.Confirm(ctx, prompt, "delete") {
 			fmt.Println("Cancelled; nothing was deleted.")
 			return nil
 		}

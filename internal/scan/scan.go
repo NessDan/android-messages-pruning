@@ -29,7 +29,23 @@ type Conv struct {
 	Messages  int          `json:"messages"`
 	ScannedAt time.Time    `json:"scanned_at"`
 	Complete  bool         `json:"complete"`
-	Items     []gm.Message `json:"items"` // messages with attachments only
+	Items     []gm.Message `json:"items"` // messages with attachments only, newest first
+	// Newest is the time of the newest message read. When the conversation changes, the next
+	// scan reads only what's newer than this instead of the whole conversation again.
+	Newest time.Time `json:"newest,omitzero"`
+	// Resume is where to carry on reading a conversation that was only partly read.
+	Resume string `json:"resume,omitempty"`
+}
+
+// count adds a message to the conversation's totals (system notices don't count).
+func (c *Conv) count(m gm.Message) {
+	if m.System {
+		return
+	}
+	c.Messages++
+	if len(m.Media) > 0 {
+		c.Items = append(c.Items, m)
+	}
 }
 
 // Inventory is everything a scan learned.
@@ -131,7 +147,7 @@ func (c *Conv) RemoveItem(id string) {
 
 // Options controls a scan.
 type Options struct {
-	Refresh bool         // re-read every conversation, even unchanged ones
+	Refresh bool         // re-read every conversation in full, even unchanged ones
 	Save    func() error // called every few seconds and at the end, so an interrupted scan resumes
 	Workers int          // conversations read at the same time (default 1)
 }
@@ -139,25 +155,67 @@ type Options struct {
 // Stats summarizes one scan run.
 type Stats struct {
 	Conversations int
-	Reread        int
-	Reused        int
+	Reread        int // conversations read (in full, from where an earlier scan stopped, or just the newest messages)
+	Reused        int // conversations unchanged since the last scan
 	Messages      int
 	Exact         int // attachments whose size the phone reported
 	Estimated     int // attachments whose size msgprune estimated
 	Duration      time.Duration
 }
 
-// Run brings inv up to date with the phone.
+// errCaughtUp stops reading a conversation once the messages are ones an earlier scan read.
+var errCaughtUp = errors.New("caught up")
+
+// How a conversation gets brought up to date.
+type plan int
+
+const (
+	reuse  plan = iota // unchanged since the last scan
+	whole              // read every message
+	update             // read what's newer than the last scan, then finish reading if unfinished
+)
+
+func planFor(conv gm.Conversation, old *Conv, refresh bool) plan {
+	switch {
+	case old == nil || refresh:
+		return whole
+	case !old.Complete && old.Resume == "":
+		return whole // stopped before its first page
+	case !old.Complete:
+		return update
+	case old.LastTime.Equal(conv.LastTime):
+		return reuse
+	case old.Newest.IsZero() && old.Messages > 0:
+		return whole // from a msgprune that didn't note the newest message
+	}
+	return update
+}
+
+type scanner struct {
+	src  gm.Source
+	inv  *Inventory
+	opts Options
+
+	mu       sync.Mutex // guards everything below and inv
+	done     int
+	total    int
+	lastSave time.Time
+	lastShow time.Time
+	started  time.Time
+	progress *ui.Progress
+}
+
+// Run brings inv up to date with the phone. Conversations come in most-recent-first order and a
+// partly read conversation is saved with where to carry on, so an interrupted scan loses at most
+// a few seconds of reading.
 func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stats, error) {
-	start := time.Now()
-	progress := ui.NewProgress()
-	progress.Update("Listing conversations…")
+	s := &scanner{src: src, inv: inv, opts: opts, started: time.Now(), lastSave: time.Now(), progress: ui.NewProgress()}
+	s.progress.Update("Listing conversations…")
 	convs, err := src.Conversations(ctx)
 	if err != nil {
-		progress.Done("")
+		s.progress.Done("")
 		return Stats{}, err
 	}
-	// Biggest/most recent first, so an interrupted scan has the useful part done.
 	sort.SliceStable(convs, func(i, j int) bool { return convs[i].LastTime.After(convs[j].LastTime) })
 	live := map[string]bool{}
 	for _, c := range convs {
@@ -169,115 +227,61 @@ func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stat
 		}
 	}
 	st := Stats{Conversations: len(convs)}
-	var media int
-	var mediaBytes int64
-	for _, c := range inv.Convs {
-		if c.Complete {
-			for _, m := range c.Items {
-				if m.OnPhone {
-					media++
-					mediaBytes += m.MediaSize()
-				}
-			}
-		}
-	}
+	s.total = len(convs)
+
 	// Several conversations are read at once: each request goes to the phone through Google's
 	// relay and back, so most of the time is spent waiting, not working.
-	workers := max(1, opts.Workers)
-	var mu sync.Mutex // guards inv, st, the counters and lastSave
-	done, lastSave := 0, time.Now()
-	show := func() {
-		progress.Update(fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s photos/videos/files (%s)%s",
-			done, len(convs), ui.Count(st.Messages), ui.Count(media), ui.Size(mediaBytes), ui.ETA(start, done, len(convs))))
+	type job struct {
+		conv gm.Conversation
+		old  *Conv
+		plan plan
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	jobs := make(chan gm.Conversation)
+	jobs := make(chan job)
 	var firstErr error
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := 0; w < max(1, opts.Workers); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for conv := range jobs {
-				rec := &Conv{Conversation: conv}
-				err := src.Messages(runCtx, conv, func(page []gm.Message) error {
-					mu.Lock()
-					defer mu.Unlock()
-					for _, m := range page {
-						if m.System {
-							continue
-						}
-						rec.Messages++
-						st.Messages++
-						if len(m.Media) > 0 {
-							rec.Items = append(rec.Items, m)
-							if m.OnPhone {
-								media++
-								mediaBytes += m.MediaSize()
-							}
-						}
-					}
-					show()
-					return nil
-				})
-				mu.Lock()
+			for j := range jobs {
+				err := s.read(runCtx, j.conv, j.old, j.plan)
+				s.mu.Lock()
 				if err != nil {
 					if firstErr == nil && runCtx.Err() == nil {
-						firstErr = fmt.Errorf("while reading %q: %w", conv.Name, err)
+						firstErr = fmt.Errorf("while reading %q: %w", j.conv.Name, err)
 					}
-					// Take back what this unfinished conversation added to the running totals.
-					for _, m := range rec.Items {
-						if m.OnPhone {
-							media--
-							mediaBytes -= m.MediaSize()
-						}
-					}
-					st.Messages -= rec.Messages
-					mu.Unlock()
+					s.mu.Unlock()
 					cancel()
 					continue
 				}
-				rec.ScannedAt = time.Now()
-				rec.Complete = true
-				inv.Convs[conv.ID] = rec
 				st.Reread++
-				done++
-				if opts.Save != nil && time.Since(lastSave) > 10*time.Second {
-					if err := opts.Save(); err != nil && firstErr == nil {
-						firstErr = err
-						cancel()
-					}
-					lastSave = time.Now()
+				s.done++
+				if err := s.maybeSave(); err != nil && firstErr == nil {
+					firstErr = err
+					cancel()
 				}
-				show()
-				mu.Unlock()
+				s.show()
+				s.mu.Unlock()
 			}
 		}()
 	}
 feed:
 	for _, conv := range convs {
-		mu.Lock()
+		s.mu.Lock()
 		old := inv.Convs[conv.ID]
-		if old != nil && old.Complete && !opts.Refresh && old.LastTime.Equal(conv.LastTime) {
+		p := planFor(conv, old, opts.Refresh)
+		if p == reuse {
 			old.Conversation = conv // names may have changed
 			st.Reused++
-			st.Messages += old.Messages
-			done++
-			mu.Unlock()
+			s.done++
+			s.mu.Unlock()
 			continue
 		}
-		if old != nil && old.Complete {
-			for _, m := range old.Items {
-				if m.OnPhone {
-					media--
-					mediaBytes -= m.MediaSize()
-				}
-			}
-		}
-		mu.Unlock()
+		s.mu.Unlock()
 		select {
-		case jobs <- conv:
+		case jobs <- job{conv, old, p}:
 		case <-runCtx.Done():
 			break feed
 		}
@@ -290,16 +294,151 @@ feed:
 		}
 	}
 	if firstErr != nil {
-		progress.Done("")
+		s.progress.Done("")
 		return st, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		progress.Done("")
+		s.progress.Done("")
 		return st, err
 	}
 	st.Exact, st.Estimated = EstimateSizes(inv)
-	st.Duration = time.Since(start)
-	progress.Done(fmt.Sprintf("Scanned %s conversations · %s messages · %s photos/videos/files (%s)",
-		ui.Count(len(convs)), ui.Count(st.Messages), ui.Count(media), ui.Size(mediaBytes)))
+	st.Duration = time.Since(s.started)
+	msgs, media := s.totals()
+	st.Messages = msgs
+	var size int64
+	for _, c := range inv.Convs {
+		size += c.MediaOnPhone()
+	}
+	total := ui.Size(size)
+	if st.Estimated > 0 {
+		total = "≈ " + total
+	}
+	s.progress.Done(fmt.Sprintf("Scanned %s conversations · %s messages · %s photos/videos/files (%s) in %s",
+		ui.Count(len(convs)), ui.Count(msgs), ui.Count(media), total, ui.Duration(st.Duration)))
 	return st, nil
+}
+
+// read brings one conversation up to date.
+func (s *scanner) read(ctx context.Context, conv gm.Conversation, old *Conv, p plan) error {
+	rec := &Conv{Conversation: conv}
+	if p == update {
+		rec = old.clone()
+		if !old.LastTime.Equal(conv.LastTime) {
+			if err := s.readNewer(ctx, conv, rec); err != nil {
+				return err // the saved record stays as it was
+			}
+		}
+		rec.Conversation = conv
+	}
+	// From here on progress is visible to Save, so an interruption keeps what was read.
+	s.mu.Lock()
+	s.inv.Convs[conv.ID] = rec
+	s.mu.Unlock()
+	if !rec.Complete {
+		err := s.src.Messages(ctx, conv, rec.Resume, func(batch []gm.Message, next string) error {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if rec.Newest.IsZero() && len(batch) > 0 {
+				rec.Newest = batch[0].Time
+			}
+			for _, m := range batch {
+				rec.count(m)
+			}
+			rec.Resume = next
+			s.show()
+			return s.maybeSave()
+		})
+		if err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	rec.Complete, rec.Resume, rec.ScannedAt = true, "", time.Now()
+	s.mu.Unlock()
+	return nil
+}
+
+// readNewer adds the messages that arrived since rec was read, newest first, stopping at the first
+// one already known. Attachments newer than the phone's newest message were deleted meanwhile.
+func (s *scanner) readNewer(ctx context.Context, conv gm.Conversation, rec *Conv) error {
+	var fresh []gm.Message
+	var newest time.Time
+	seenAny := false
+	err := s.src.Messages(ctx, conv, "", func(batch []gm.Message, _ string) error {
+		for _, m := range batch {
+			if !seenAny {
+				newest, seenAny = m.Time, true
+			}
+			if !m.Time.After(rec.Newest) {
+				return errCaughtUp
+			}
+			fresh = append(fresh, m)
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errCaughtUp) {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := rec.Items[:0]
+	for _, m := range rec.Items {
+		if seenAny && m.Time.After(newest) {
+			rec.Messages-- // deleted on the phone since the last scan
+			continue
+		}
+		kept = append(kept, m)
+	}
+	older := kept
+	rec.Items = nil
+	for _, m := range fresh {
+		rec.count(m)
+	}
+	rec.Items = append(rec.Items, older...)
+	if len(fresh) > 0 {
+		rec.Newest = fresh[0].Time
+	}
+	rec.ScannedAt = time.Now()
+	return nil
+}
+
+func (c *Conv) clone() *Conv {
+	cp := *c
+	cp.Items = append([]gm.Message(nil), c.Items...)
+	return &cp
+}
+
+// maybeSave saves the inventory every 10 seconds or so (call with s.mu held).
+func (s *scanner) maybeSave() error {
+	if s.opts.Save == nil || time.Since(s.lastSave) < 10*time.Second {
+		return nil
+	}
+	s.lastSave = time.Now()
+	return s.opts.Save()
+}
+
+// totals counts messages and attachments on the phone across the inventory (call with s.mu held).
+func (s *scanner) totals() (msgs, media int) {
+	for _, c := range s.inv.Convs {
+		msgs += c.Messages
+		for _, m := range c.Items {
+			if m.OnPhone {
+				media++
+			}
+		}
+	}
+	return msgs, media
+}
+
+// show redraws the progress line (call with s.mu held). Conversations differ wildly in size, so
+// a time estimate based on them would mislead; it shows the time so far instead. Sizes are
+// estimated once the scan is done.
+func (s *scanner) show() {
+	if time.Since(s.lastShow) < 250*time.Millisecond {
+		return
+	}
+	s.lastShow = time.Now()
+	msgs, media := s.totals()
+	s.progress.Update(fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s attachments · %s",
+		s.done, s.total, ui.Count(msgs), ui.Count(media), ui.Duration(time.Since(s.started))))
 }

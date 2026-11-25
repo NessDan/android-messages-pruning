@@ -10,6 +10,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,6 +31,19 @@ type Fake struct {
 	IgnoreDeletes bool // DeleteMessage says yes but the message stays (StillThere keeps finding it)
 	FailAfter     int  // if > 0, every delete after this many fails
 	Deletes       int  // successful DeleteMessage calls
+	Pages         int  // pages of messages served
+	StopAfter     int  // if > 0, asking for more pages than this fails with ErrNoResponse
+}
+
+// Add puts new messages on the phone, as if they had just been sent or received.
+func (f *Fake) Add(msgs ...Message) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range msgs {
+		list := append(f.msgs[m.ConversationID], m)
+		sort.SliceStable(list, func(i, j int) bool { return list[i].Time.After(list[j].Time) })
+		f.msgs[m.ConversationID] = list
+	}
 }
 
 // NewFake builds a phone from explicit data (messages in any order).
@@ -61,7 +76,7 @@ func (f *Fake) Conversations(ctx context.Context) ([]Conversation, error) {
 	return out, nil
 }
 
-func (f *Fake) Messages(ctx context.Context, conv Conversation, page func([]Message) error) error {
+func (f *Fake) Messages(ctx context.Context, conv Conversation, from string, page func([]Message, string) error) error {
 	f.mu.Lock()
 	var live []Message
 	for _, m := range f.msgs[conv.ID] {
@@ -74,16 +89,47 @@ func (f *Fake) Messages(ctx context.Context, conv Conversation, page func([]Mess
 	if size <= 0 {
 		size = 50
 	}
-	for start := 0; start < len(live); start += size {
+	for start := resumeAt(live, from); start < len(live); start += size {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		f.mu.Lock()
+		if f.StopAfter > 0 && f.Pages >= f.StopAfter {
+			f.mu.Unlock()
+			return ErrNoResponse
+		}
+		f.Pages++
+		f.mu.Unlock()
 		end := min(start+size, len(live))
-		if err := page(live[start:end]); err != nil {
+		next := ""
+		if end < len(live) {
+			next = fmt.Sprintf("%d:%s", live[end-1].Time.UnixNano(), live[end-1].ID)
+		}
+		if err := page(live[start:end], next); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// resumeAt finds where a resume point ("unixnano:id" of the last message read) leaves off.
+func resumeAt(live []Message, from string) int {
+	if from == "" {
+		return 0
+	}
+	ts, id, _ := strings.Cut(from, ":")
+	for i, m := range live {
+		if m.ID == id {
+			return i + 1
+		}
+	}
+	n, _ := strconv.ParseInt(ts, 10, 64) // that message is gone: carry on with older ones
+	for i, m := range live {
+		if m.Time.UnixNano() < n {
+			return i
+		}
+	}
+	return len(live)
 }
 
 func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {

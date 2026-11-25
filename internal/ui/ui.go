@@ -4,6 +4,7 @@ package ui
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -110,17 +111,35 @@ func IsTerminal(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
 // Progress is a status line on stderr that redraws in place on a terminal and prints
 // occasionally otherwise.
 type Progress struct {
-	mu      sync.Mutex
-	out     io.Writer
-	tty     bool
-	start   time.Time
-	last    time.Time
-	lastLen int
-	shown   bool
+	mu    sync.Mutex
+	out   io.Writer
+	fd    int
+	tty   bool
+	start time.Time
+	last  time.Time
+	shown bool
 }
 
 func NewProgress() *Progress {
-	return &Progress{out: os.Stderr, tty: IsTerminal(os.Stderr), start: time.Now()}
+	return &Progress{out: os.Stderr, fd: int(os.Stderr.Fd()), tty: IsTerminal(os.Stderr), start: time.Now()}
+}
+
+// Fit shortens line to fit a terminal width columns wide. A redrawn status line that wraps
+// leaves its first half behind on every update, so the terminal fills up with copies.
+func Fit(line string, width int) string {
+	r := []rune(line)
+	if width < 10 || len(r) < width {
+		return line
+	}
+	return string(r[:width-2]) + "…"
+}
+
+func (p *Progress) width() int {
+	w, _, err := term.GetSize(p.fd)
+	if err != nil {
+		return 0
+	}
+	return w
 }
 
 // Update shows line (call as often as you like).
@@ -137,7 +156,7 @@ func (p *Progress) Update(line string) {
 	}
 	p.last, p.shown = now, true
 	if p.tty {
-		fmt.Fprintf(p.out, "\r\033[K%s", line)
+		fmt.Fprintf(p.out, "\r\033[K%s", Fit(line, p.width()))
 	} else {
 		fmt.Fprintln(p.out, line)
 	}
@@ -188,18 +207,38 @@ func Duration(d time.Duration) string {
 }
 
 // Confirm asks the person to type word exactly. Returns false on anything else or no terminal.
-func Confirm(prompt, word string) bool {
+func Confirm(ctx context.Context, prompt, word string) bool {
 	if !IsTerminal(os.Stdin) {
 		fmt.Println("Refusing to continue without a terminal to confirm in; add --yes if you're sure.")
 		return false
 	}
 	fmt.Printf("%s", prompt)
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, err := ReadLine(ctx)
 	if err != nil {
 		fmt.Println()
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(line), word)
+}
+
+// ReadLine reads a line from the keyboard. msgprune catches Ctrl-C to stop cleanly, so a plain
+// read would sit there until Enter; this one gives up as soon as ctx ends.
+func ReadLine(ctx context.Context) (string, error) {
+	type result struct {
+		line string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		got <- result{line, err}
+	}()
+	select {
+	case r := <-got:
+		return r.line, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // Home shortens a path for display: ~ for the home folder.
