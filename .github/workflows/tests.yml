@@ -5,16 +5,39 @@ on:
   pull_request:
 
 jobs:
-  test:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test (against the fake phone)
+        run: go test ./...
+      - name: Try the demo
+        run: |
+          go run ./cmd/msgprune --demo --data-dir ./demo-data scan
+          go run ./cmd/msgprune --demo --data-dir ./demo-data prune --min-size 50MB
+
+  adb-tool:
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-latest, python: "3.13" }
           - { os: macos-latest, python: "3.13" }
-          # the python3 that ships with macOS (3.9), which is what ./msgprune uses on a Mac
+          # the python3 that ships with macOS (3.9), which is what ./msgprune-adb uses on a Mac
           - { os: macos-latest, python: "system" }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: adb
     steps:
       - uses: actions/checkout@v5
       - if: matrix.python != 'system'

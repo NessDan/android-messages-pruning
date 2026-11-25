@@ -1,0 +1,545 @@
+package gm
+
+// The real phone, reached the way Messages for Web reaches it: through Google's relay, using
+// libgm (https://github.com/mautrix/gmessages, AGPL-3.0), an open-source implementation of that
+// protocol. Nothing here talks to the phone directly; the phone has to be online.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/exhttp"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+)
+
+const (
+	conversationPageSize = 100
+	messagePageSize      = 100
+	readyTimeout         = 90 * time.Second
+	rpcTimeout           = 90 * time.Second
+	qrLifetime           = 30 * time.Second
+)
+
+// Notice is a message for the person running msgprune (phone offline, battery low, ...).
+type Notice func(string)
+
+// Client is a Source backed by a real phone.
+type Client struct {
+	cli       *libgm.Client
+	auth      *libgm.AuthData
+	path      string
+	log       zerolog.Logger
+	notice    Notice
+	ready     chan struct{}
+	readyOnce sync.Once
+	fatal     chan error
+	restoring atomic.Bool
+	saidOnce  sync.Map
+	lastClaim atomic.Int64
+	saveLock  sync.Mutex
+}
+
+// Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
+// showQR is called with the code to display (a fresh one every 30 seconds).
+func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
+	auth := libgm.NewAuthData()
+	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
+	paired := make(chan *gmproto.PairedData, 1)
+	callback := func(data *gmproto.PairedData) {
+		select {
+		case paired <- data:
+		default:
+		}
+	}
+	cli.PairCallback.Store(&callback)
+	if err := cli.FetchConfig(ctx); err != nil {
+		return fmt.Errorf("couldn't reach Google Messages (is this computer online?): %w", err)
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer cli.Disconnect()
+	code, err := cli.StartLogin(pollCtx)
+	if err != nil {
+		return fmt.Errorf("couldn't start pairing: %w", err)
+	}
+	showQR(code, 1)
+	timer := time.NewTimer(qrLifetime)
+	defer timer.Stop()
+	for attempt := 1; ; {
+		select {
+		case <-paired:
+			if err := saveAuth(sessionPath, auth); err != nil {
+				return err
+			}
+			// Give the phone a moment to store the pairing before anything reconnects.
+			time.Sleep(3 * time.Second)
+			return nil
+		case <-timer.C:
+			attempt++
+			if attempt > maxAttempts {
+				return errors.New("timed out waiting for the QR code to be scanned; run `msgprune pair` to try again")
+			}
+			if code, err = cli.RefreshPhoneRelay(); err != nil {
+				return fmt.Errorf("couldn't refresh the QR code: %w", err)
+			}
+			showQR(code, attempt)
+			timer.Reset(qrLifetime)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// Unpair ends the pairing on the phone's side and deletes the saved session.
+func Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
+	auth, err := loadAuth(sessionPath)
+	if err != nil {
+		return err
+	}
+	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	unpairErr := cli.Unpair(ctx)
+	if err := os.Remove(sessionPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return unpairErr
+}
+
+// Open connects with a saved session and waits until the phone accepts this computer as the
+// active Messages for Web session.
+func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice Notice) (*Client, error) {
+	auth, err := loadAuth(sessionPath)
+	if err != nil {
+		return nil, err
+	}
+	if notice == nil {
+		notice = func(string) {}
+	}
+	c := &Client{auth: auth, path: sessionPath, log: log, notice: notice,
+		ready: make(chan struct{}), fatal: make(chan error, 4)}
+	c.cli = libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	c.cli.SetEventHandler(c.handleEvent)
+	if err := c.cli.FetchConfig(ctx); err != nil {
+		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
+	}
+	if err := c.cli.Connect(ctx); err != nil {
+		if isCredentialError(err) {
+			return nil, ErrUnpaired
+		}
+		return nil, fmt.Errorf("couldn't connect to Google Messages: %w", err)
+	}
+	timer := time.NewTimer(readyTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.ready:
+	case err := <-c.fatal:
+		c.cli.Disconnect()
+		return nil, err
+	case <-timer.C:
+		c.cli.Disconnect()
+		return nil, ErrNoResponse
+	case <-ctx.Done():
+		c.cli.Disconnect()
+		return nil, ctx.Err()
+	}
+	c.save()
+	return c, nil
+}
+
+// Restoring reports whether the phone said Messages is still restoring from a backup.
+func (c *Client) Restoring() bool { return c.restoring.Load() }
+
+func (c *Client) say(key, msg string) {
+	if key != "" {
+		if _, done := c.saidOnce.LoadOrStore(key, true); done {
+			return
+		}
+	}
+	c.notice(msg)
+}
+
+func (c *Client) fail(err error) {
+	select {
+	case c.fatal <- err:
+	default:
+	}
+}
+
+func (c *Client) handleEvent(evt any) {
+	switch e := evt.(type) {
+	case *gmproto.UserAlertEvent:
+		switch e.GetAlertType() {
+		case gmproto.AlertType_BROWSER_ACTIVE:
+			c.readyOnce.Do(func() { close(c.ready) })
+		case gmproto.AlertType_BROWSER_INACTIVE, gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT,
+			gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
+			c.say("", "Messages for web was opened somewhere else, which pauses msgprune; taking over again. "+
+				"(Close other Messages for web tabs while msgprune runs.)")
+			go c.reclaim()
+		case gmproto.AlertType_BR_MESSAGE_RESTORE_STARTED, gmproto.AlertType_BR_MESSAGE_RESTORING:
+			c.restoring.Store(true)
+			c.say("restore", "Note: your phone says Messages is still restoring messages from a backup, so "+
+				"some history may be missing until it finishes.")
+		case gmproto.AlertType_BR_MESSAGE_RESTORE_COMPLETED:
+			c.restoring.Store(false)
+		case gmproto.AlertType_MOBILE_BATTERY_LOW:
+			c.say("battery", "Your phone's battery is low; plug it in so it keeps answering.")
+		}
+	case *events.PhoneNotResponding:
+		c.say("", "Your phone isn't answering right now. Make sure it's on and online; msgprune keeps waiting.")
+	case *events.PhoneRespondingAgain:
+		c.say("", "Your phone is answering again.")
+	case *events.ListenFatalError:
+		if isCredentialError(e.Error) {
+			c.fail(ErrUnpaired)
+		} else {
+			c.fail(fmt.Errorf("lost the connection to Google Messages: %w", e.Error))
+		}
+	case *gmproto.RevokePairData, *events.GaiaLoggedOut:
+		c.fail(ErrUnpaired)
+	case *events.AuthTokenRefreshed:
+		c.save()
+	default:
+		c.log.Trace().Type("event", evt).Msg("Ignoring event")
+	}
+}
+
+// reclaim makes this computer the active Messages for Web session again (at most once a minute).
+func (c *Client) reclaim() {
+	now := time.Now().Unix()
+	if last := c.lastClaim.Load(); now-last < 60 || !c.lastClaim.CompareAndSwap(last, now) {
+		return
+	}
+	time.Sleep(3 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+	defer cancel()
+	if err := c.cli.SetActiveSession(ctx); err != nil {
+		c.log.Warn().Err(err).Msg("Couldn't take over the active session")
+	}
+}
+
+func (c *Client) Conversations(ctx context.Context) ([]Conversation, error) {
+	seen := map[string]bool{}
+	var out []Conversation
+	folders := []struct {
+		id   gmproto.ListConversationsRequest_Folder
+		name string
+	}{{gmproto.ListConversationsRequest_INBOX, "inbox"}, {gmproto.ListConversationsRequest_ARCHIVE, "archive"}}
+	for _, folder := range folders {
+		var cursor *gmproto.Cursor
+		for page := 0; page < 10_000; page++ {
+			var resp *gmproto.ListConversationsResponse
+			err := c.retry(ctx, "listing conversations", func(ctx context.Context) (err error) {
+				resp, err = c.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{
+					Count: conversationPageSize, Folder: folder.id, Cursor: cursor,
+				})
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+			added := 0
+			for _, conv := range resp.GetConversations() {
+				if seen[conv.GetConversationID()] {
+					continue
+				}
+				seen[conv.GetConversationID()] = true
+				added++
+				out = append(out, convertConversation(conv, folder.name))
+			}
+			next := resp.GetCursor()
+			if added == 0 || next == nil || (next.GetLastItemID() == "" && next.GetLastItemTimestamp() == 0) {
+				break
+			}
+			cursor = next
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) Messages(ctx context.Context, conv Conversation, page func([]Message) error) error {
+	var cursor *gmproto.Cursor
+	seen := map[string]bool{}
+	for {
+		var resp *gmproto.ListMessagesResponse
+		err := c.retry(ctx, "reading "+conv.Name, func(ctx context.Context) (err error) {
+			resp, err = c.cli.FetchMessages(ctx, conv.ID, messagePageSize, cursor)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		batch := make([]Message, 0, len(resp.GetMessages()))
+		for _, m := range resp.GetMessages() {
+			if seen[m.GetMessageID()] {
+				continue
+			}
+			seen[m.GetMessageID()] = true
+			batch = append(batch, convertMessage(m, conv.ID))
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := page(batch); err != nil {
+			return err
+		}
+		next := resp.GetCursor()
+		if next == nil || (next.GetLastItemID() == "" && next.GetLastItemTimestamp() == 0) {
+			return nil
+		}
+		cursor = next
+	}
+}
+
+func (c *Client) DeleteMessage(ctx context.Context, msg Message) error {
+	var resp *gmproto.DeleteMessageResponse
+	err := c.retry(ctx, "deleting a message", func(ctx context.Context) (err error) {
+		resp, err = c.cli.DeleteMessage(ctx, msg.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if !resp.GetSuccess() {
+		return ErrDeleteRefused
+	}
+	return nil
+}
+
+// StillThere asks for the messages at and just before msg's timestamp and looks for msg.
+func (c *Client) StillThere(ctx context.Context, msg Message) (bool, error) {
+	cursor := &gmproto.Cursor{LastItemTimestamp: msg.Time.UnixMilli() + 1}
+	var resp *gmproto.ListMessagesResponse
+	err := c.retry(ctx, "checking a message", func(ctx context.Context) (err error) {
+		resp, err = c.cli.FetchMessages(ctx, msg.ConversationID, 10, cursor)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	for _, m := range resp.GetMessages() {
+		if m.GetMessageID() == msg.ID {
+			return !convertMessage(m, msg.ConversationID).System, nil
+		}
+	}
+	return false, nil
+}
+
+func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
+	if len(m.Key) == 0 {
+		return nil, errors.New("no download key for this attachment")
+	}
+	return c.cli.DownloadMedia(ctx, m.ID, m.Key)
+}
+
+func (c *Client) Close() error {
+	c.save()
+	c.cli.Disconnect()
+	return nil
+}
+
+// retry runs one request with a timeout, retrying twice on errors that aren't about credentials.
+func (c *Client) retry(ctx context.Context, what string, fn func(context.Context) error) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(time.Duration(attempt*attempt) * 3 * time.Second):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		select {
+		case fatal := <-c.fatal:
+			c.fail(fatal) // keep it for the next caller too
+			return fatal
+		default:
+		}
+		rctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		err = fn(rctx)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		if isCredentialError(err) {
+			return ErrUnpaired
+		}
+		c.log.Warn().Err(err).Int("attempt", attempt+1).Str("what", what).Msg("Request failed")
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+func (c *Client) save() {
+	c.saveLock.Lock()
+	defer c.saveLock.Unlock()
+	if err := saveAuth(c.path, c.auth); err != nil {
+		c.log.Err(err).Msg("Couldn't save the session")
+	}
+}
+
+func loadAuth(path string) (*libgm.AuthData, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotPaired
+	} else if err != nil {
+		return nil, err
+	}
+	auth := &libgm.AuthData{}
+	if err := json.Unmarshal(data, auth); err != nil {
+		return nil, fmt.Errorf("the saved session in %s is damaged (%v); run `msgprune pair` again", path, err)
+	}
+	if auth.Browser == nil || auth.TachyonAuthToken == nil {
+		return nil, ErrNotPaired
+	}
+	return auth, nil
+}
+
+func saveAuth(path string, auth *libgm.AuthData) error {
+	data, err := json.Marshal(auth)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func isCredentialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, events.ErrInvalidCredentials) || errors.Is(err, events.ErrRequestedEntityNotFound) {
+		return true
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil {
+		switch httpErr.Resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return true
+		}
+	}
+	return false
+}
+
+func convertConversation(conv *gmproto.Conversation, folder string) Conversation {
+	var visible, hidden []string
+	for _, p := range conv.GetParticipants() {
+		if p.GetIsMe() {
+			continue
+		}
+		name := firstNonEmpty(p.GetFullName(), p.GetFormattedNumber(), p.GetID().GetNumber())
+		if name == "" {
+			continue
+		}
+		if p.GetIsVisible() {
+			visible = append(visible, name)
+		} else {
+			hidden = append(hidden, name)
+		}
+	}
+	members := visible
+	if len(members) == 0 {
+		members = hidden
+	}
+	name := strings.TrimSpace(conv.GetName())
+	if name == "" {
+		name = strings.Join(members, ", ")
+	}
+	if name == "" {
+		name = "Conversation " + conv.GetConversationID()
+	}
+	return Conversation{
+		ID:       conv.GetConversationID(),
+		Name:     name,
+		IsGroup:  conv.GetIsGroupChat() || len(members) > 1,
+		Members:  members,
+		Folder:   folder,
+		LastTime: time.UnixMicro(conv.GetLastMessageTimestamp()),
+	}
+}
+
+func convertMessage(m *gmproto.Message, convID string) Message {
+	status := int32(m.GetMessageStatus().GetStatus())
+	msg := Message{
+		ID:             m.GetMessageID(),
+		ConversationID: firstNonEmpty(m.GetConversationID(), convID),
+		Time:           time.UnixMicro(m.GetTimestamp()),
+		Outgoing:       status >= 1 && status < 100,
+		// Statuses 200+ are tombstones ("X joined", "message deleted", ...), not messages.
+		System: status >= 200,
+		// 101-107: incoming media that was never downloaded, failed, or has expired.
+		OnPhone: !(status >= 101 && status <= 107) && m.GetType() != 3,
+	}
+	switch m.GetType() {
+	case 1:
+		msg.Kind = "sms"
+	case 2, 3:
+		msg.Kind = "mms"
+	case 4:
+		msg.Kind = "rcs"
+	}
+	if strings.TrimSpace(m.GetSubject()) != "" {
+		msg.HasText = true
+	}
+	for _, info := range m.GetMessageInfo() {
+		switch d := info.GetData().(type) {
+		case *gmproto.MessageInfo_MessageContent:
+			if strings.TrimSpace(d.MessageContent.GetContent()) != "" {
+				msg.HasText = true
+			}
+		case *gmproto.MessageInfo_LocationContent:
+			msg.HasText = true
+		case *gmproto.MessageInfo_MediaContent:
+			mc := d.MediaContent
+			msg.Media = append(msg.Media, Media{
+				ID:       mc.GetMediaID(),
+				Key:      mc.GetDecryptionKey(),
+				Name:     mc.GetMediaName(),
+				MimeType: mimeOf(mc),
+				Size:     mc.GetSize(),
+			})
+		}
+	}
+	return msg
+}
+
+func mimeOf(mc *gmproto.MediaContent) string {
+	if mt := strings.TrimSpace(mc.GetMimeType()); mt != "" {
+		return strings.ToLower(mt)
+	}
+	format := mc.GetFormat().String() // e.g. IMAGE_JPEG, VIDEO_MP4, AUDIO_AMR
+	kind, sub, _ := strings.Cut(strings.ToLower(format), "_")
+	switch kind {
+	case "image", "video", "audio":
+		return kind + "/" + strings.ReplaceAll(sub, "_", "-")
+	}
+	return "application/octet-stream"
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

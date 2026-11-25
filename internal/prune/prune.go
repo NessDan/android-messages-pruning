@@ -1,0 +1,516 @@
+// Package prune picks photo/video messages to delete and deletes them carefully.
+//
+// Safety rules, all enforced here:
+//   - Only messages made entirely of attachments are candidates. Anything with text, a subject
+//     or a location is never deleted.
+//   - Attachments that were never downloaded or have expired aren't candidates (deleting them
+//     wouldn't free anything).
+//   - The first deletion is checked by reading the conversation back; if the phone says it
+//     deleted a message that is still there, the run stops. Every 50th deletion is re-checked.
+//   - With --save-to, each attachment is downloaded and its size checked before its message is
+//     deleted; a message whose copy failed is left alone.
+//   - Everything done is written to a journal (JSON lines) as it happens.
+package prune
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/NessDan/android-messages-pruning/internal/gm"
+	"github.com/NessDan/android-messages-pruning/internal/scan"
+	"github.com/NessDan/android-messages-pruning/internal/ui"
+)
+
+// Filters say which messages to delete.
+type Filters struct {
+	MinSize      int64
+	Types        map[string]bool // image, video, audio, other
+	Before       time.Time       // only messages older than this; zero means any age
+	Only, Skip   []string        // conversation names or numbers
+	Limit        int
+	LargestFirst bool
+}
+
+// DefaultFilters: photos and videos of 5 MB or more, any age, any conversation.
+func DefaultFilters() Filters {
+	return Filters{MinSize: 5e6, Types: map[string]bool{"image": true, "video": true}}
+}
+
+// Candidate is one message that would be deleted.
+type Candidate struct {
+	Msg  gm.Message
+	Conv *scan.Conv
+	Size int64
+}
+
+// Select returns the messages matching f: oldest first, or largest first with LargestFirst.
+func Select(inv *scan.Inventory, f Filters) []Candidate {
+	var out []Candidate
+	for _, c := range inv.Convs {
+		if len(f.Only) > 0 && !Matches(c.Conversation, f.Only) {
+			continue
+		}
+		if len(f.Skip) > 0 && Matches(c.Conversation, f.Skip) {
+			continue
+		}
+		for _, m := range c.Items {
+			if m.HasText || !m.OnPhone || len(m.Media) == 0 {
+				continue
+			}
+			size := m.MediaSize()
+			if size <= 0 || size < f.MinSize {
+				continue
+			}
+			if len(f.Types) > 0 && !f.Types[m.Category()] {
+				continue
+			}
+			if !f.Before.IsZero() && !m.Time.Before(f.Before) {
+				continue
+			}
+			out = append(out, Candidate{Msg: m, Conv: c, Size: size})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if f.LargestFirst && a.Size != b.Size {
+			return a.Size > b.Size
+		}
+		if !a.Msg.Time.Equal(b.Msg.Time) {
+			return a.Msg.Time.Before(b.Msg.Time)
+		}
+		return a.Msg.ID < b.Msg.ID
+	})
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out
+}
+
+var nonDigits = regexp.MustCompile(`\D`)
+
+// Matches reports whether a conversation matches any of the names or numbers given.
+func Matches(c gm.Conversation, needles []string) bool {
+	hay := []string{strings.ToLower(c.Name)}
+	var numbers []string
+	for _, m := range c.Members {
+		hay = append(hay, strings.ToLower(m))
+		if d := nonDigits.ReplaceAllString(m, ""); len(d) >= 7 {
+			numbers = append(numbers, lastDigits(d))
+		}
+	}
+	for _, n := range needles {
+		n = strings.ToLower(strings.TrimSpace(n))
+		if n == "" {
+			continue
+		}
+		for _, h := range hay {
+			if strings.Contains(h, n) {
+				return true
+			}
+		}
+		if d := nonDigits.ReplaceAllString(n, ""); len(d) >= 7 {
+			for _, num := range numbers {
+				if num == lastDigits(d) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func lastDigits(d string) string {
+	if len(d) > 10 {
+		return d[len(d)-10:]
+	}
+	return d
+}
+
+var typeNames = map[string][2]string{
+	"image": {"photo", "photos"}, "video": {"video", "videos"}, "audio": {"audio clip", "audio clips"},
+	"other": {"file", "files"},
+}
+
+// DescribeRules is a one-line summary of the filters.
+func DescribeRules(f Filters) string {
+	var kinds []string
+	for _, k := range []string{"image", "video", "audio", "other"} {
+		if len(f.Types) == 0 || f.Types[k] {
+			kinds = append(kinds, typeNames[k][1])
+		}
+	}
+	parts := []string{fmt.Sprintf("%s of %s or more, in messages with no text", strings.Join(kinds, ", "), ui.Size(f.MinSize))}
+	if f.Before.IsZero() {
+		parts = append(parts, "any age")
+	} else {
+		parts = append(parts, "older than "+f.Before.Format("2006-01-02"))
+	}
+	if len(f.Only) > 0 {
+		parts = append(parts, "only conversations matching "+quoteList(f.Only))
+	}
+	if len(f.Skip) > 0 {
+		parts = append(parts, "skipping conversations matching "+quoteList(f.Skip))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func quoteList(items []string) string {
+	q := make([]string, len(items))
+	for i, s := range items {
+		q[i] = fmt.Sprintf("%q", s)
+	}
+	return strings.Join(q, ", ")
+}
+
+// PrintPlan shows what a prune would do.
+func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo string) {
+	title := "PRUNE PREVIEW"
+	if apply {
+		title = "PRUNE PLAN"
+	}
+	var total int64
+	byType := map[string][2]int64{}
+	byConv := map[*scan.Conv][2]int64{}
+	for _, c := range cands {
+		total += c.Size
+		t := byType[c.Msg.Category()]
+		byType[c.Msg.Category()] = [2]int64{t[0] + 1, t[1] + c.Size}
+		v := byConv[c.Conv]
+		byConv[c.Conv] = [2]int64{v[0] + 1, v[1] + c.Size}
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, title)
+	fmt.Fprintf(w, "  Rules: %s\n", DescribeRules(f))
+	if f.Limit > 0 {
+		order := "oldest"
+		if f.LargestFirst {
+			order = "largest"
+		}
+		fmt.Fprintf(w, "  Limited to the %s %d.\n", order, f.Limit)
+	}
+	fmt.Fprintf(w, "  Matches %s: %s\n", ui.Plural(len(cands), "message", "messages"), ui.Size(total))
+	if len(cands) == 0 {
+		return
+	}
+	for _, k := range []string{"video", "image", "audio", "other"} {
+		if t, ok := byType[k]; ok {
+			fmt.Fprintf(w, "    %-10s %9s %11s\n", capitalize(typeNames[k][1]), ui.Count(int(t[0])), ui.Size(t[1]))
+		}
+	}
+	type convTotal struct {
+		c    *scan.Conv
+		n    int64
+		size int64
+	}
+	var convs []convTotal
+	for c, v := range byConv {
+		convs = append(convs, convTotal{c, v[0], v[1]})
+	}
+	sort.Slice(convs, func(i, j int) bool { return convs[i].size > convs[j].size })
+	fmt.Fprintln(w, "  Conversations most affected:")
+	for _, ct := range convs[:min(8, len(convs))] {
+		fmt.Fprintf(w, "    %9s %8s  %s\n", ui.Size(ct.size), ui.Count(int(ct.n)), truncate(ct.c.Name, 70))
+	}
+	if len(convs) > 8 {
+		fmt.Fprintf(w, "    … and %s more conversations\n", ui.Count(len(convs)-8))
+	}
+	first, last := cands[0].Msg.Time, cands[0].Msg.Time
+	for _, c := range cands {
+		if c.Msg.Time.Before(first) {
+			first = c.Msg.Time
+		}
+		if c.Msg.Time.After(last) {
+			last = c.Msg.Time
+		}
+	}
+	fmt.Fprintf(w, "  Message dates: %s to %s\n", first.Format("2006-01-02"), last.Format("2006-01-02"))
+	biggest := append([]Candidate(nil), cands...)
+	sort.Slice(biggest, func(i, j int) bool { return biggest[i].Size > biggest[j].Size })
+	fmt.Fprintln(w, "  Largest:")
+	for _, c := range biggest[:min(5, len(biggest))] {
+		dir := "received"
+		if c.Msg.Outgoing {
+			dir = "sent"
+		}
+		fmt.Fprintf(w, "    %9s  %-5s  %s  %-8s  %s\n", ui.Size(c.Size), typeNames[c.Msg.Category()][0],
+			c.Msg.Time.Format("2006-01-02"), dir, truncate(c.Conv.Name, 50))
+	}
+	fmt.Fprintln(w, "  Only messages that are just a photo/video/file are deleted. Every message with text stays.")
+	if saveTo != "" {
+		fmt.Fprintf(w, "  A copy of each is downloaded to %s first.\n", ui.Home(saveTo))
+	}
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+// Options for Apply.
+type Options struct {
+	Source     gm.Source
+	Inventory  *scan.Inventory
+	SaveInv    func() error
+	JournalDir string
+	SaveTo     string // optional folder for copies
+	Rules      string
+	Out        io.Writer
+}
+
+// Result of Apply.
+type Result struct {
+	Deleted     int
+	Bytes       int64
+	Failed      int
+	Saved       int
+	Journal     string
+	Verified    bool // deletions could be checked by reading back
+	Interrupted bool
+}
+
+// ErrStopped is returned when the run stops early because something looked wrong.
+var ErrStopped = errors.New("stopped")
+
+const verifyEvery = 50
+
+// Apply deletes the candidates, in order.
+func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
+	res := Result{}
+	if err := os.MkdirAll(o.JournalDir, 0o700); err != nil {
+		return res, err
+	}
+	res.Journal = filepath.Join(o.JournalDir, time.Now().Format("20060102-150405")+"-prune.jsonl")
+	jf, err := os.OpenFile(res.Journal, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return res, err
+	}
+	defer jf.Close()
+	journal := func(event string, fields map[string]any) {
+		rec := map[string]any{"t": time.Now().Format(time.RFC3339), "event": event}
+		for k, v := range fields {
+			rec[k] = v
+		}
+		data, _ := json.Marshal(rec)
+		_, _ = jf.Write(append(data, '\n'))
+	}
+	var totalBytes int64
+	for _, c := range cands {
+		totalBytes += c.Size
+	}
+	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "bytes": totalBytes, "save_to": o.SaveTo})
+	defer func() {
+		journal("run_end", map[string]any{"deleted": res.Deleted, "bytes": res.Bytes, "failed": res.Failed,
+			"saved": res.Saved, "interrupted": res.Interrupted})
+		if o.SaveInv != nil {
+			_ = o.SaveInv()
+		}
+	}()
+
+	progress := ui.NewProgress()
+	start := time.Now()
+	consecutiveFailures := 0
+	canVerify := false
+	for i, c := range cands {
+		if ctx.Err() != nil {
+			res.Interrupted = true
+			break
+		}
+		progress.Update(fmt.Sprintf("Deleting %s/%s · %s freed%s", ui.Count(i), ui.Count(len(cands)),
+			ui.Size(res.Bytes), ui.ETA(start, i, len(cands))))
+		info := map[string]any{"message": c.Msg.ID, "conversation": c.Conv.Name,
+			"time": c.Msg.Time.Format(time.RFC3339), "size": c.Size, "type": c.Msg.Category()}
+
+		if o.SaveTo != "" {
+			files, err := saveCopies(ctx, o.Source, c, o.SaveTo)
+			if err != nil {
+				if ctx.Err() != nil {
+					res.Interrupted = true
+					break
+				}
+				res.Failed++
+				journal("save_failed", merge(info, map[string]any{"error": err.Error()}))
+				continue
+			}
+			res.Saved += len(files)
+			journal("saved", merge(info, map[string]any{"files": files}))
+		}
+
+		check := i == 0 || (canVerify && i%verifyEvery == 0)
+		if check {
+			present, err := o.Source.StillThere(ctx, c.Msg)
+			switch {
+			case err != nil:
+				journal("verify_unavailable", merge(info, map[string]any{"error": err.Error()}))
+			case !present && i == 0:
+				// The read-back can't see this message, so it can't prove anything later either.
+				journal("verify_unavailable", merge(info, map[string]any{"error": "message not visible by read-back"}))
+			case present && i == 0:
+				canVerify = true
+			}
+		}
+
+		if err := o.Source.DeleteMessage(ctx, c.Msg); err != nil {
+			if ctx.Err() != nil {
+				res.Interrupted = true
+				break
+			}
+			res.Failed++
+			consecutiveFailures++
+			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
+			if i == 0 {
+				progress.Done("")
+				return res, fmt.Errorf("%w: the first deletion failed (%v), so nothing else was touched", ErrStopped, err)
+			}
+			if consecutiveFailures >= 5 {
+				progress.Done("")
+				return res, fmt.Errorf("%w: 5 deletions in a row failed (last: %v); run the same command again later", ErrStopped, err)
+			}
+			continue
+		}
+		consecutiveFailures = 0
+
+		if check && canVerify {
+			gone := false
+			for attempt := 0; attempt < 3 && !gone; attempt++ {
+				if attempt > 0 {
+					time.Sleep(2 * time.Second)
+				}
+				still, err := o.Source.StillThere(ctx, c.Msg)
+				gone = err == nil && !still
+			}
+			if !gone {
+				progress.Done("")
+				journal("verify_failed", info)
+				return res, fmt.Errorf("%w: the phone said it deleted a message from %s (%s) but it's still there, so msgprune stopped",
+					ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name)
+			}
+			res.Verified = true
+		}
+
+		res.Deleted++
+		res.Bytes += c.Size
+		c.Conv.RemoveItem(c.Msg.ID)
+		journal("deleted", info)
+		if o.SaveInv != nil && res.Deleted%25 == 0 {
+			_ = o.SaveInv()
+		}
+	}
+	line := fmt.Sprintf("Deleted %s/%s · %s freed", ui.Count(res.Deleted), ui.Count(len(cands)), ui.Size(res.Bytes))
+	progress.Done(line)
+	return res, nil
+}
+
+func merge(a, b map[string]any) map[string]any {
+	out := make(map[string]any, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+var unsafeName = regexp.MustCompile(`[^\p{L}\p{N} .,()\[\]+\-&'@#_]`)
+
+func safeName(s string, max int) string {
+	s = strings.TrimSpace(unsafeName.ReplaceAllString(s, "_"))
+	s = strings.Trim(s, ".")
+	if r := []rune(s); len(r) > max {
+		s = strings.TrimSpace(string(r[:max]))
+	}
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func extFor(m gm.Media) string {
+	if ext := strings.ToLower(filepath.Ext(m.Name)); len(ext) > 1 && len(ext) <= 6 {
+		return ext
+	}
+	switch m.MimeType {
+	case "image/jpeg":
+		return ".jpg"
+	case "video/mp4":
+		return ".mp4"
+	case "audio/mp4":
+		return ".m4a"
+	}
+	if exts, _ := mime.ExtensionsByType(m.MimeType); len(exts) > 0 {
+		return exts[0]
+	}
+	return ".bin"
+}
+
+// saveCopies downloads every attachment of a message and checks the byte counts.
+func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string) ([]string, error) {
+	dir := filepath.Join(root, safeName(c.Conv.Name, 80))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	dirLabel := "received"
+	if c.Msg.Outgoing {
+		dirLabel = "sent"
+	}
+	var files []string
+	for n, m := range c.Msg.Media {
+		name := fmt.Sprintf("%s_%s_%s", c.Msg.Time.Format("2006-01-02_15-04-05"), dirLabel, safeName(c.Msg.ID, 40))
+		if len(c.Msg.Media) > 1 {
+			name += fmt.Sprintf("_%d", n+1)
+		}
+		path := filepath.Join(dir, name+extFor(m))
+		if st, err := os.Stat(path); err == nil && m.Size > 0 && st.Size() == m.Size {
+			files = append(files, path) // already saved on an earlier run
+			continue
+		}
+		body, err := src.DownloadMedia(ctx, m)
+		if err != nil {
+			return files, fmt.Errorf("downloading: %w", err)
+		}
+		tmp := path + ".partial"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			body.Close()
+			return files, err
+		}
+		written, err := io.Copy(f, body)
+		body.Close()
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && m.Size > 0 && written != m.Size {
+			err = fmt.Errorf("got %d bytes, expected %d", written, m.Size)
+		}
+		if err != nil {
+			os.Remove(tmp)
+			return files, err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			return files, err
+		}
+		_ = os.Chtimes(path, c.Msg.Time, c.Msg.Time)
+		files = append(files, path)
+	}
+	return files, nil
+}

@@ -1,288 +1,238 @@
 # msgprune
 
-**Free up space on your Android phone by removing old photos and videos from your text messages, without losing a single word of the conversations.**
+**Free up space in Google Messages: delete the big photos and videos, keep every text.**
 
 [![Tests](https://github.com/NessDan/android-messages-pruning/actions/workflows/tests.yml/badge.svg)](https://github.com/NessDan/android-messages-pruning/actions/workflows/tests.yml)
-![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
-![macOS | Linux](https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux-lightgrey)
-![No root needed](https://img.shields.io/badge/root-not%20needed-brightgreen)
-[![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/NessDan/android-messages-pruning?label=download)](https://github.com/NessDan/android-messages-pruning/releases/latest)
+![macOS | Linux | Windows](https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
+![No root, no cable](https://img.shields.io/badge/phone%20setup-none-brightgreen)
+[![AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 <p align="center">
-  <img src="docs/images/scan-summary.png" width="820" alt="msgprune scan: shows how much space Google Messages and the SMS/MMS store use, and how many photos, videos, audio clips and files are in MMS messages">
+  <img src="docs/images/scan-summary.png" width="820" alt="msgprune scan: 216 GB of photos, videos and files on the phone, 214 GB of it in photo/video-only messages that msgprune can delete, 1.3 GB in messages with text that are always kept, broken down by type">
 </p>
 
-Years of picture messages can quietly fill a phone. Android has no "delete the old attachments
-but keep my texts" button. **msgprune is that button.** It runs on your computer, talks to the
-phone over a USB cable, shows you exactly where the space goes, and removes the attachments
-you pick. It saves a copy of each one on your computer first.
+Years of photos and videos can quietly grow Google Messages past 100 GB. Android has no
+"delete old media but keep my texts" button, and no other app is allowed to touch Messages'
+storage. **msgprune** is that button. It connects to your phone the same way
+[Messages for Web](https://messages.google.com) does, shows you exactly where the space goes,
+and deletes the photo and video messages you pick. It never deletes a message with text in it.
 
-- 🔍 **See where the space goes:** by conversation, year, file type and size.
-- 🧹 **Remove attachments, keep the text:** choose by size, age, type and conversation.
-- 💾 **Backs up first:** every file is copied to your computer and checked before it leaves the phone.
-- 🛡️ **Careful by default:** it only previews unless you add `--apply`, asks you to type `prune`, and tests the first change before doing more.
-- 📱 **Nothing to install on the phone:** no app, no root. Just USB debugging.
+- 🔍 **See where the space is:** by conversation, year, type and size, for RCS and MMS alike.
+- 🧹 **Delete media, keep words:** only messages that are *just* a photo, video or file are ever deleted.
+- 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Scan a QR code once.
+- 🛡️ **Careful by default:** it previews unless you add `--apply`, asks you to type `delete`, and checks its first deletion before doing more.
+- 💾 **Keep copies if you like:** `--save-to` downloads each file before deleting it.
+- 🎮 **Try it without a phone:** `msgprune --demo scan` runs everything on a made-up phone.
 
 > The screenshots on this page come from msgprune's built-in **demo phone** (made-up names and
-> numbers), so you can see exactly what you'll get before plugging anything in.
+> numbers), so you can see exactly what you'll get before pairing anything.
 
 > [!IMPORTANT]
-> **Early release.** msgprune is tested end to end against a simulated phone, but it hasn't
-> been run on many real phones yet. Start with `--limit 5`, check the result on the phone, and
-> keep a backup. [Reports from real phones](https://github.com/NessDan/android-messages-pruning/issues) are very welcome.
+> **Unofficial and early.** msgprune uses the same protocol as Messages for Web, through
+> [libgm](https://github.com/mautrix/gmessages), an open-source implementation of it. Google
+> doesn't publish that protocol or support third-party clients, so a Messages update could break
+> msgprune until the library catches up. msgprune is tested end to end against a simulated phone,
+> but it's new. Start with `--limit 5` and check the result on your phone. Use it at your own risk.
 
 ## Contents
 
-- [What it can and can't remove](#what-it-can-and-cant-remove)
+- [How it works](#how-it-works)
 - [Install](#install)
 - [Walkthrough](#walkthrough)
-- [Options](#options)
-- [What Google Messages shows afterwards](#what-google-messages-shows-afterwards)
-- [Clearing RCS photos and videos](#clearing-rcs-photos-and-videos)
+- [Prune options](#prune-options)
+- [Good to know](#good-to-know)
 - [Safety](#safety)
 - [FAQ](#faq)
-- [How it works under the hood](#how-it-works-under-the-hood)
+- [Other texting apps: msgprune-adb](#other-texting-apps-msgprune-adb)
 - [Development](#development)
 
-## What it can and can't remove
-
-Your message history lives in **two places** on the phone, and that decides what any tool can do:
+## How it works
 
 <p align="center">
-  <img src="docs/images/how-it-works.png" width="820" alt="How msgprune works: your computer talks to the phone over a USB cable (adb). It can remove MMS photos and videos from Android's SMS/MMS store, copying each one to a backups folder first. It has no access to Google Messages' own storage, where RCS photos and videos live.">
+  <img src="docs/images/how-it-works.png" width="820" alt="How msgprune works: msgprune on your computer talks to Google Messages on your phone through Google's Messages relay, the same path messages.google.com uses after you pair it with a QR code. The phone does the deleting; texts are always kept.">
 </p>
 
-| Message type | What it is | Can msgprune remove its attachments? |
-|---|---|---|
-| **SMS** | Plain texts | Nothing to remove: text only, tiny |
-| **MMS** | Picture/video/group messages sent through your carrier: older chats, and group chats with iPhones before iOS 18 | ✅ **Yes.** The attachment goes, the text stays |
-| **RCS** | "Chat features" in Google Messages: full-quality photos/videos, typing dots, read receipts | ❌ **No.** Only Google Messages can delete these ([here's how](#clearing-rcs-photos-and-videos)) |
+Google Messages keeps photos and videos in storage only Google Messages can open. Messages
+for Web is Google's own way in: after you pair it, it can read your conversations and delete
+messages, and the phone carries out the deletions. msgprune pairs the same way and uses the same
+requests. It reads conversations to measure attachments, and when you say so, it asks the phone to
+delete specific messages.
 
-`./msgprune scan` shows how *your* phone splits between the two, so you know which part of
-this page matters to you.
+In RCS chats every photo or video is its own message, separate from the text around it, so
+deleting them doesn't remove any words. (Older MMS messages can hold a photo *and* a caption in
+one message; msgprune leaves those alone.)
 
 ## Install
 
-You need a Mac or Linux computer with Python 3.9+ (macOS already has it) and a USB cable
-that carries data.
+**Download** the latest build for your computer from the
+[Releases page](https://github.com/NessDan/android-messages-pruning/releases/latest), unpack it,
+and run `msgprune` from a terminal.
 
-**1. Install adb**, Android's USB debugging tool:
+> On a Mac, a downloaded command-line tool is blocked until you allow it. Run
+> `xattr -d com.apple.quarantine ./msgprune` in the folder you unpacked it to.
 
-```bash
-brew install --cask android-platform-tools
-```
-
-(On Debian/Ubuntu: `sudo apt install adb`.)
-
-**2. Download msgprune:**
+**Or build it** (needs [Go](https://go.dev/dl/) 1.27+, e.g. `brew install go`):
 
 ```bash
 git clone https://github.com/NessDan/android-messages-pruning.git
 cd android-messages-pruning
+go build -o msgprune ./cmd/msgprune
 ```
 
-There's nothing else to install: no `pip`, no packages.
-
-**3. Turn on USB debugging** on the phone:
-
-1. **Settings > About phone**: tap **Build number** 7 times until it says you're a developer.
-2. **Settings > System > Developer options**: turn on **USB debugging**.
-3. Plug the phone into your computer, unlock it, and tap **Allow** on *"Allow USB debugging?"*.
+**Or try the demo first**, no phone involved: `./msgprune --demo scan`.
 
 ## Walkthrough
 
-### 1. Check the setup
+### 1. Pair with your phone
 
 ```bash
-./msgprune doctor
+./msgprune pair
 ```
 
-<img src="docs/images/doctor.png" width="760" alt="msgprune doctor: a checklist confirming adb, the phone, the default SMS app and read access to messages and contacts">
+<img src="docs/images/pair.png" width="640" alt="msgprune pair: instructions to open Google Messages, tap your profile picture, then Device pairing, then QR code scanner, and a QR code to scan">
 
-`doctor` only reads. Fix anything marked `FAIL` before going on.
+On your phone: **Google Messages → your profile picture → Device pairing → QR code scanner**.
+A fresh code appears every 30 seconds. msgprune then shows up in that Device pairing list, like a
+browser would.
 
-### 2. See where the space goes
+### 2. See what's using the space
 
 ```bash
 ./msgprune scan
 ```
 
-This is the report at the top of this page. It splits the space between Google Messages' own
-storage and the SMS/MMS store, then breaks the MMS attachments down by type, size,
-conversation and year. It also shows how much each `--min-size` choice would free. The first
-scan measures every attachment, which can take several minutes for tens of thousands of them.
-Later scans are fast.
+This is the report at the top of this page. It's read-only. The first scan reads every
+conversation, which can take a while on a big history (keep the phone online and charging).
+Later scans only re-read conversations with new messages. If a scan is interrupted, run it again
+and it picks up where it left off.
 
 <details>
-<summary><b>Show the full scan report</b></summary>
+<summary><b>Show the full scan report</b> (sizes, biggest conversations, years, what each choice would free)</summary>
 <br>
-<img src="docs/images/scan.png" width="760" alt="The full msgprune scan report, including the biggest conversations and attachments by year">
+<img src="docs/images/scan.png" width="760" alt="The full msgprune scan report: sizes per message, what each --min-size would free, the biggest conversations and totals by year">
 </details>
 
-### 3. Preview a prune (changes nothing)
+### 3. Preview a cleanup (changes nothing)
 
 ```bash
-./msgprune prune --min-size 250KB --older-than 2y
+./msgprune prune --types video --min-size 20MB --older-than 2y
 ```
 
-<img src="docs/images/preview.png" width="760" alt="msgprune prune preview: 7,183 attachments in 5,694 messages, 5.3 GB, listed by type and conversation; nothing has been changed">
+<img src="docs/images/preview.png" width="760" alt="msgprune prune preview: 1,482 video messages over 20 MB older than two years, 105 GB, listed by conversation with the largest ones; nothing has been changed">
 
-Without `--apply`, `prune` only shows what it *would* do.
-
-### 4. Do it, a few at a time first
+### 4. Delete a few first, then the rest
 
 ```bash
-./msgprune prune --min-size 250KB --older-than 2y --apply --limit 5
+./msgprune prune --types video --min-size 20MB --older-than 2y --apply --limit 5
 ```
 
-<img src="docs/images/apply.png" width="760" alt="msgprune prune --apply: asks you to type prune, backs up 6 attachments, removes them, and confirms no text was removed">
+<img src="docs/images/apply.png" width="760" alt="msgprune prune --apply --limit 5: asks you to type delete, deletes 5 video messages (279 MB) and confirms no message with text was touched">
 
-`--limit 5` handles the 5 oldest matching attachments. Look at those messages on the phone
-(the dates are in the output). Then run the same command without `--limit` for the rest. If
-anything interrupts a run, run the same command again and it continues where it stopped.
+Look at those messages on your phone (the dates are listed). Happy? Run the same command
+without `--limit`. If anything interrupts it, run it again and it carries on.
 
-### 5. Your backups
+### 5. Unpair when you're done
 
-Every removed attachment is saved under `backups/`, in one folder per conversation. Files are
-named by the message's date, and each file's date is set to when the message was sent.
-`index.csv` lists them all.
+```bash
+./msgprune unpair
+```
 
-<img src="docs/images/backups.png" width="760" alt="The backups folder: one folder per conversation, files named by date and direction, plus index.csv">
+Or remove it on the phone under **Device pairing**.
 
-## Options
+## Prune options
 
-All of these work in preview mode too.
+`prune` works from your last `scan`. All of these work in preview mode too.
 
 | Option | What it does |
 |---|---|
-| `--min-size 500KB` | Only attachments at least this big. Default `100KB`. Carriers cap MMS at roughly 0.3–3 MB, so 100KB catches nearly every real photo. |
-| `--types image,video` | Which kinds: `image`, `video`, `audio`, `other`. Default: all four. |
+| `--min-size 20MB` | Only messages whose attachments add up to at least this. Default `5MB`. |
+| `--types video` | Which kinds: `image`, `video`, `audio`, `other` (comma-separated). Default `image,video`. |
 | `--older-than 1y` | Only messages older than this: `90d`, `12w`, `6mo`, `2y`, or a date like `2024-01-31`. |
 | `--skip "Mom"` | Leave conversations matching a name or number alone. Can be repeated. |
 | `--only "555-0101"` | Only conversations matching a name or number. Can be repeated. |
-| `--limit 5` | Stop after about this many attachments, oldest first. |
-| `--backup-dir /Volumes/USB/msgs` | Where the copies go. Default `./backups/<phone>`. |
-| `--no-backup` | Don't copy to the computer first. Only if you have another full backup. |
-| `--no-placeholder` | Don't add the `[Photo removed …]` note to pruned messages. |
-| `--device "Pixel 9"` | Which phone, if more than one is plugged in (see `./msgprune devices`). |
+| `--limit 5` | Stop after this many messages. |
+| `--largest-first` | Take the biggest first instead of the oldest first (great with `--limit`). |
+| `--save-to ~/Messages-media` | Download a copy of each attachment before deleting it. |
+| `--apply` | Actually delete. Without it, `prune` only previews. |
+| `--yes` | Don't ask for confirmation. |
 
-Long runs: keep a Mac awake with `caffeinate -i ./msgprune prune …`.
+Options for every command: `--demo` (use the made-up phone), `--data-dir DIR` (where msgprune
+keeps its files), `--verbose` (debug logs).
 
-## What Google Messages shows afterwards
+## Good to know
 
-Every message keeps its text. msgprune also adds a short note to each pruned message, like
-`[Photo removed to save space - 2.3 MB]`.
-
-Google Messages keeps its own copy of your message list and doesn't re-read messages it
-already knows about. So **in the app**, a pruned picture will most likely show up as an empty
-or "couldn't load" tile next to the text, and the note may not appear. The note is stored in
-Android's SMS/MMS store, so it shows up wherever that store is read fresh: backup apps,
-exports, and your next phone.
-
-That's the main reason to start with `--limit 5`: see what your phone does before pruning
-thousands.
-
-## Clearing RCS photos and videos
-
-RCS media lives inside Google Messages' private storage, and Android only lets Google
-Messages itself delete it. If `scan` shows most of your space is in Google Messages' own
-storage, this is the part that matters:
-
-1. **Look for Google's storage manager.** Google has been building a "Manage space" screen
-   into Messages for clearing old media without losing conversations. It was found in beta
-   builds in August 2026. Check **Settings > Apps > Messages > Storage & cache**. If the button
-   says **Manage space** instead of "Clear storage", tap it.
-2. **Delete media, not conversations.** In RCS every photo and video is its own message,
-   separate from the text around it, so deleting them never removes any text.
-   - The search screen in Google Messages has **Images** and **Videos** filters that show media
-     from every conversation. Start with **Videos**: they're the big ones.
-   - Inside a conversation, long-press a photo or video, tap others to select them too, then delete.
-3. **Empty the Trash.** Recent versions of Messages keep deleted items in a Trash folder for
-   30 days, and you only get the space back once it's emptied.
+- **Messages for Web can only be open in one place.** While msgprune runs, an open
+  messages.google.com tab will say it's being used elsewhere; click "Use here" afterwards.
+- **Your phone has to be on and online** while msgprune runs. Wi-Fi and a charger help with big scans.
+- **Trash:** if your version of Messages has a Trash folder, deleted messages may stay there for
+  30 days. Empty it to get the space back sooner.
+- **Settings shows more than the scan.** Settings > Apps > Messages counts Messages' database,
+  caches and anything else it keeps. The scan counts attachments, which is what you can delete.
+- **What msgprune keeps on your computer** (in `~/Library/Application Support/msgprune` on a Mac,
+  `~/.config/msgprune` on Linux, `%AppData%\msgprune` on Windows):
+  - `session.json`, the pairing. Treat it like a password; `msgprune unpair` revokes it.
+  - `inventory.json`, the scan: dates, sizes and types only, never message text.
+  - `journals/`, a record of every deletion.
+  - `msgprune.log`, debug logs for troubleshooting.
 
 ## Safety
 
-msgprune changes things on the phone only when you run `prune --apply` and confirm. Then:
-
-- **Text is never a candidate.** Message text and the MMS layout part are always kept. Drafts,
-  unsent and failed messages are never touched.
-- **Copy first.** Each attachment is copied to your computer and checked (size + SHA-256)
-  before removal. If a copy fails, that attachment stays on the phone.
-- **One item at a time.** Every change names exactly one attachment or message. There are no
-  bulk "delete where…" commands that a mistake could widen.
-- **Tests the first change.** The first message is done on its own and verified. If the phone
-  silently ignored the change (that's how Android refuses), msgprune stops there.
-- **Permission is temporary.** Normally only your default SMS app can change messages.
-  msgprune turns on the adb shell's permission (`WRITE_SMS`) for the length of the run, then
-  puts back whatever was there before, even if you press Ctrl-C.
-- **Journal.** Everything it does is written to `data/<phone>/journals/*.jsonl` as it happens.
-
-**If you're moving to a new phone:** let the transfer copy everything, prune the *new* phone,
-and keep the old phone untouched until you're happy with the result.
+- **Text is never deleted.** Only messages made entirely of attachments are candidates. Anything
+  with text, a subject line or a location stays, and so does media that was never downloaded.
+- **You see it first.** `prune` previews unless you add `--apply`, then asks you to type `delete`.
+- **It checks itself.** The first deletion is confirmed by reading the conversation back, and so
+  is every 50th after that. If the phone ever says "deleted" but the message is still there,
+  msgprune stops. It also stops if the first deletion fails, or five in a row do.
+- **Copies on request.** With `--save-to`, each file is downloaded and its size checked *before*
+  its message is deleted. If a download fails, that message is left alone.
+- **Everything is logged** to a journal as it happens.
 
 ## FAQ
 
-**Do I need to root the phone?** No. It uses USB debugging and Android's built-in `content`
-tool.
+**Is it safe for my Google account?** msgprune does only what Messages for Web does, at a normal
+pace. But Google doesn't officially support third-party clients, so there's always some risk. It's
+the same trade-off as other unofficial Messages clients.
 
-**Will it delete my texts?** No. Only attachments that match your filters are removed. The
-text in the same message stays.
+**Does it work with Samsung Messages or other texting apps?** No, it needs Google Messages. For
+other apps, see [msgprune-adb](#other-texting-apps-msgprune-adb).
 
-**Can I undo it?** The removed files are in `backups/`, listed in `index.csv`, so you can open
-or keep them. Putting them back into the phone isn't automated yet.
+**Can I undo a deletion?** Messages' Trash (if your version has it) keeps deleted items for 30
+days. For a copy that's yours, use `--save-to`.
 
-**Which phones work?** It uses standard Android commands, so it should work on most Android
-phones with USB debugging. It was built for Google Messages on Pixel. Samsung Messages keeps
-RCS chats in its own storage too, so the same MMS-only rule applies.
+**Does anything go to a server?** Only the same traffic Messages for Web sends, between your
+computer, Google's relay and your phone. msgprune has no server of its own and sends nothing anywhere else.
 
-**Windows?** Untested. The Python code should run with `python -m msgprune` (with `src` on
-`PYTHONPATH`) or inside WSL.
+**Does it work on iPhone?** No. This is about Google Messages on Android.
 
-**Where's my data going?** Nowhere. Everything stays between your phone and your computer.
-msgprune never connects to the internet.
+## Other texting apps: msgprune-adb
 
-## How it works under the hood
-
-Everything goes through `adb shell` and Android's own command-line tools:
-
-| Step | Command on the phone |
-|---|---|
-| List conversations, messages, attachments | `content query --uri content://mms-sms/conversations?simple=true`, `content://mms`, `content://mms/part` |
-| Name conversations | `content query --uri content://com.android.contacts/data/phones` |
-| Measure each attachment (on the phone, nothing crosses the cable) | `content read --uri content://mms/part/<id> \| wc -c`, several at a time |
-| Copy an attachment to the computer | `content read --uri content://mms/part/<id>` |
-| Storage numbers per app | `dumpsys diskstats` (Android refreshes it about once a day) |
-| Allow writes for the run, then restore | `appops set com.android.shell WRITE_SMS allow` / previous mode |
-| Add the note | `content insert --uri content://mms/<message>/part --bind ct:s:text/plain --bind text:s:…` |
-| Remove an attachment | `content delete --uri content://mms/part/<id>` |
-
-Every write is checked by reading back, because Android doesn't report refused writes as errors.
+The [`adb/`](adb/README.md) folder has **msgprune-adb**, an earlier tool that works over a USB
+cable with Android's shared SMS/MMS store instead of through Google Messages. It only handles MMS
+attachments, but it doesn't depend on Google Messages, so it's the one to use with other
+texting apps. Its README explains when it applies.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v      # 19 tests, about 30 seconds
+go test ./...                                    # unit + end-to-end tests against the fake phone
+go run ./cmd/msgprune --demo scan                # the demo phone
+python3 docs/screenshots/make_screenshots.py     # regenerate the screenshots (needs Chrome)
 ```
 
-The tests run the real CLI against a **fake phone**: a stand-in `adb` (`tests/fakephone/adb`)
-backed by a SQLite copy of Android's SMS/MMS tables. It behaves like Android where it matters
-for safety. For example, writes are silently ignored until the `WRITE_SMS` app-op is allowed,
-and there are switches to simulate a phone that refuses.
+- `cmd/msgprune`: the command line.
+- `internal/gm`: the connection to Google Messages (through libgm), plus the fake/demo phone.
+- `internal/scan`, `internal/prune`, `internal/report`: reading, deleting and reporting.
 
-Try the whole thing without a phone, using the demo phone from the screenshots:
+Pushing a tag like `v0.2.0` builds release binaries for macOS, Linux and Windows
+(`.github/workflows/release.yml`). Issues and pull requests are welcome. Reports from real phones
+are especially welcome: phone model, Messages version, and what a `--limit 5` run did.
 
-```bash
-python3 tests/fakephone/demo.py /tmp/demo-phone
-export FAKEPHONE_ROOT=/tmp/demo-phone MSGPRUNE_ADB=$PWD/tests/fakephone/adb \
-       FAKEPHONE_MODEL=Pixel_9_Pro FAKEPHONE_SERIAL=DEMO9PRO
-./msgprune scan
-```
+## Credits & license
 
-Regenerate the screenshots (needs Google Chrome): `python3 docs/screenshots/make_screenshots.py`.
+msgprune talks to Google Messages through **libgm**, part of
+[mautrix-gmessages](https://github.com/mautrix/gmessages) by Tulir Asokan and contributors. Thank you!
 
-Issues and pull requests are welcome, especially reports from real phones: model, Android
-version, and what Google Messages showed after a `--limit 5` run.
-
-## License
-
-[MIT](LICENSE). msgprune is an independent project and isn't affiliated with Google.
+Because libgm is AGPL-3.0, msgprune is too ([LICENSE](LICENSE)). The separate
+[msgprune-adb](adb/) tool in `adb/` is MIT. msgprune is an independent project, not affiliated
+with Google.

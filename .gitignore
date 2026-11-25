@@ -1,4 +1,8 @@
-# Your messages metadata and attachment backups: never commit these.
+# Built binaries
+/msgprune
+/dist/
+
+# The adb tool's local data: your messages metadata and attachment backups. Never commit these.
 data/
 backups/
 __pycache__/

@@ -1,4 +1,4 @@
-"""Command line: ./msgprune {devices,doctor,scan,prune}"""
+"""Command line: ./msgprune-adb {devices,doctor,scan,prune}"""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def cmd_devices(args) -> int:
     adb = find_adb(args.adb)
     entries = list_devices(adb)
     if not entries:
-        print("No phones connected. Run `./msgprune doctor` for setup steps.")
+        print("No phones connected. Run `./msgprune-adb doctor` for setup steps.")
         return 1
     for e in entries:
         print(f"{e.serial:<24} {e.state:<13} {e.model}")
@@ -165,7 +165,7 @@ def _cutoff_arg(text: str):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="msgprune",
+        prog="msgprune-adb",
         description="Shrink an Android phone's SMS/MMS history by removing large attachments, "
                     "keeping all the text. Read-only unless you run `prune --apply`.",
     )

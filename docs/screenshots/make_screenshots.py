@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Regenerate the README screenshots from the simulated demo phone.
+"""Regenerate the README screenshots for msgprune from its demo phone.
 
-Runs the real ./msgprune commands against tests/fakephone (sample data, nothing real), turns
-each transcript into a terminal-window image, and saves PNGs to docs/images/.
-Needs Google Chrome or Chromium for rendering.
+Builds ./msgprune, runs real commands with --demo (made-up data, nothing real) under a throwaway
+home folder, turns each transcript into a terminal-window image with headless Chrome, and saves
+PNGs to docs/images/.
 
     python3 docs/screenshots/make_screenshots.py
 """
@@ -22,36 +22,30 @@ import termios
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROJECT = os.path.dirname(os.path.dirname(HERE))
-OUT = os.path.join(PROJECT, "docs", "images")
-sys.path.insert(0, os.path.join(PROJECT, "tests", "fakephone"))
-import demo  # noqa: E402
-
-SERIAL, MODEL = "DEMO9PRO", "Pixel_9_Pro"
-DEMO_DIR = "Pixel-9-Pro-DEMO9PRO"  # what msgprune names this phone's data/backups folders
+REPO = os.path.dirname(os.path.dirname(HERE))
+OUT = os.path.join(REPO, "docs", "images")
 CHROME_CANDIDATES = [
     os.environ.get("CHROME", ""),
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     shutil.which("google-chrome") or "", shutil.which("chromium") or "",
 ]
-
+FILTER = "--types video --min-size 20MB --older-than 2y"
 SHOTS = [
-    ("doctor", "./msgprune doctor", None),
-    ("scan", "./msgprune scan", None),
-    ("preview", "./msgprune prune --min-size 250KB --older-than 2y", None),
-    ("apply", "./msgprune prune --min-size 250KB --older-than 2y --apply --limit 5", "prune\n"),
-    ("backups", "find backups -type f | sort", None),
+    ("pair", "./msgprune --demo pair", None),
+    ("scan", "./msgprune --demo scan", None),
+    ("preview", f"./msgprune --demo prune {FILTER}", None),
+    ("apply", f"./msgprune --demo prune {FILTER} --apply --limit 5", "delete\n"),
 ]
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-PROGRESS = re.compile(r"^(Measuring attachment sizes|Backing up|Pruning): [\d,]+/[\d,]+ \(\d+%\)")
+PROGRESS = re.compile(r"^(Scanning \d|Deleting \d|Listing conversations)")
 
 
 def run(cmd, env, typed=None):
     if typed is None:
-        cp = subprocess.run(["sh", "-c", cmd], cwd=PROJECT, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=1800)
+        cp = subprocess.run(["sh", "-c", cmd], cwd=REPO, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=600)
         return cp.stdout.decode("utf-8", "replace")
     return run_in_terminal(cmd, env, expect="anything else to cancel: ", reply=typed)
 
@@ -64,7 +58,7 @@ def run_in_terminal(cmd, env, expect, reply):
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    proc = subprocess.Popen(["sh", "-c", cmd], cwd=PROJECT, env=env, stdin=slave, stdout=slave,
+    proc = subprocess.Popen(["sh", "-c", cmd], cwd=REPO, env=env, stdin=slave, stdout=slave,
                             stderr=slave, preexec_fn=make_controlling_tty)
     os.close(slave)
     out, sent = b"", False
@@ -73,7 +67,7 @@ def run_in_terminal(cmd, env, expect, reply):
         if ready:
             try:
                 chunk = os.read(master, 65536)
-            except OSError:  # EIO: the program finished and closed the terminal
+            except OSError:
                 break
             if not chunk:
                 break
@@ -93,11 +87,11 @@ def clean(text):
     """Show what a terminal would: carriage returns overwrite, progress lines update in place."""
     lines = []
     for raw in text.replace("\r\n", "\n").split("\n"):
+        raw = raw.replace("\x1b[2J\x1b[H", "")
         segments = [ANSI.sub("", s) for s in raw.split("\r")]
         segments = [s for s in segments if s.strip()] or [""]
-        line = segments[-1].replace("\x04", "").replace("^D\b\b", "").rstrip()
-        m = PROGRESS.match(line)
-        if m and lines and lines[-1].startswith(m.group(1) + ":"):
+        line = segments[-1].rstrip()
+        if PROGRESS.match(line) and lines and PROGRESS.match(lines[-1]):
             lines[-1] = line
         else:
             lines.append(line)
@@ -106,16 +100,17 @@ def clean(text):
     return lines
 
 
-SUBHEADS = ("Attachments by type", "Attachment sizes", "What `msgprune prune` would free",
-            "Biggest conversations", "MMS attachments by year", "Conversations most affected")
+SUBHEADS = ("By type", "By size", "What `msgprune prune` would free", "Biggest conversations", "By year",
+            "Conversations most affected", "Largest:")
 RULES = [  # (pattern, css class); earlier rules win where they overlap
-    (r"\[OK  \]", "ok"), (r"\[FAIL\]", "bad"), (r"\[info\]", "info"),
-    (r"^[A-Z][A-Z/ ]{5,}[A-Z](?=\s|$)", "h"),
-    (r"out of msgprune's reach", "bad"), (r"msgprune can prune these", "good"),
-    (r"<- default", "warn"), (r"^Removed .*", "good"), (r"Nothing has been changed\.", "good"),
-    (r"^STOPPED.*", "bad"), (r"^Type 'prune'.*", "warn"),
+    (r"^[A-Z][A-Z ]{3,}[A-Z](?=\s|$)", "h"),
+    (r"msgprune can delete these", "good"), (r"always kept", "good"), (r"not using space", "dim"),
+    (r"<- default", "warn"), (r"^Deleted \d.*", "good"), (r"Nothing has been changed\.", "good"),
+    (r"Every message with text stays\.", "good"), (r"No message with text was touched\.", "good"),
+    (r"^Type 'delete'.*", "warn"), (r"\(Demo:.*", "dim"),
     (r"\b\d[\d,]*(?:\.\d+)? (?:B|KB|MB|GB|TB)\b", "sz"),
 ]
+QR_CHARS = set("█▀▄ ")
 
 
 def colorize(line):
@@ -153,18 +148,55 @@ html, body { margin: 0; background: transparent; }
 pre { margin: 0; padding: 14px 20px 18px 20px; color: #cdd6f4; white-space: pre;
       font: 13px/19px Menlo, "DejaVu Sans Mono", monospace; }
 .p { color: #a6e3a1; } .cmd { color: #ffffff; font-weight: bold; }
-.ok, .good { color: #a6e3a1; } .bad { color: #f38ba8; } .info { color: #89b4fa; }
+.good { color: #a6e3a1; } .dim { color: #7f849c; }
 .h { color: #89b4fa; font-weight: bold; } .sub { color: #bac2de; font-weight: bold; }
 .sz { color: #fab387; } .warn { color: #f9e2af; }
 """
-CHAR_W, LINE_H = 7.83, 19  # Menlo 13px
+CHAR_W, LINE_H = 7.83, 19
+
+
+def is_qr(line):
+    return bool(line.strip()) and set(line.strip()) <= QR_CHARS and any(c in line for c in "█▀▄")
+
+
+def qr_svg(lines, px=5):
+    """Turn half-block QR text back into crisp pixels: each character is 1 module wide, 2 tall."""
+    rows = []
+    indent = min(len(l) - len(l.lstrip(" ")) for l in lines)
+    for line in lines:
+        top, bottom = [], []
+        for ch in line[indent:]:
+            top.append(ch in "█▀")
+            bottom.append(ch in "█▄")
+        rows += [top, bottom]
+    width = max(len(r) for r in rows)
+    rects = "".join(f'<rect x="{x * px}" y="{y * px}" width="{px}" height="{px}"/>'
+                    for y, r in enumerate(rows) for x, on in enumerate(r) if on)
+    w, h = width * px, len(rows) * px
+    return (f'<svg width="{w}" height="{h}" style="display:block;margin:4px 0 4px {indent * CHAR_W:.0f}px" '
+            f'xmlns="http://www.w3.org/2000/svg"><rect width="{w}" height="{h}" fill="#000"/>'
+            f'<g fill="#fff">{rects}</g></svg>'), h + 8
 
 
 def render(lines, png, chrome, title):
-    body = "\n".join(colorize(line) for line in lines)
-    cols = max(len(line) for line in lines)
+    parts, extra_h, i = [], 0, 0
+    while i < len(lines):
+        if is_qr(lines[i]):
+            j = i
+            while j < len(lines) and is_qr(lines[j]):
+                j += 1
+            svg, h = qr_svg(lines[i:j])
+            parts.append(svg)
+            extra_h += h
+            i = j
+        else:
+            parts.append(colorize(lines[i]) + "\n")
+            i += 1
+    body = "".join(parts)
+    text_lines = [l for l in lines if not is_qr(l)]
+    cols = max(len(line) for line in text_lines)
     width = math.ceil(cols * CHAR_W + 40 + 52 + 4)
-    height = 34 + 14 + 18 + len(lines) * LINE_H + 52 + 2
+    height = 34 + 14 + 18 + len(text_lines) * LINE_H + extra_h + 52 + 2
     page = (f"<!doctype html><meta charset=utf-8><style>{CSS}</style>"
             f'<div class="wrap"><div class="win"><div class="bar">'
             f'<span class="dot" style="background:#ff5f57"></span>'
@@ -178,18 +210,7 @@ def render(lines, png, chrome, title):
         subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars",
                         f"--user-data-dir={os.path.join(tmp, 'profile')}", "--no-first-run",
                         "--force-device-scale-factor=2", "--default-background-color=00000000",
-                        f"--window-size={width},{height}", f"--screenshot={png}",
-                        "file://" + page_path],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-
-
-def render_page(page_path, png, chrome, width, height):
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars",
-                        f"--user-data-dir={os.path.join(tmp, 'profile')}", "--no-first-run",
-                        "--force-device-scale-factor=2", "--default-background-color=00000000",
-                        f"--window-size={width},{height}", f"--screenshot={png}",
-                        "file://" + page_path],
+                        f"--window-size={width},{height}", f"--screenshot={png}", "file://" + page_path],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
 
 
@@ -197,41 +218,32 @@ def main():
     chrome = next((c for c in CHROME_CANDIDATES if c and os.path.exists(c)), None)
     if not chrome:
         sys.exit("Chrome/Chromium not found (set CHROME=/path/to/chrome)")
+    subprocess.run(["go", "build", "-o", "msgprune", "./cmd/msgprune"], cwd=REPO, check=True)
     os.makedirs(OUT, exist_ok=True)
-    render_page(os.path.join(HERE, "how-it-works.html"), os.path.join(OUT, "how-it-works.png"),
-                chrome, 960, 400)
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars",
+                        f"--user-data-dir={os.path.join(tmp, 'profile')}", "--no-first-run",
+                        "--force-device-scale-factor=2", "--default-background-color=00000000",
+                        "--window-size=960,330", f"--screenshot={os.path.join(OUT, 'how-it-works.png')}",
+                        "file://" + os.path.join(HERE, "how-it-works.html")],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     print("saved docs/images/how-it-works.png")
     if "--diagram-only" in sys.argv:
         return
-    phone = tempfile.mkdtemp(prefix="msgprune-demo-phone-")
-    demo_paths = [os.path.join(PROJECT, d, DEMO_DIR) for d in ("data", "backups")]
-    for p in demo_paths:  # only ever the demo phone's folders
-        shutil.rmtree(p, ignore_errors=True)
+    home = tempfile.mkdtemp(prefix="msgprune-shots-home-")
     try:
-        demo.build(phone)
-        env = dict(os.environ, FAKEPHONE_ROOT=phone, FAKEPHONE_SERIAL=SERIAL, FAKEPHONE_MODEL=MODEL,
-                   FAKEPHONE_ANDROID="16", FAKEPHONE_SDK="36",
-                   MSGPRUNE_ADB=os.path.join(PROJECT, "tests", "fakephone", "adb"))
+        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"))
         for name, cmd, typed in SHOTS:
             print(f"running: {cmd}", flush=True)
             lines = ["$ " + cmd] + clean(run(cmd, env, typed))
             render(lines, os.path.join(OUT, f"{name}.png"), chrome, "Terminal — msgprune")
             print(f"  saved docs/images/{name}.png ({len(lines)} lines)")
             if name == "scan":  # the top of the report, for the README's opening image
-                end = next(i for i, ln in enumerate(lines) if ln.strip().startswith("Other files"))
-                render(lines[:end + 1], os.path.join(OUT, "scan-summary.png"), chrome,
-                       "Terminal — msgprune")
+                end = next(i for i, ln in enumerate(lines) if ln.strip().startswith("Files"))
+                render(lines[:end + 1], os.path.join(OUT, "scan-summary.png"), chrome, "Terminal — msgprune")
                 print("  saved docs/images/scan-summary.png")
     finally:
-        shutil.rmtree(phone, ignore_errors=True)
-        if "--keep" not in sys.argv:
-            for p in demo_paths:
-                shutil.rmtree(p, ignore_errors=True)
-            for d in ("data", "backups"):
-                try:
-                    os.rmdir(os.path.join(PROJECT, d))  # only if now empty
-                except OSError:
-                    pass
+        shutil.rmtree(home, ignore_errors=True)
 
 
 if __name__ == "__main__":

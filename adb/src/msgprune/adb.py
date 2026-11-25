@@ -82,7 +82,7 @@ _NO_DEVICE_HELP = """No phone found. To connect one:
   2. Settings > System > Developer options > turn on "USB debugging".
   3. Plug the phone into this computer with a USB cable that carries data.
   4. Unlock the phone and tap "Allow" on the "Allow USB debugging?" prompt.
-Then run:  ./msgprune devices"""
+Then run:  ./msgprune-adb devices"""
 
 
 def pick_device(adb: str, wanted: str | None = None) -> "Device":
@@ -106,7 +106,7 @@ def pick_device(adb: str, wanted: str | None = None) -> "Device":
         if len(ready) > 1:
             raise AdbError(
                 "More than one phone is connected. Pick one with --device, e.g.\n"
-                + "\n".join(f"  ./msgprune --device {shlex.quote(e.model or e.serial)} ..." for e in ready)
+                + "\n".join(f"  ./msgprune-adb --device {shlex.quote(e.model or e.serial)} ..." for e in ready)
             )
         entry = ready[0]
     if entry.state != "device":

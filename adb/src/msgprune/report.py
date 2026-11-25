@@ -106,7 +106,7 @@ def scan_report(inv: Inventory, info: dict, survey: dict, top: int = 15) -> tupl
         data["size_buckets"].append({"label": label, "count": len(sel), "bytes": b})
     add("")
 
-    add("  What `msgprune prune` would free (photos, videos, audio, files; sent + received):")
+    add("  What `msgprune-adb prune` would free (photos, videos, audio, files; sent + received):")
     data["prune_estimates"] = []
     for threshold in (50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000):
         sel = select(inv, Filters(min_size=threshold))
@@ -159,5 +159,5 @@ def scan_report(inv: Inventory, info: dict, survey: dict, top: int = 15) -> tupl
         add("  A good share of the space is MMS attachments, which msgprune can remove.")
         add(f"  Google Messages' own storage ({fmt_size(gm['data'])}) is RCS media + its database.")
     add(f"  MMS attachments msgprune can remove: {fmt_size(total_media)}.")
-    add("  Next: preview a prune (changes nothing):   ./msgprune prune --min-size 100KB")
+    add("  Next: preview a prune (changes nothing):   ./msgprune-adb prune --min-size 100KB")
     return "\n".join(lines) + "\n", data
