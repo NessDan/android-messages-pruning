@@ -750,6 +750,8 @@ func cmdStatus(args []string) error {
 		fmt.Println("Demo mode: using a made-up phone.")
 	} else if _, err := os.Stat(c.path("session.json")); err == nil {
 		fmt.Println("Paired with a phone.")
+	} else if gm.HasPairing(c.path("session.json")) {
+		fmt.Println("Paired, but msgprune's Google sign-in needs refreshing: run `msgprune pair` (no emoji needed).")
 	} else {
 		fmt.Println("Not paired yet: run `msgprune pair`.")
 	}
