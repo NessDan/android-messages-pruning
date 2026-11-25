@@ -24,6 +24,7 @@ import (
 	"github.com/NessDan/android-messages-pruning/internal/prune"
 	"github.com/NessDan/android-messages-pruning/internal/report"
 	"github.com/NessDan/android-messages-pruning/internal/scan"
+	"github.com/NessDan/android-messages-pruning/internal/signin"
 	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
 
@@ -33,7 +34,7 @@ const usage = `msgprune: free up space in Google Messages by deleting big photos
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
-  msgprune pair              Link to your phone (scan a QR code in Messages > Device pairing)
+  msgprune pair              Link to your phone (sign in to Google, tap the matching emoji)
   msgprune scan              See what's using the space (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
   msgprune status            Show pairing and the last scan
@@ -151,7 +152,8 @@ func run(args []string) int {
 		return 2
 	}
 	cmd, rest := args[0], append(pre, args[1:]...)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP too: closing the terminal should still clean up (e.g. the sign-in window's profile).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	var err error
 	switch cmd {
@@ -200,18 +202,18 @@ func newFlags(name, help string) *flag.FlagSet {
 
 func cmdPair(ctx context.Context, args []string) error {
 	var c common
-	fs := newFlags("pair", "msgprune pair: link msgprune to your phone with a QR code, like Messages for Web.")
+	fs := newFlags("pair", "msgprune pair: link msgprune to your phone through your Google account, the way\n"+
+		"Messages for Web pairs. Opens a browser window to sign in, then you tap a matching emoji on your phone.")
 	c.register(fs)
 	force := fs.Bool("force", false, "pair again even if already paired")
-	png := fs.String("png", "", "also save the QR code as a PNG image at this path")
+	paste := fs.Bool("paste", false, "sign in by pasting a request copied from your own browser, instead of opening a window")
+	qrMode := fs.Bool("qr", false, "use the older QR-code pairing (only if your phone still shows \"QR code scanner\")")
+	png := fs.String("png", "", "with --qr: also save the QR code as a PNG image at this path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if c.demo {
-		pairScreen("https://github.com/NessDan/android-messages-pruning", 1, false)
-		fmt.Println("(Demo: that's a sample code, not a real pairing code. Nothing to scan.)")
-		fmt.Println()
-		fmt.Println("Next: msgprune --demo scan")
+		demoPair()
 		return nil
 	}
 	session := c.path("session.json")
@@ -221,15 +223,115 @@ func cmdPair(ctx context.Context, args []string) error {
 	}
 	log, closeLog := c.logger()
 	defer closeLog()
+	if *qrMode {
+		return pairWithQR(ctx, session, log, *png)
+	}
+
+	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
+	fmt.Println()
+	fmt.Println("Step 1 of 2: sign in to Google")
+	var cookies map[string]string
+	var err error
+	if *paste {
+		fmt.Print(pasteHelp)
+		text, rerr := signin.ReadPaste()
+		if rerr != nil {
+			return rerr
+		}
+		if cookies, err = signin.FromPaste(text); err != nil {
+			return err
+		}
+	} else {
+		browser, name, ok := signin.FindBrowser()
+		if !ok {
+			return errors.New("couldn't find Chrome, Edge or Brave to sign in with. Install one, or run `msgprune pair --paste`")
+		}
+		fmt.Printf("  A %s window is opening. Sign in with the Google account your phone's\n", name)
+		fmt.Println("  Messages uses. msgprune only reads the sign-in cookies from that window, then closes it;")
+		fmt.Println("  your password goes only to Google.")
+		cookies, err = signin.WithBrowser(ctx, browser, func() {
+			fmt.Println()
+			fmt.Println("  Waiting for you to sign in… (Ctrl-C to cancel)")
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return err
+			}
+			return fmt.Errorf("%w\n(If the sign-in window doesn't work for you, try: msgprune pair --paste)", err)
+		}
+	}
+	err = gm.PairWithGoogle(ctx, session, log, cookies,
+		func(email string) {
+			fmt.Printf("  Signed in as %s.\n\n", email)
+			fmt.Println("Step 2 of 2: confirm on your phone")
+			fmt.Println("  Looking for your phone…")
+		},
+		func(emoji string) {
+			fmt.Println("  Your phone should now show a pairing request in Google Messages, with a few")
+			fmt.Println("  emoji to choose from (open Messages on the phone if you don't see it). Tap this one:")
+			fmt.Println()
+			fmt.Printf("        %s\n", emoji)
+			fmt.Println()
+			fmt.Println("  Waiting for your phone (the request lasts a couple of minutes)… Ctrl-C to cancel")
+		})
+	if err != nil {
+		return err
+	}
+	fmt.Println()
+	pairedMessage()
+	return nil
+}
+
+const pasteHelp = `  Copy one request from your own browser:
+    1. Open a private window and go to https://messages.google.com/web/config (sign in if asked).
+    2. Open Developer Tools (Cmd-Option-I on a Mac, Ctrl-Shift-I elsewhere), click Network, reload.
+    3. Right-click the "config" request > Copy > Copy as cURL.
+    4. Paste it here and press Enter on an empty line.
+  (It contains your Google sign-in; msgprune keeps it only in its own session file.)
+`
+
+func pairedMessage() {
+	fmt.Println("Paired. msgprune can now read and delete messages the way Messages for Web can.")
+	fmt.Println("It shows up on your phone under Messages > Device pairing. Remove it there or run")
+	fmt.Println("`msgprune unpair` whenever you're done.")
+	fmt.Println()
+	fmt.Println("Next: msgprune scan   (read-only; shows what's using the space)")
+}
+
+func demoPair() {
+	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
+	fmt.Println()
+	fmt.Println("Step 1 of 2: sign in to Google")
+	fmt.Println("  A Google Chrome window is opening. Sign in with the Google account your phone's")
+	fmt.Println("  Messages uses. msgprune only reads the sign-in cookies from that window, then closes it;")
+	fmt.Println("  your password goes only to Google.")
+	fmt.Println()
+	fmt.Println("  Waiting for you to sign in… (Ctrl-C to cancel)")
+	fmt.Println("  Signed in as you@example.com.")
+	fmt.Println()
+	fmt.Println("Step 2 of 2: confirm on your phone")
+	fmt.Println("  Looking for your phone…")
+	fmt.Println("  Your phone should now show a pairing request in Google Messages, with a few")
+	fmt.Println("  emoji to choose from (open Messages on the phone if you don't see it). Tap this one:")
+	fmt.Println()
+	fmt.Println("        🥳")
+	fmt.Println()
+	fmt.Println("  Waiting for your phone (the request lasts a couple of minutes)… Ctrl-C to cancel")
+	fmt.Println()
+	pairedMessage()
+	fmt.Println("(Demo: nothing was opened or paired. Try: msgprune --demo scan)")
+}
+
+func pairWithQR(ctx context.Context, session string, log zerolog.Logger, png string) error {
 	tty := ui.IsTerminal(os.Stdout)
 	show := func(code string, attempt int) {
 		pairScreen(code, attempt, tty)
 		fmt.Printf("A new code appears every 30 seconds (this is code %d). Ctrl-C to cancel.\n", attempt)
-		if *png != "" {
+		if png != "" {
 			if img, err := qr.Encode(code, qr.L); err == nil {
 				img.Scale = 8
-				_ = os.WriteFile(*png, img.PNG(), 0o600)
-				fmt.Printf("The code is also saved as an image: %s\n", *png)
+				_ = os.WriteFile(png, img.PNG(), 0o600)
+				fmt.Printf("The code is also saved as an image: %s\n", png)
 			}
 		}
 	}
@@ -239,11 +341,7 @@ func cmdPair(ctx context.Context, args []string) error {
 	if tty {
 		fmt.Print("\033[2J\033[H")
 	}
-	fmt.Println("Paired. msgprune can now read and delete messages the way Messages for Web can.")
-	fmt.Println("It shows up on your phone under Messages > Device pairing; remove it there or run")
-	fmt.Println("`msgprune unpair` whenever you're done.")
-	fmt.Println()
-	fmt.Println("Next: msgprune scan   (read-only; shows what's using the space)")
+	pairedMessage()
 	return nil
 }
 
@@ -520,5 +618,6 @@ func cmdUnpair(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println("Unpaired. (Your last scan is kept; delete " + ui.Home(c.dir()) + " to remove everything.)")
+	fmt.Println("To also end the Google sign-in msgprune used: Google Account > Security > Your devices.")
 	return nil
 }

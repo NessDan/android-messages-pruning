@@ -3,6 +3,7 @@ module github.com/NessDan/android-messages-pruning
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-gmessages v0.2611.1-0.20261125141403-f3838c9deba7

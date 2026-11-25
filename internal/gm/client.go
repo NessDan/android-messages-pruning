@@ -56,6 +56,7 @@ type Client struct {
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
 // showQR is called with the code to display (a fresh one every 30 seconds).
 func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
+	ctx = log.WithContext(ctx)
 	auth := libgm.NewAuthData()
 	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
 	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
@@ -105,6 +106,59 @@ func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR fu
 	}
 }
 
+// PairWithGoogle links msgprune to the phone through the Google account behind cookies (the
+// way messages.google.com pairs today). account is called with the signed-in address, then
+// showEmoji with the emoji to tap on the phone. It returns once the phone has confirmed.
+func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string,
+	account func(string), showEmoji func(string)) error {
+	ctx = log.WithContext(ctx) // libgm logs pairing steps to the context's logger
+	auth := libgm.NewAuthData()
+	auth.SetCookies(cookies)
+	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
+	if err := cli.FetchConfig(ctx); err != nil {
+		return fmt.Errorf("Google didn't accept the sign-in: %w", err)
+	}
+	email := cli.Config.GetDeviceInfo().GetEmail()
+	if email == "" {
+		return errors.New("Google didn't recognise the sign-in (it may have expired); run `msgprune pair` again")
+	}
+	if account != nil {
+		account(email)
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer cli.Disconnect()
+	emoji, sess, err := cli.StartGaiaPairing(ctx, pollCtx)
+	switch {
+	case errors.Is(err, libgm.ErrNoDevicesFound):
+		return fmt.Errorf("no phone is linked to %s in Google Messages. On your phone, open Messages, tap your "+
+			"profile picture and make sure Device pairing uses this same Google account", email)
+	case errors.Is(err, libgm.ErrPairingInitTimeout):
+		return fmt.Errorf("your phone didn't answer (%w). Check it's on and online, then run `msgprune pair` again", err)
+	case err != nil:
+		return fmt.Errorf("couldn't start pairing: %w", err)
+	}
+	showEmoji(emoji)
+	if _, err := cli.FinishGaiaPairing(ctx, sess); err != nil {
+		switch {
+		case errors.Is(err, libgm.ErrIncorrectEmoji):
+			return errors.New("a different emoji was tapped on the phone; run `msgprune pair` to try again")
+		case errors.Is(err, libgm.ErrPairingCancelled):
+			return errors.New("pairing was cancelled on the phone")
+		case errors.Is(err, libgm.ErrPairingTimeout):
+			return errors.New("the phone wasn't confirmed in time; run `msgprune pair` to try again")
+		}
+		return fmt.Errorf("pairing didn't finish: %w", err)
+	}
+	if err := saveAuth(sessionPath, auth); err != nil {
+		return err
+	}
+	// Give the phone a moment to store the pairing before anything reconnects.
+	time.Sleep(3 * time.Second)
+	return nil
+}
+
 // Unpair ends the pairing on the phone's side and deletes the saved session.
 func Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
 	auth, err := loadAuth(sessionPath)
@@ -122,6 +176,7 @@ func Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
 // Open connects with a saved session and waits until the phone accepts this computer as the
 // active Messages for Web session.
 func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice Notice) (*Client, error) {
+	ctx = log.WithContext(ctx)
 	auth, err := loadAuth(sessionPath)
 	if err != nil {
 		return nil, err
@@ -135,6 +190,8 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	c.cli.SetEventHandler(c.handleEvent)
 	if err := c.cli.FetchConfig(ctx); err != nil {
 		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
+	} else if auth.IsGoogleAccount() && c.cli.Config.GetDeviceInfo().GetEmail() == "" {
+		return nil, errors.New("msgprune's Google sign-in has expired: run `msgprune pair` again")
 	}
 	if err := c.cli.Connect(ctx); err != nil {
 		if isCredentialError(err) {
