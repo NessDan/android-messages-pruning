@@ -126,10 +126,10 @@ If a scan stops (Ctrl-C, a dropped connection, a sign-in to copy again), run it 
 up where it left off, even in the middle of a long conversation. `--refresh` re-reads everything.
 
 > [!TIP]
-> **Keep the phone awake while msgprune runs.** Android holds Google Messages back once the phone
-> sits idle, and each request can go from a few seconds to 30 or more. Put the phone on the
-> charger, open Google Messages, and set a long screen timeout (Settings > Display > Screen
-> timeout) until msgprune finishes. msgprune tells you if the phone starts answering slowly.
+> **Keep the phone awake while msgprune runs.** A request that takes a few seconds on an awake
+> phone can take 30 or more on an idle one. Put the phone on the charger, open Google Messages,
+> and set a long screen timeout (Settings > Display > Screen timeout) until msgprune finishes.
+> msgprune tells you if the phone keeps answering slowly.
 
 **Sizes marked ≈ are estimates.** Google only reports file sizes for recent attachments. For older
 ones msgprune estimates: photos from their dimensions (calibrated on your own recent photos), other

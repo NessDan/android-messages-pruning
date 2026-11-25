@@ -34,12 +34,10 @@ const (
 	rpcTimeout           = 90 * time.Second
 	qrLifetime           = 30 * time.Second
 
-	// Android holds Google Messages back while the phone sits idle with its screen off: requests
-	// that take 3-5 seconds on an awake phone take 20-40 on an idle one. After a few that slow in
-	// a row, msgprune suggests waking the phone (at most every slowNoticeEvery).
+	// Requests that take 3-5 seconds on an awake phone can take 20-40 on an idle or busy one.
+	// After a few that slow in a row, msgprune suggests keeping the phone awake (once per run).
 	slowReply       = 20 * time.Second
 	slowRepliesSeen = 3
-	slowNoticeEvery = 10 * time.Minute
 )
 
 // Notice is a message for the person running msgprune (phone offline, battery low, ...).
@@ -64,7 +62,6 @@ type Client struct {
 	saveLock  sync.Mutex
 	revoked   atomic.Bool  // the phone dropped the pairing: the session file is useless now
 	slowRun   atomic.Int32 // requests in a row that took longer than slowReply
-	slowSaid  atomic.Int64 // when msgprune last suggested waking the phone (unix seconds)
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -307,24 +304,19 @@ func (c *Client) handleEvent(evt any) {
 	}
 }
 
-// notePace keeps track of how quickly the phone answers and suggests waking it when it keeps
-// answering slowly.
+// notePace keeps track of how quickly the phone answers and, when it keeps answering slowly,
+// suggests keeping it awake.
 func (c *Client) notePace(took time.Duration) {
 	if took < slowReply {
 		c.slowRun.Store(0)
 		return
 	}
-	if c.slowRun.Add(1) < slowRepliesSeen {
-		return
-	}
-	now := time.Now().Unix()
-	last := c.slowSaid.Load()
-	if now-last < int64(slowNoticeEvery/time.Second) || !c.slowSaid.CompareAndSwap(last, now) {
+	if c.slowRun.Add(1) != slowRepliesSeen {
 		return
 	}
 	c.log.Info().Dur("took", took).Msg("Phone is answering slowly")
-	c.notice(fmt.Sprintf("Your phone is taking %ds per request. Android holds Messages back while the phone "+
-		"is idle: unlock it, open Google Messages, and leave it on the charger with the screen on.", int(took.Seconds())))
+	c.say("slow", fmt.Sprintf("Your phone is taking %ds per request, so this will take a while. Phones answer "+
+		"much faster while awake: keep it unlocked with Google Messages open and on the charger.", int(took.Seconds())))
 }
 
 // reclaim makes this computer the active Messages for Web session again (at most once a minute).

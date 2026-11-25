@@ -15,27 +15,23 @@ func TestSlowPhoneNotice(t *testing.T) {
 
 	c.notePace(slow)
 	c.notePace(slow)
-	c.notePace(fast) // one quick answer means the phone is awake: start counting again
+	c.notePace(fast) // one quick answer: start counting again
 	c.notePace(slow)
 	c.notePace(slow)
 	if len(said) != 0 {
 		t.Fatalf("spoke up too early: %q", said)
 	}
 	c.notePace(slow)
-	if len(said) != 1 || !strings.Contains(said[0], "31s per request") || !strings.Contains(said[0], "open Google Messages") {
+	if len(said) != 1 || !strings.Contains(said[0], "31s per request") || !strings.Contains(said[0], "Google Messages open") {
 		t.Fatalf("want one notice about the slow phone, got %q", said)
 	}
 	for i := 0; i < 10; i++ {
+		c.notePace(fast)
+		c.notePace(slow)
+		c.notePace(slow)
 		c.notePace(slow)
 	}
 	if len(said) != 1 {
-		t.Fatalf("repeated the notice within %v: %q", slowNoticeEvery, said)
-	}
-	c.slowSaid.Store(time.Now().Add(-slowNoticeEvery).Unix()) // ten minutes later, still slow
-	c.notePace(slow)
-	c.notePace(slow)
-	c.notePace(slow)
-	if len(said) != 2 {
-		t.Fatalf("want a reminder after %v, got %q", slowNoticeEvery, said)
+		t.Fatalf("repeated the notice: %q", said)
 	}
 }
