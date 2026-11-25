@@ -65,3 +65,17 @@ func TestFromPasteWindowsCmdFormat(t *testing.T) {
 		t.Fatalf("got %v, %v", got, err)
 	}
 }
+
+func TestFromPasteCopyAllPicksTheRequestWithCookies(t *testing.T) {
+	text := "curl 'https://messages.google.com/favicon.ico' \\\n  -b 'NID=x' \\\n  -H 'accept: image/*'\n" +
+		"curl 'https://messages.google.com/web/config' \\\n  -b '" + allCookies + "' \\\n  -H 'accept: */*'\n"
+	got, err := FromPaste(text)
+	if err != nil || got["OSID"] != "osid1" || got["SAPISID"] != "sapi1" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	// Only partial cookies anywhere: the error names what's missing from the best one.
+	_, err = FromPaste("curl 'https://a' -b 'SID=1'\ncurl 'https://b' -b 'SID=1; HSID=2; SSID=3; APISID=4; SAPISID=5'")
+	if err == nil || !strings.Contains(err.Error(), "OSID") || strings.Contains(err.Error(), "HSID") {
+		t.Fatalf("want only OSID reported missing, got %v", err)
+	}
+}

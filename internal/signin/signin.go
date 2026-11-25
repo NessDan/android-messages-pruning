@@ -272,49 +272,53 @@ var (
 	rawCookieHeader  = regexp.MustCompile(`(?im)^\s*cookie:\s*(.+)$`)
 )
 
-// FromPaste takes the cookies out of a pasted "Copy as cURL" command, a raw Cookie header, or a
-// plain "name=value; name=value" list.
+// FromPaste takes the cookies out of a pasted "Copy as cURL" (or "Copy all as cURL", which holds
+// several requests), a raw Cookie header, or a plain "name=value; name=value" list. With several
+// requests it uses the first one carrying everything pairing needs.
 func FromPaste(text string) (map[string]string, error) {
 	if strings.Contains(text, `^"`) { // Windows "Copy as cURL (cmd)" escapes with carets
 		text = strings.NewReplacer(`^"`, `"`, "^\r\n", "\n", "^\n", "\n", "^^", "^", "^%", "%").Replace(text)
 	}
 	text = stripPasteMarkers(text)
-	header := ""
-	for _, re := range []*regexp.Regexp{curlCookieFlag, curlCookieHeader} {
-		if m := re.FindStringSubmatch(text); m != nil {
-			header = m[1] + m[2]
-			break
+	var headers []string
+	for _, re := range []*regexp.Regexp{curlCookieFlag, curlCookieHeader, rawCookieHeader} {
+		for _, m := range re.FindAllStringSubmatch(text, -1) {
+			headers = append(headers, strings.Join(m[1:], ""))
 		}
 	}
-	if header == "" {
-		if m := rawCookieHeader.FindStringSubmatch(text); m != nil {
-			header = m[1]
-		} else if strings.Contains(text, "=") && !strings.Contains(text, "curl ") {
-			header = text
+	if len(headers) == 0 && strings.Contains(text, "=") && !strings.Contains(text, "curl ") {
+		headers = append(headers, text)
+	}
+	if len(headers) == 0 {
+		return nil, errors.New("couldn't find any cookies in what was copied. In the Network tab, tick " +
+			"\"Disable cache\", reload, and copy again (or use Copy > Copy all as cURL)")
+	}
+	var bestMissing []string
+	for _, header := range headers {
+		var all []cdpCookie
+		for _, part := range strings.Split(header, ";") {
+			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok {
+				continue
+			}
+			name = strings.TrimSpace(name)
+			domain := ".google.com"
+			if name == "OSID" {
+				domain = "messages.google.com"
+			}
+			all = append(all, cdpCookie{Name: name, Value: strings.TrimSpace(value), Domain: domain})
+		}
+		got, missing := pick(all)
+		if len(missing) == 0 {
+			return got, nil
+		}
+		if bestMissing == nil || len(missing) < len(bestMissing) {
+			bestMissing = missing
 		}
 	}
-	if header == "" {
-		return nil, errors.New("couldn't find any cookies in what was pasted (copy a request to messages.google.com as cURL)")
-	}
-	var all []cdpCookie
-	for _, part := range strings.Split(header, ";") {
-		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		domain := ".google.com"
-		if name == "OSID" {
-			domain = "messages.google.com"
-		}
-		all = append(all, cdpCookie{Name: name, Value: strings.TrimSpace(value), Domain: domain})
-	}
-	got, missing := pick(all)
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("the pasted request is missing the %s cookie(s); copy a request to messages.google.com "+
-			"while signed in (reload https://messages.google.com/web/config first)", strings.Join(missing, ", "))
-	}
-	return got, nil
+	return nil, fmt.Errorf("the copied request is missing the %s cookie(s). Copy a request to messages.google.com "+
+		"while signed in (reload https://messages.google.com/web/config with the Network tab open)",
+		strings.Join(bestMissing, ", "))
 }
 
 // ----- using the person's own browser -----------------------------------------------------------
