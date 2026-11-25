@@ -9,6 +9,7 @@ require (
 	go.mau.fi/mautrix-gmessages v0.2611.1-0.20261125141403-f3838c9deba7
 	go.mau.fi/util v0.11.2-0.20261123232031-42f343a1bef8
 	golang.org/x/term v0.48.0
+	google.golang.org/protobuf v1.36.12
 	rsc.io/qr v0.2.0
 )
 
@@ -21,5 +22,4 @@ require (
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 )
