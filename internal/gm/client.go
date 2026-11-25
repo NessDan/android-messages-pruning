@@ -291,8 +291,19 @@ func (c *Client) handleEvent(evt any) {
 		c.fail(ErrSignInEnded)
 	case *events.AuthTokenRefreshed:
 		c.save()
+	case *libgm.WrappedMessage:
+		// The phone sends these for new or changed messages. Only what kind of update it was is
+		// logged (never content), to see how much else the phone is busy with during a scan.
+		media := 0
+		for _, part := range e.GetMessageInfo() {
+			if part.GetMediaContent() != nil {
+				media++
+			}
+		}
+		c.log.Debug().Bool("old", e.IsOld).Int("media", media).Int32("status", int32(e.GetMessageStatus().GetStatus())).
+			Msg("Message update from the phone")
 	default:
-		c.log.Trace().Type("event", evt).Msg("Ignoring event")
+		c.log.Debug().Type("event", evt).Msg("Ignoring event")
 	}
 }
 
