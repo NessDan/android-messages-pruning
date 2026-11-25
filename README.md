@@ -20,7 +20,7 @@ and deletes the photo and video messages you pick. It never deletes a message wi
 
 - 🔍 **See where the space is:** by conversation, year, type and size, for RCS and MMS alike.
 - 🧹 **Delete media, keep words:** only messages that are *just* a photo, video or file are ever deleted.
-- 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Scan a QR code once.
+- 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Pair once with your Google account.
 - 🛡️ **Careful by default:** it previews unless you add `--apply`, asks you to type `delete`, and checks its first deletion before doing more.
 - 💾 **Keep copies if you like:** `--save-to` downloads each file before deleting it.
 - 🎮 **Try it without a phone:** `msgprune --demo scan` runs everything on a made-up phone.
@@ -50,7 +50,7 @@ and deletes the photo and video messages you pick. It never deletes a message wi
 ## How it works
 
 <p align="center">
-  <img src="docs/images/how-it-works.png" width="820" alt="How msgprune works: msgprune on your computer talks to Google Messages on your phone through Google's Messages relay, the same path messages.google.com uses after you pair it with a QR code. The phone does the deleting; texts are always kept.">
+  <img src="docs/images/how-it-works.png" width="820" alt="How msgprune works: msgprune on your computer talks to Google Messages on your phone through Google's Messages relay, the same path messages.google.com uses once it's paired with your Google account. The phone does the deleting; texts are always kept.">
 </p>
 
 Google Messages keeps photos and videos in storage only Google Messages can open. Messages
@@ -90,11 +90,28 @@ go build -o msgprune ./cmd/msgprune
 ./msgprune pair
 ```
 
-<img src="docs/images/pair.png" width="640" alt="msgprune pair: instructions to open Google Messages, tap your profile picture, then Device pairing, then QR code scanner, and a QR code to scan">
+<img src="docs/images/pair.png" width="760" alt="msgprune pair: step 1, copy a Google sign-in from your browser (open a link, copy the config request as cURL, press Enter); step 2, tap the emoji msgprune shows on your phone's pairing request">
 
-On your phone: **Google Messages → your profile picture → Device pairing → QR code scanner**.
-A fresh code appears every 30 seconds. msgprune then shows up in that Device pairing list, like a
-browser would.
+Google Messages now pairs Messages for Web through your Google account (QR-code pairing is
+gone), and msgprune pairs the same way:
+
+1. msgprune puts a link on your clipboard. Open it in your browser and pick the Google account your
+   phone's Messages uses. It lands on a plain-text page.
+2. Open the developer tools on that page, click **Network** and reload. Right-click the **config**
+   request → **Copy** → **Copy all as cURL**.
+3. Press Enter in the terminal. msgprune reads the copy from your clipboard, then clears it.
+4. Your phone shows a pairing request with a few emoji. Tap the one msgprune shows.
+
+msgprune then shows up under **Messages → Device pairing**, like a browser would.
+
+> [!NOTE]
+> **About that sign-in.** msgprune uses a copy of your browser's Google sign-in. Browsers refresh
+> their sign-ins every so often, which makes the copy stale (about 20 minutes in testing). When that
+> happens, msgprune pauses, asks you to copy it again (same steps, no emoji), and carries on. To be
+> asked less, copy it from a private window and then close that window *without signing out*:
+> that sign-in lasts much longer. If it never works from Chrome, try Firefox or Safari, since
+> Chrome can lock its sign-ins to the browser. Don't want to use developer tools?
+> `msgprune pair --window` opens a temporary browser window to sign in instead.
 
 ### 2. See what's using the space
 
@@ -102,10 +119,22 @@ browser would.
 ./msgprune scan
 ```
 
-This is the report at the top of this page. It's read-only. The first scan reads every
-conversation, which can take a while on a big history (keep the phone online and charging).
-Later scans only re-read conversations with new messages. If a scan is interrupted, run it again
-and it picks up where it left off.
+This is the report at the top of this page. It's read-only. msgprune reads 4 conversations at a
+time (`--workers`), but every page of 100 messages makes a round trip through Google's relay to
+your phone, so the first scan of a big history takes a while. Later scans only read what's new.
+If a scan stops (Ctrl-C, a dropped connection, a sign-in to copy again), run it again and it picks
+up where it left off, even in the middle of a long conversation. `--refresh` re-reads everything.
+
+> [!TIP]
+> **Keep the phone awake while msgprune runs.** Android holds Google Messages back once the phone
+> sits idle, and each request can go from a few seconds to 30 or more. Put the phone on the
+> charger, open Google Messages, and set a long screen timeout (Settings > Display > Screen
+> timeout) until msgprune finishes. msgprune tells you if the phone starts answering slowly.
+
+**Sizes marked ≈ are estimates.** Google only reports file sizes for recent attachments. For older
+ones msgprune estimates: photos from their dimensions (calibrated on your own recent photos), other
+kinds from your typical size for that kind. Counts are always exact. Video sizes are the roughest,
+so choosing by type and age (`--types video --older-than 1y`) is more dependable than `--min-size`.
 
 <details>
 <summary><b>Show the full scan report</b> (sizes, biggest conversations, years, what each choice would free)</summary>
@@ -142,7 +171,8 @@ Or remove it on the phone under **Device pairing**.
 
 ## Prune options
 
-`prune` works from your last `scan`. All of these work in preview mode too.
+`prune` works from your last `scan`. All of these work in preview mode too. `--min-size` uses the
+estimated sizes for older attachments.
 
 | Option | What it does |
 |---|---|
@@ -164,14 +194,16 @@ keeps its files), `--verbose` (debug logs).
 
 - **Messages for Web can only be open in one place.** While msgprune runs, an open
   messages.google.com tab will say it's being used elsewhere; click "Use here" afterwards.
-- **Your phone has to be on and online** while msgprune runs. Wi-Fi and a charger help with big scans.
+- **Your phone has to be on and online** while msgprune runs, ideally awake with Google Messages
+  open and on the charger (see the tip under step 2).
 - **Trash:** if your version of Messages has a Trash folder, deleted messages may stay there for
   30 days. Empty it to get the space back sooner.
 - **Settings shows more than the scan.** Settings > Apps > Messages counts Messages' database,
   caches and anything else it keeps. The scan counts attachments, which is what you can delete.
 - **What msgprune keeps on your computer** (in `~/Library/Application Support/msgprune` on a Mac,
   `~/.config/msgprune` on Linux, `%AppData%\msgprune` on Windows):
-  - `session.json`, the pairing. Treat it like a password; `msgprune unpair` revokes it.
+  - `session.json`, the pairing, including a copy of your Google sign-in. Treat it like a
+    password. `msgprune unpair` removes the pairing and the file.
   - `inventory.json`, the scan: dates, sizes and types only, never message text.
   - `journals/`, a record of every deletion.
   - `msgprune.log`, debug logs for troubleshooting.
@@ -193,6 +225,14 @@ keeps its files), `--verbose` (debug logs).
 **Is it safe for my Google account?** msgprune does only what Messages for Web does, at a normal
 pace. But Google doesn't officially support third-party clients, so there's always some risk. It's
 the same trade-off as other unofficial Messages clients.
+
+**Why does it ask me to copy the sign-in again?** Your browser refreshed its Google sign-in, which
+makes msgprune's copy stale. The pairing with your phone is unaffected, so a fresh copy is all it
+needs (no emoji). Copying from a private window that you then close avoids most of these.
+
+**Why are the sizes approximate?** Google Messages only tells Messages for Web the size of recent
+attachments, so msgprune estimates the rest (see [step 2](#2-see-whats-using-the-space)). Settings >
+Apps > Messages shows the real total, and how much it drops after a prune.
 
 **Does it work with Samsung Messages or other texting apps?** No, it needs Google Messages. For
 other apps, see [msgprune-adb](#other-texting-apps-msgprune-adb).
@@ -223,6 +263,9 @@ python3 docs/screenshots/make_screenshots.py     # regenerate the screenshots (n
 - `cmd/msgprune`: the command line.
 - `internal/gm`: the connection to Google Messages (through libgm), plus the fake/demo phone.
 - `internal/scan`, `internal/prune`, `internal/report`: reading, deleting and reporting.
+
+For bug reports, `msgprune inspect` prints anonymized details about the attachments in your most
+recent conversations (types, sizes, dimensions; no names, numbers or text).
 
 Pushing a tag like `v0.2.0` builds release binaries for macOS, Linux and Windows
 (`.github/workflows/release.yml`). Issues and pull requests are welcome. Reports from real phones

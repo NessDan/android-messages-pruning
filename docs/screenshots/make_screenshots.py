@@ -14,6 +14,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -218,7 +219,6 @@ def main():
     chrome = next((c for c in CHROME_CANDIDATES if c and os.path.exists(c)), None)
     if not chrome:
         sys.exit("Chrome/Chromium not found (set CHROME=/path/to/chrome)")
-    subprocess.run(["go", "build", "-o", "msgprune", "./cmd/msgprune"], cwd=REPO, check=True)
     os.makedirs(OUT, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars",
@@ -230,12 +230,17 @@ def main():
     print("saved docs/images/how-it-works.png")
     if "--diagram-only" in sys.argv:
         return
+    # Build into a temporary folder: never replace a ./msgprune that might be running.
+    bindir = tempfile.mkdtemp(prefix="msgprune-shots-bin-")
+    binary = os.path.join(bindir, "msgprune")
+    subprocess.run(["go", "build", "-o", binary, "./cmd/msgprune"], cwd=REPO, check=True)
     home = tempfile.mkdtemp(prefix="msgprune-shots-home-")
     try:
         env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"))
         for name, cmd, typed in SHOTS:
             print(f"running: {cmd}", flush=True)
-            lines = ["$ " + cmd] + clean(run(cmd, env, typed))
+            real = cmd.replace("./msgprune", shlex.quote(binary), 1)  # shown as ./msgprune
+            lines = ["$ " + cmd] + clean(run(real, env, typed))
             render(lines, os.path.join(OUT, f"{name}.png"), chrome, "Terminal — msgprune")
             print(f"  saved docs/images/{name}.png ({len(lines)} lines)")
             if name == "scan":  # the top of the report, for the README's opening image
@@ -244,6 +249,7 @@ def main():
                 print("  saved docs/images/scan-summary.png")
     finally:
         shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(bindir, ignore_errors=True)
 
 
 if __name__ == "__main__":
