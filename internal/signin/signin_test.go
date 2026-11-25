@@ -57,3 +57,11 @@ func TestPickUsesTheRightDomains(t *testing.T) {
 		t.Fatalf("got %v missing %v", got, missing)
 	}
 }
+
+func TestFromPasteWindowsCmdFormat(t *testing.T) {
+	text := "curl ^\"https://messages.google.com/web/config^\" ^\n  -H ^\"accept: */*^\" ^\n  -b ^\"" + allCookies + "^\""
+	got, err := FromPaste(text)
+	if err != nil || got["SID"] != "sid1" || got["OSID"] != "osid1" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}

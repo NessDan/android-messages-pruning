@@ -9,11 +9,11 @@
 package signin
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/term"
 )
 
 // LoginURL signs in and lands on messages.google.com's config endpoint (not the web app, so the
@@ -274,6 +275,10 @@ var (
 // FromPaste takes the cookies out of a pasted "Copy as cURL" command, a raw Cookie header, or a
 // plain "name=value; name=value" list.
 func FromPaste(text string) (map[string]string, error) {
+	if strings.Contains(text, `^"`) { // Windows "Copy as cURL (cmd)" escapes with carets
+		text = strings.NewReplacer(`^"`, `"`, "^\r\n", "\n", "^\n", "\n", "^^", "^", "^%", "%").Replace(text)
+	}
+	text = stripPasteMarkers(text)
 	header := ""
 	for _, re := range []*regexp.Regexp{curlCookieFlag, curlCookieHeader} {
 		if m := re.FindStringSubmatch(text); m != nil {
@@ -312,18 +317,120 @@ func FromPaste(text string) (map[string]string, error) {
 	return got, nil
 }
 
-// ReadPaste reads a pasted block from stdin, up to a blank line or end of input.
-func ReadPaste() (string, error) {
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 1<<20), 1<<22)
-	var b strings.Builder
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.TrimSpace(line) == "" && b.Len() > 0 {
-			break
-		}
-		b.WriteString(line)
-		b.WriteString("\n")
+// ----- using the person's own browser -----------------------------------------------------------
+
+// ErrCancelled is returned when the person presses Ctrl-C while pasting.
+var ErrCancelled = errors.New("cancelled")
+
+// ErrNoClipboard means no clipboard tool was found (Linux without wl-paste/xclip/xsel).
+var ErrNoClipboard = errors.New("no clipboard tool found")
+
+// OpenURL opens url in the default browser, as a normal tab.
+func OpenURL(url string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		return exec.Command("open", url).Start()
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 	}
-	return b.String(), sc.Err()
+	return exec.Command("xdg-open", url).Start()
+}
+
+func clipboardCommand(write bool) (*exec.Cmd, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		if write {
+			return exec.Command("pbcopy"), nil
+		}
+		return exec.Command("pbpaste"), nil
+	case "windows":
+		if write {
+			return exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value ' '"), nil
+		}
+		return exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"), nil
+	}
+	tools := [][]string{{"wl-paste", "--no-newline"}, {"xclip", "-selection", "clipboard", "-o"}, {"xsel", "--clipboard", "--output"}}
+	if write {
+		tools = [][]string{{"wl-copy", "--clear"}, {"xclip", "-selection", "clipboard", "-i"}, {"xsel", "--clipboard", "--clear"}}
+	}
+	for _, t := range tools {
+		if p, err := exec.LookPath(t[0]); err == nil {
+			return exec.Command(p, t[1:]...), nil
+		}
+	}
+	return nil, ErrNoClipboard
+}
+
+// ReadClipboard returns the clipboard's text.
+func ReadClipboard() (string, error) {
+	cmd, err := clipboardCommand(false)
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// ClearClipboard empties the clipboard so a copied sign-in doesn't linger there.
+func ClearClipboard() error {
+	cmd, err := clipboardCommand(true)
+	if err != nil {
+		return err
+	}
+	cmd.Stdin = strings.NewReader("")
+	return cmd.Run()
+}
+
+// ReadHiddenPaste reads a pasted block from the terminal without showing it (it holds a
+// sign-in) and without the 1,024-character line limit terminals apply in normal mode. It stops at
+// the end of a curl command, at an empty line, or on Ctrl-D.
+func ReadHiddenPaste() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		data, err := io.ReadAll(os.Stdin)
+		return string(data), err
+	}
+	old, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer term.Restore(fd, old)
+	var all, line strings.Builder
+	var prev byte
+	buf := make([]byte, 8192)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if err != nil {
+			return all.String() + line.String(), err
+		}
+		for _, ch := range buf[:n] {
+			switch {
+			case ch == 3: // Ctrl-C
+				return "", ErrCancelled
+			case ch == 4: // Ctrl-D
+				return all.String() + line.String(), nil
+			case ch == '\n' && prev == '\r': // a CRLF pair is one line break
+			case ch == '\r' || ch == '\n':
+				l := stripPasteMarkers(line.String())
+				line.Reset()
+				all.WriteString(l)
+				all.WriteByte('\n')
+				so := strings.TrimSpace(stripPasteMarkers(all.String()))
+				if strings.TrimSpace(l) == "" && so != "" {
+					return all.String(), nil
+				}
+				end := strings.TrimRight(l, " \t")
+				if strings.HasPrefix(so, "curl") && !strings.HasSuffix(end, `\`) && !strings.HasSuffix(end, "^") {
+					return all.String(), nil
+				}
+			default:
+				line.WriteByte(ch)
+			}
+			prev = ch
+		}
+	}
+}
+
+func stripPasteMarkers(s string) string {
+	return strings.NewReplacer("\x1b[200~", "", "\x1b[201~", "").Replace(s)
 }

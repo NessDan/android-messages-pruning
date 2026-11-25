@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -34,7 +35,7 @@ const usage = `msgprune: free up space in Google Messages by deleting big photos
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
-  msgprune pair              Link to your phone (sign in to Google, tap the matching emoji)
+  msgprune pair              Link to your phone (copy your Google sign-in, tap the matching emoji)
   msgprune scan              See what's using the space (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
   msgprune status            Show pairing and the last scan
@@ -203,10 +204,13 @@ func newFlags(name, help string) *flag.FlagSet {
 func cmdPair(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("pair", "msgprune pair: link msgprune to your phone through your Google account, the way\n"+
-		"Messages for Web pairs. Opens a browser window to sign in, then you tap a matching emoji on your phone.")
+		"Messages for Web pairs. You copy one request from your own browser (where you're already signed in),\n"+
+		"then tap a matching emoji on your phone.")
 	c.register(fs)
 	force := fs.Bool("force", false, "pair again even if already paired")
-	paste := fs.Bool("paste", false, "sign in by pasting a request copied from your own browser, instead of opening a window")
+	window := fs.Bool("window", false, "instead, sign in to Google in a separate temporary browser window msgprune opens")
+	paste := fs.Bool("paste", false, "paste the copied request into the terminal instead of reading it from the clipboard")
+	noOpen := fs.Bool("no-open", false, "don't open the sign-in page in your browser (open it yourself)")
 	qrMode := fs.Bool("qr", false, "use the older QR-code pairing (only if your phone still shows \"QR code scanner\")")
 	png := fs.String("png", "", "with --qr: also save the QR code as a PNG image at this path")
 	if err := fs.Parse(args); err != nil {
@@ -229,36 +233,15 @@ func cmdPair(ctx context.Context, args []string) error {
 
 	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
 	fmt.Println()
-	fmt.Println("Step 1 of 2: sign in to Google")
 	var cookies map[string]string
 	var err error
-	if *paste {
-		fmt.Print(pasteHelp)
-		text, rerr := signin.ReadPaste()
-		if rerr != nil {
-			return rerr
-		}
-		if cookies, err = signin.FromPaste(text); err != nil {
-			return err
-		}
+	if *window {
+		cookies, err = signInWithWindow(ctx)
 	} else {
-		browser, name, ok := signin.FindBrowser()
-		if !ok {
-			return errors.New("couldn't find Chrome, Edge or Brave to sign in with. Install one, or run `msgprune pair --paste`")
-		}
-		fmt.Printf("  A %s window is opening. Sign in with the Google account your phone's\n", name)
-		fmt.Println("  Messages uses. msgprune only reads the sign-in cookies from that window, then closes it;")
-		fmt.Println("  your password goes only to Google.")
-		cookies, err = signin.WithBrowser(ctx, browser, func() {
-			fmt.Println()
-			fmt.Println("  Waiting for you to sign in… (Ctrl-C to cancel)")
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			return fmt.Errorf("%w\n(If the sign-in window doesn't work for you, try: msgprune pair --paste)", err)
-		}
+		cookies, err = signInWithOwnBrowser(ctx, *paste, *noOpen)
+	}
+	if err != nil {
+		return err
 	}
 	err = gm.PairWithGoogle(ctx, session, log, cookies,
 		func(email string) {
@@ -282,13 +265,92 @@ func cmdPair(ctx context.Context, args []string) error {
 	return nil
 }
 
-const pasteHelp = `  Copy one request from your own browser:
-    1. Open a private window and go to https://messages.google.com/web/config (sign in if asked).
-    2. Open Developer Tools (Cmd-Option-I on a Mac, Ctrl-Shift-I elsewhere), click Network, reload.
-    3. Right-click the "config" request > Copy > Copy as cURL.
-    4. Paste it here and press Enter on an empty line.
-  (It contains your Google sign-in; msgprune keeps it only in its own session file.)
-`
+// signInWithOwnBrowser has the person copy one request from a normal tab of their own browser,
+// where they're already signed in to Google. Nothing new is signed in to.
+func signInWithOwnBrowser(ctx context.Context, paste, noOpen bool) (map[string]string, error) {
+	fmt.Println("Step 1 of 2: copy your Google sign-in from your own browser")
+	fmt.Println("  1. This page opens in your usual browser. If Google asks you to choose an account,")
+	fmt.Println("     pick the one your phone's Messages uses (no password needed if you're signed in):")
+	fmt.Println("       " + signin.LoginURL)
+	fmt.Println("     It ends on a page of plain text from messages.google.com. That's expected.")
+	fmt.Println("  2. Open the developer tools on that tab (Chrome: Cmd-Option-I on a Mac, Ctrl-Shift-I")
+	fmt.Println("     elsewhere), click Network, then reload the page.")
+	fmt.Println("  3. Right-click the request named \"config\" > Copy > Copy as cURL (on Windows: \"as cURL (bash)\").")
+	if paste {
+		fmt.Println("  4. Paste it here and press Enter. Nothing is shown while you paste; it holds your sign-in.")
+	} else {
+		fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
+		fmt.Println("     the clipboard. (If you use a clipboard history app, delete that entry afterwards.)")
+	}
+	fmt.Println()
+	if !noOpen {
+		if err := signin.OpenURL(signin.LoginURL); err != nil {
+			fmt.Println("  (Couldn't open your browser; open the link above yourself.)")
+		}
+	}
+	for attempt := 1; ; attempt++ {
+		var text string
+		var err error
+		if paste {
+			fmt.Print("  Paste the copied request: ")
+			text, err = signin.ReadHiddenPaste()
+			fmt.Println()
+			if errors.Is(err, signin.ErrCancelled) {
+				return nil, context.Canceled
+			}
+		} else {
+			fmt.Print("  Press Enter once it's copied (Ctrl-C to cancel)… ")
+			if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+				return nil, context.Canceled
+			}
+			text, err = signin.ReadClipboard()
+			if errors.Is(err, signin.ErrNoClipboard) {
+				fmt.Println("  No clipboard tool found, so paste it instead.")
+				paste = true
+				continue
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		cookies, perr := signin.FromPaste(text)
+		if perr == nil {
+			if !paste {
+				_ = signin.ClearClipboard()
+			}
+			fmt.Println("  Got it.")
+			fmt.Println()
+			return cookies, nil
+		}
+		if attempt >= 5 {
+			return nil, perr
+		}
+		fmt.Printf("  That didn't work: %v\n  Try again.\n", perr)
+	}
+}
+
+// signInWithWindow opens a separate, temporary browser window for signing in.
+func signInWithWindow(ctx context.Context) (map[string]string, error) {
+	fmt.Println("Step 1 of 2: sign in to Google")
+	browser, name, ok := signin.FindBrowser()
+	if !ok {
+		return nil, errors.New("couldn't find Chrome, Edge or Brave for the sign-in window; run `msgprune pair` without --window")
+	}
+	fmt.Printf("  A separate %s window is opening, with a temporary profile. Sign in with the Google\n", name)
+	fmt.Println("  account your phone's Messages uses. msgprune only reads the sign-in cookies from that")
+	fmt.Println("  window, then closes it and deletes the profile. Your password goes only to Google.")
+	cookies, err := signin.WithBrowser(ctx, browser, func() {
+		fmt.Println()
+		fmt.Println("  Waiting for you to sign in… (Ctrl-C to cancel)")
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		err = fmt.Errorf("%w\n(Or pair from your own browser instead: msgprune pair)", err)
+	}
+	return cookies, err
+}
 
 func pairedMessage() {
 	fmt.Println("Paired. msgprune can now read and delete messages the way Messages for Web can.")
@@ -301,12 +363,20 @@ func pairedMessage() {
 func demoPair() {
 	fmt.Println("Link msgprune to your phone, the way Messages for Web does (with your Google account).")
 	fmt.Println()
-	fmt.Println("Step 1 of 2: sign in to Google")
-	fmt.Println("  A Google Chrome window is opening. Sign in with the Google account your phone's")
-	fmt.Println("  Messages uses. msgprune only reads the sign-in cookies from that window, then closes it;")
-	fmt.Println("  your password goes only to Google.")
+	fmt.Println("Step 1 of 2: copy your Google sign-in from your own browser")
+	fmt.Println("  1. This page opens in your usual browser. If Google asks you to choose an account,")
+	fmt.Println("     pick the one your phone's Messages uses (no password needed if you're signed in):")
+	fmt.Println("       " + signin.LoginURL)
+	fmt.Println("     It ends on a page of plain text from messages.google.com. That's expected.")
+	fmt.Println("  2. Open the developer tools on that tab (Chrome: Cmd-Option-I on a Mac, Ctrl-Shift-I")
+	fmt.Println("     elsewhere), click Network, then reload the page.")
+	fmt.Println("  3. Right-click the request named \"config\" > Copy > Copy as cURL (on Windows: \"as cURL (bash)\").")
+	fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
+	fmt.Println("     the clipboard. (If you use a clipboard history app, delete that entry afterwards.)")
 	fmt.Println()
-	fmt.Println("  Waiting for you to sign in… (Ctrl-C to cancel)")
+	fmt.Println("  Press Enter once it's copied (Ctrl-C to cancel)… ")
+	fmt.Println("  Got it.")
+	fmt.Println()
 	fmt.Println("  Signed in as you@example.com.")
 	fmt.Println()
 	fmt.Println("Step 2 of 2: confirm on your phone")
