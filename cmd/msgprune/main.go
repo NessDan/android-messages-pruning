@@ -360,7 +360,8 @@ func readCopiedSignIn(ctx context.Context, paste bool) (map[string]string, error
 func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bool) (map[string]string, error) {
 	fmt.Println()
 	if midRun {
-		fmt.Println("Google ended msgprune's sign-in (your browser refreshed it). To carry on, copy it again:")
+		// Ring the terminal bell: this can happen long into a run, while nobody's looking.
+		fmt.Println("\aGoogle ended msgprune's sign-in (your browser refreshed it). To carry on, copy it again:")
 	} else {
 		fmt.Println("msgprune is already paired with your phone; it just needs a fresh copy of your Google sign-in.")
 	}
