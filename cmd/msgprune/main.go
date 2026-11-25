@@ -504,10 +504,11 @@ func cmdScan(ctx context.Context, args []string) error {
 	refresh := fs.Bool("refresh", false, "re-read every conversation, not just ones with new messages")
 	top := fs.Int("top", 15, "how many conversations to list")
 	workers := fs.Int("workers", 4, "how many conversations to read at the same time")
-	pageSize := fs.Int("page-size", 100, "messages per request (advanced)")
+	pageSize := fs.Int("page-size", 100, "messages per request, 1-100: phones send at most 100 (advanced)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	*pageSize = min(max(*pageSize, 1), 100)
 	log, closeLog := c.logger()
 	defer closeLog()
 	invPath := c.path("inventory.json")
