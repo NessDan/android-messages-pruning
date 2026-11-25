@@ -96,6 +96,20 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 	return out
 }
 
+// StillPending drops candidates already deleted (Apply removes them from the inventory).
+func StillPending(cands []Candidate) []Candidate {
+	var out []Candidate
+	for _, c := range cands {
+		for _, m := range c.Conv.Items {
+			if m.ID == c.Msg.ID {
+				out = append(out, c)
+				break
+			}
+		}
+	}
+	return out
+}
+
 var nonDigits = regexp.MustCompile(`\D`)
 
 // Matches reports whether a conversation matches any of the names or numbers given.
@@ -387,6 +401,11 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 			if ctx.Err() != nil {
 				res.Interrupted = true
 				break
+			}
+			if errors.Is(err, gm.ErrSignInEnded) || errors.Is(err, gm.ErrUnpaired) {
+				progress.Done("")
+				journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
+				return res, err
 			}
 			res.Failed++
 			consecutiveFailures++

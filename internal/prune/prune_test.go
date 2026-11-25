@@ -236,3 +236,39 @@ func TestInterruptStopsCleanly(t *testing.T) {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
 }
+
+// A source whose Google sign-in ends after a few deletions, like a real one copied from a browser
+// that keeps refreshing it.
+type signInEnds struct {
+	*gm.Fake
+	after int
+}
+
+func (s *signInEnds) DeleteMessage(ctx context.Context, msg gm.Message) error {
+	if s.Deletes >= s.after {
+		return gm.ErrSignInEnded
+	}
+	return s.Fake.DeleteMessage(ctx, msg)
+}
+
+func TestSignInEndingStopsWithoutCountingFailures(t *testing.T) {
+	phone := testPhone()
+	inv := scanned(t, phone)
+	cands := Select(inv, DefaultFilters()) // 4 messages
+	opts := applyOpts(t, phone, inv)
+	opts.Source = &signInEnds{Fake: phone, after: 2}
+	res, err := Apply(context.Background(), cands, opts)
+	if !errors.Is(err, gm.ErrSignInEnded) || res.Failed != 0 || res.Deleted != 2 {
+		t.Fatalf("want ErrSignInEnded after 2 deletions and no failures, got err=%v res=%+v", err, res)
+	}
+	// After a fresh sign-in, the run carries on with exactly the two not yet deleted.
+	left := StillPending(cands)
+	if len(left) != 2 || left[0].Msg.ID != cands[2].Msg.ID || left[1].Msg.ID != cands[3].Msg.ID {
+		t.Fatalf("StillPending gave %v", ids(left))
+	}
+	opts.Source = phone
+	res, err = Apply(context.Background(), left, opts)
+	if err != nil || res.Deleted != 2 {
+		t.Fatalf("second pass: err=%v res=%+v", err, res)
+	}
+}

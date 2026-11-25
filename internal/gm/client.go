@@ -54,7 +54,7 @@ type Client struct {
 	saidOnce  sync.Map
 	lastClaim atomic.Int64
 	saveLock  sync.Mutex
-	ended     atomic.Bool // Google ended the sign-in; the session file is useless now
+	revoked   atomic.Bool // the phone dropped the pairing: the session file is useless now
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -195,12 +195,11 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	if err := c.cli.FetchConfig(ctx); err != nil {
 		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
 	} else if auth.IsGoogleAccount() && c.cli.Config.GetDeviceInfo().GetEmail() == "" {
-		retireSession(sessionPath)
 		return nil, ErrSignInEnded
 	}
 	if err := c.cli.Connect(ctx); err != nil {
 		if isCredentialError(err) {
-			return nil, ErrUnpaired
+			return nil, c.credentialError()
 		}
 		return nil, fmt.Errorf("couldn't connect to Google Messages: %w", err)
 	}
@@ -266,16 +265,19 @@ func (c *Client) handleEvent(evt any) {
 	case *events.PhoneRespondingAgain:
 		c.say("", "Your phone is answering again.")
 	case *events.ListenFatalError:
-		if isCredentialError(e.Error) {
+		switch {
+		case errors.Is(e.Error, libgm.ErrPairingPermissionDenied), errors.Is(e.Error, libgm.ErrPairingKeysRejected):
+			c.revoked.Store(true)
 			c.fail(ErrUnpaired)
-		} else {
+		case isCredentialError(e.Error):
+			c.fail(c.credentialError())
+		default:
 			c.fail(fmt.Errorf("lost the connection to Google Messages: %w", e.Error))
 		}
 	case *gmproto.RevokePairData:
-		c.ended.Store(true)
+		c.revoked.Store(true)
 		c.fail(ErrUnpaired)
 	case *events.GaiaLoggedOut:
-		c.ended.Store(true)
 		c.fail(ErrSignInEnded)
 	case *events.AuthTokenRefreshed:
 		c.save()
@@ -418,12 +420,69 @@ func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, err
 
 func (c *Client) Close() error {
 	c.cli.Disconnect()
-	if c.ended.Load() {
+	if c.revoked.Load() {
 		retireSession(c.path)
 		return nil
 	}
 	c.save()
 	return nil
+}
+
+// credentialError: with a Google sign-in, rejected credentials mean the sign-in went stale (the
+// pairing itself is fine); with QR pairing they mean the pairing is gone.
+func (c *Client) credentialError() error {
+	if c.auth.IsGoogleAccount() {
+		return ErrSignInEnded
+	}
+	c.revoked.Store(true)
+	return ErrUnpaired
+}
+
+// RefreshSignIn gives an existing pairing a freshly copied Google sign-in, without pairing again.
+// It returns the account's address. It fails if the sign-in is for a different account.
+func RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
+	ctx = log.WithContext(ctx)
+	path := sessionPath
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		path = sessionPath + ".ended"
+	}
+	auth, err := loadAuth(path)
+	if err != nil {
+		return "", err
+	}
+	if !auth.IsGoogleAccount() {
+		return "", errors.New("this pairing doesn't use a Google sign-in; pair again with `msgprune pair --force`")
+	}
+	auth.SetCookies(cookies)
+	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli.SetEventHandler(func(evt any) {})
+	if err := cli.FetchConfig(ctx); err != nil {
+		return "", fmt.Errorf("Google didn't accept the copied sign-in: %w", err)
+	}
+	email := cli.Config.GetDeviceInfo().GetEmail()
+	if email == "" {
+		return "", errors.New("Google didn't recognise the copied sign-in; copy the request again")
+	}
+	if want := auth.Mobile.GetSourceID(); want != "" && !strings.EqualFold(want, email) {
+		return email, fmt.Errorf("that sign-in is for %s, but msgprune was paired using %s", email, want)
+	}
+	if err := saveAuth(sessionPath, auth); err != nil {
+		return "", err
+	}
+	if path != sessionPath {
+		_ = os.Remove(path)
+	}
+	return email, nil
+}
+
+// HasPairing reports whether there's a saved pairing (even one whose sign-in has ended).
+func HasPairing(sessionPath string) bool {
+	for _, p := range []string{sessionPath, sessionPath + ".ended"} {
+		if _, err := loadAuth(p); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // retireSession moves a session Google no longer accepts out of the way, so `msgprune pair`
@@ -456,8 +515,7 @@ func (c *Client) retry(ctx context.Context, what string, fn func(context.Context
 			return err
 		}
 		if isCredentialError(err) {
-			c.ended.Store(true)
-			return ErrUnpaired
+			return c.credentialError()
 		}
 		c.log.Warn().Err(err).Int("attempt", attempt+1).Str("what", what).Msg("Request failed")
 	}

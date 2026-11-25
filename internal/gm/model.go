@@ -113,7 +113,9 @@ var (
 	ErrUnpaired      = errors.New("your phone ended this pairing (or it expired): run `msgprune pair` again")
 	ErrNoResponse    = errors.New("your phone didn't answer. Check that it's on, unlocked recently, connected to the internet, and that Messages is installed and set up")
 	ErrDeleteRefused = errors.New("the phone said it couldn't delete the message")
-	ErrSignInEnded   = errors.New("Google ended msgprune's sign-in. That usually means it was copied from a " +
-		"browser window that's still in use: browsers refresh their sign-ins, which logs out other copies. " +
-		"Pair again with `msgprune pair`, copying from a private window that you then close (without signing out)")
+	// ErrSignInEnded: Google stopped accepting msgprune's copy of the Google sign-in (usually because
+	// the browser it was copied from refreshed it). The pairing with the phone is fine; it just needs
+	// a freshly copied sign-in (`msgprune pair` asks for one, no emoji needed).
+	ErrSignInEnded = errors.New("Google ended msgprune's sign-in (the browser it was copied from refreshed it). " +
+		"Run `msgprune pair` and copy the request again; you won't need to tap an emoji")
 )
