@@ -291,15 +291,26 @@ func (c *Client) handleEvent(evt any) {
 	case *events.AuthTokenRefreshed:
 		c.save()
 	case *libgm.WrappedMessage:
-		// The phone sends these for new or changed messages. Only what kind of update it was is
-		// logged (never content), to see how much else the phone is busy with during a scan.
-		media := 0
+		// The phone sends these for new or changed messages, including (it seems) attachments it
+		// uploads after msgprune lists them. Only what kind of update it was is logged, never content.
+		media, withID, withThumb := 0, 0, 0
+		var sizes []int64
 		for _, part := range e.GetMessageInfo() {
-			if part.GetMediaContent() != nil {
-				media++
+			mc := part.GetMediaContent()
+			if mc == nil {
+				continue
+			}
+			media++
+			sizes = append(sizes, mc.GetSize())
+			if mc.GetMediaID() != "" {
+				withID++
+			}
+			if mc.GetThumbnailMediaID() != "" {
+				withThumb++
 			}
 		}
-		c.log.Debug().Bool("old", e.IsOld).Int("media", media).Int32("status", int32(e.GetMessageStatus().GetStatus())).
+		c.log.Debug().Bool("old", e.IsOld).Int("media", media).Int("with_id", withID).Int("with_thumb", withThumb).
+			Ints64("sizes", sizes).Int32("status", int32(e.GetMessageStatus().GetStatus())).
 			Msg("Message update from the phone")
 	default:
 		c.log.Debug().Type("event", evt).Msg("Ignoring event")
