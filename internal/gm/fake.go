@@ -43,6 +43,15 @@ type Fake struct {
 	SilentAfter int
 	SlowReads   int
 	ReadDelay   time.Duration
+	// Deletion notices: none with NoNotices. With NoticeEvery, the phone sends at most one per
+	// NoticeEvery and the rest queue up, like a phone that's being throttled.
+	NoNotices    bool
+	NoticeEvery  time.Duration
+	DropNotices  map[string]bool // message IDs whose notice never comes
+	NoticesUntil int             // if > 0, only the first this many deletions get a notice
+	DeleteErr    error           // if set, DeleteMessage fails with it
+	notices      chan string
+	nextNotice   time.Time
 }
 
 // Add puts new messages on the phone, as if they had just been sent or received.
@@ -58,7 +67,8 @@ func (f *Fake) Add(msgs ...Message) {
 
 // NewFake builds a phone from explicit data (messages in any order).
 func NewFake(convs []Conversation, msgs []Message) *Fake {
-	f := &Fake{convs: convs, msgs: map[string][]Message{}, deleted: map[string]bool{}, PageSize: 50}
+	f := &Fake{convs: convs, msgs: map[string][]Message{}, deleted: map[string]bool{}, PageSize: 50,
+		notices: make(chan string, 1<<16)}
 	for _, m := range msgs {
 		f.msgs[m.ConversationID] = append(f.msgs[m.ConversationID], m)
 	}
@@ -145,6 +155,9 @@ func resumeAt(live []Message, from string) int {
 func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.DeleteErr != nil {
+		return f.DeleteErr
+	}
 	if f.RefuseDeletes || (f.FailAfter > 0 && f.Deletes >= f.FailAfter) {
 		return ErrDeleteRefused
 	}
@@ -162,6 +175,22 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 		return nil
 	}
 	f.deleted[msg.ID] = true
+	if !f.NoNotices && !f.DropNotices[msg.ID] && (f.NoticesUntil == 0 || f.Deletes <= f.NoticesUntil) {
+		now := time.Now()
+		at := now
+		if f.NoticeEvery > 0 {
+			if f.nextNotice.After(at) {
+				at = f.nextNotice
+			}
+			f.nextNotice = at.Add(f.NoticeEvery)
+		}
+		id := msg.ID
+		if wait := at.Sub(now); wait > 0 {
+			time.AfterFunc(wait, func() { f.notices <- id })
+		} else {
+			f.notices <- id
+		}
+	}
 	return f.saveState()
 }
 
@@ -193,6 +222,8 @@ func (zeros) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
+
+func (f *Fake) DeletedNotices() <-chan string { return f.notices }
 
 func (f *Fake) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
 	n := m.Size

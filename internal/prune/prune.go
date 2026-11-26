@@ -303,24 +303,28 @@ type Options struct {
 	SaveTo     string // optional folder for copies
 	Rules      string
 	Out        io.Writer
-	// NoCheck skips reading deletions back, for a phone too slow to answer that: msgprune trusts
-	// the phone's answer to each deletion and makes one every checkedPace instead.
+	// NoCheck: for a phone that sends no deletion notices, don't read deletions back either (it's
+	// too slow to answer); trust its answer to each deletion and make one every checkedPace.
 	NoCheck bool
 }
 
-// The pace without read-backs: at three a second, a real phone fell minutes behind.
+// The pace with no way to check: at three a second, a real phone fell minutes behind.
 var checkedPace = time.Second
 
 // Result of Apply.
 type Result struct {
-	Deleted     int
+	Deleted     int // accepted by the phone, and taken out of the inventory
+	Confirmed   int // of those, confirmed by the phone's deletion notice
+	Unconfirmed int // accepted, but no notice by the end of the run
 	Bytes       int64
 	Failed      int
 	Saved       int
 	Journal     string
-	Verified    bool // deletions could be checked by reading back
+	Verified    bool // deletions could be confirmed, by notices or by reading back
 	Interrupted bool
-	AlreadyGone int // no longer on the phone, e.g. deleted by a run that stopped before confirming it
+	AlreadyGone int     // no longer on the phone, e.g. deleted by a run that stopped before confirming it
+	CheckedBy   string  // "notices", "read-back" or "nothing"
+	PerSecond   float64 // average pace while waiting for notices
 }
 
 // ErrStopped is returned when the run stops early because something looked wrong.
@@ -415,9 +419,25 @@ func signedOut(err error) bool {
 	return errors.Is(err, gm.ErrSignInEnded) || errors.Is(err, gm.ErrUnpaired)
 }
 
+// How msgprune checks and paces deletions on this phone, decided on the first one it accepts.
+type checking int
+
+const (
+	learning   checking = iota // until the first deletion the phone accepts is confirmed
+	byNotices                  // the phone confirms deletions with notices: pace by them
+	byReadBack                 // it doesn't: read deletions back, and pace by how quickly that answers
+	unchecked                  // it doesn't, and --no-check: one deletion every checkedPace
+)
+
+var checkedBy = map[checking]string{byNotices: "notices", byReadBack: "read-back", unchecked: "nothing"}
+
+const (
+	maxFailedInARow  = 5 // failures other than refusals
+	maxRefusedInARow = 25
+)
+
 // Apply deletes the candidates, in order.
-func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
-	res := Result{}
+func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err error) {
 	if err := os.MkdirAll(o.JournalDir, 0o700); err != nil {
 		return res, err
 	}
@@ -440,10 +460,24 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 		totalBytes += c.Size
 	}
 	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "bytes": totalBytes, "save_to": o.SaveTo,
-		"checked": !o.NoCheck})
+		"no_check": o.NoCheck})
+
+	p := newPacer(o.Source.DeletedNotices())
+	mode := learning
+	var pacedSince time.Time // when deletions started waiting for notices
+	pacedCount := 0
 	defer func() {
-		journal("run_end", map[string]any{"deleted": res.Deleted, "bytes": res.Bytes, "failed": res.Failed,
-			"saved": res.Saved, "interrupted": res.Interrupted})
+		for _, d := range p.outstanding {
+			journal("unconfirmed", d.info)
+		}
+		res.Unconfirmed = len(p.outstanding)
+		res.CheckedBy = checkedBy[mode]
+		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 && took > 0 {
+			res.PerSecond = float64(pacedCount) / took.Seconds()
+		}
+		journal("run_end", map[string]any{"deleted": res.Deleted, "confirmed": res.Confirmed, "unconfirmed": res.Unconfirmed,
+			"bytes": res.Bytes, "failed": res.Failed, "saved": res.Saved, "interrupted": res.Interrupted,
+			"checked_by": res.CheckedBy, "per_second": res.PerSecond})
 		if o.SaveInv != nil {
 			_ = o.SaveInv()
 		}
@@ -451,9 +485,43 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 
 	progress := ui.NewProgress()
 	start := time.Now()
-	consecutiveFailures := 0
-	canVerify := false // the read-back has found a message, so it can confirm deletions
-	unseen := 0        // messages it didn't find before that
+	refused, failed, noNotice := 0, 0, 0 // in a row
+	canVerify := false                   // byReadBack: the read-back has found a message, so it can confirm deletions
+	unseen := 0                          // byReadBack: messages it didn't find before that
+
+	accept := func(c Candidate, info map[string]any) {
+		res.Deleted++
+		res.Bytes += c.Size
+		c.Conv.RemoveItem(c.Msg.ID)
+		journal("deleted", info)
+		if o.SaveInv != nil && res.Deleted%25 == 0 {
+			_ = o.SaveInv()
+		}
+	}
+	confirmed := func(n int) {
+		res.Confirmed += n
+		if n > 0 {
+			res.Verified = true
+		}
+	}
+	// notConfirmed turns a failed read-back of a deleted message into the error that stops the run.
+	notConfirmed := func(c Candidate, info map[string]any, err error) error {
+		switch {
+		case signedOut(err):
+			journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
+			return err
+		case errors.Is(err, errStillThere):
+			journal("verify_failed", info)
+			return fmt.Errorf("%w: the phone said it deleted a message from %s (%s) but it's still there, so msgprune stopped",
+				ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name)
+		default:
+			journal("verify_unavailable", merge(info, map[string]any{"error": err.Error()}))
+			return fmt.Errorf("%w: the phone accepted deleting a message from %s (%s) but then stopped answering (%v), "+
+				"so msgprune couldn't confirm it. Run the same command again later to carry on",
+				ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name, err)
+		}
+	}
+
 loop:
 	for i, c := range cands {
 		if ctx.Err() != nil {
@@ -461,9 +529,19 @@ loop:
 			break
 		}
 		status := fmt.Sprintf("Deleting %s/%s · %s freed", ui.Count(i), ui.Count(len(cands)), ui.Size(res.Bytes))
+		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 {
+			status += fmt.Sprintf(" · %.1f a second", float64(pacedCount)/took.Seconds())
+		}
 		progress.Update(status + ui.ETA(start, i, len(cands)))
 		waiting := func(waited time.Duration) {
 			progress.Update(fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
+		}
+		confirming := func(status string) func(time.Duration) {
+			return func(waited time.Duration) {
+				if waited >= 3*time.Second {
+					progress.Update(fmt.Sprintf("%s · waiting for the phone to confirm (%s)", status, ui.Duration(waited)))
+				}
+			}
 		}
 		catchingUp := func(waited time.Duration) {
 			progress.Update(fmt.Sprintf("%s · letting the phone catch up on deletions (%s)", status, ui.Duration(waited)))
@@ -486,19 +564,19 @@ loop:
 			journal("saved", merge(info, map[string]any{"files": files}))
 		}
 
-		// Read the message back before deleting it: every message until that has found one, then
-		// every verifyEvery-th. A message that isn't there any more is skipped below.
-		check := !o.NoCheck && ((!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0))
-		if o.NoCheck && i > 0 {
+		// Pace. Without notices, read the message back before deleting it: every message until
+		// that has found one, then every verifyEvery-th. One that isn't there any more is skipped.
+		check := mode == byReadBack && ((!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0))
+		gone := false
+		switch {
+		case mode == unchecked:
 			select {
 			case <-time.After(checkedPace):
 			case <-ctx.Done():
 				res.Interrupted = true
 				break loop
 			}
-		}
-		gone := false
-		if check {
+		case check:
 			asked := time.Now()
 			present, err := readBack(ctx, o.Source, c.Msg, waiting)
 			if err == nil {
@@ -552,57 +630,123 @@ loop:
 				continue
 			}
 			res.Failed++
-			consecutiveFailures++
 			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
-			// Without read-backs, a message an earlier run already deleted can't be told apart from a
-			// refusal, so only failures in a row stop the run.
-			if res.Deleted == 0 && !o.NoCheck {
+			// A refusal is most likely a message that's already gone (deleted by a run that was cut
+			// off before it could confirm or save that), so it leaves the inventory, where it would
+			// fail again every run; a scan brings it back if it's still there. It takes many in a
+			// row to stop the run.
+			if errors.Is(err, gm.ErrDeleteRefused) {
+				c.Conv.RemoveItem(c.Msg.ID)
+				if refused++; refused >= maxRefusedInARow {
+					progress.Done("")
+					return res, fmt.Errorf("%w: the phone refused %d deletions in a row (last: %v); run the same command again later",
+						ErrStopped, refused, err)
+				}
+			} else if failed++; failed >= maxFailedInARow {
 				progress.Done("")
-				return res, fmt.Errorf("%w: the first deletion failed (%v), so nothing else was touched", ErrStopped, err)
-			}
-			if consecutiveFailures >= 5 {
-				progress.Done("")
-				return res, fmt.Errorf("%w: 5 deletions in a row failed (last: %v); run the same command again later", ErrStopped, err)
+				return res, fmt.Errorf("%w: %d deletions in a row failed (last: %v); run the same command again later",
+					ErrStopped, failed, err)
 			}
 			continue
 		}
-		consecutiveFailures = 0
+		refused, failed = 0, 0
 
-		if check && canVerify && !gone {
-			// Unconfirmed deletions stay in the inventory: the next run finds them gone and skips them.
+		switch mode {
+		case learning:
+			// Does this phone confirm deletions with notices? The first one tells.
+			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
+			n, ok := p.waitFor(ctx, c.Msg.ID, firstNotice, confirming(status))
+			confirmed(n)
+			if ok {
+				mode = byNotices
+				pacedSince, pacedCount = time.Now(), 1
+				accept(c, info)
+				journal("checking", map[string]any{"by": "notices"})
+				continue
+			}
+			delete(p.outstanding, c.Msg.ID)
+			if ctx.Err() != nil {
+				res.Interrupted = true
+				break loop
+			}
+			if o.NoCheck {
+				mode = unchecked
+				accept(c, info)
+				journal("checking", map[string]any{"by": "nothing"})
+				continue
+			}
 			if err := confirmGone(ctx, o.Source, c.Msg, waiting); err != nil {
-				switch {
-				case ctx.Err() != nil:
+				if ctx.Err() != nil {
 					res.Interrupted = true
 					break loop
-				case signedOut(err):
-					progress.Done("")
-					journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
-					return res, err
-				case errors.Is(err, errStillThere):
-					progress.Done("")
-					journal("verify_failed", info)
-					return res, fmt.Errorf("%w: the phone said it deleted a message from %s (%s) but it's still there, so msgprune stopped",
-						ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name)
-				default:
-					progress.Done("")
-					journal("verify_unavailable", merge(info, map[string]any{"error": err.Error()}))
-					return res, fmt.Errorf("%w: the phone accepted deleting a message from %s (%s) but then stopped answering (%v), "+
-						"so msgprune couldn't confirm it. Run the same command again later to carry on",
-						ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name, err)
 				}
+				progress.Done("")
+				return res, notConfirmed(c, info, err)
 			}
+			mode = byReadBack
 			res.Verified = true
-		}
-
-		res.Deleted++
-		res.Bytes += c.Size
-		c.Conv.RemoveItem(c.Msg.ID)
-		journal("deleted", info)
-		if o.SaveInv != nil && res.Deleted%25 == 0 {
-			_ = o.SaveInv()
+			accept(c, info)
+			journal("checking", map[string]any{"by": "read-back"})
+		case byNotices:
+			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
+			accept(c, info)
+			pacedCount++
+			n, ok := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming(status))
+			confirmed(n)
+			if ctx.Err() != nil {
+				res.Interrupted = true
+				break loop
+			}
+			if ok {
+				noNotice = 0
+				continue
+			}
+			// No notice yet: it may just be late. Several in a row means the phone has stopped
+			// keeping up, so stop rather than pile on more.
+			journal("no_notice_yet", info)
+			if noNotice++; noNotice >= maxNoNoticeRow {
+				progress.Done("")
+				return res, fmt.Errorf("%w: the phone accepted %d deletions in a row but hasn't confirmed them, so it may be "+
+					"falling behind. Run the same command again later to carry on", ErrStopped, noNotice)
+			}
+		case byReadBack:
+			if check && canVerify && !gone {
+				if err := confirmGone(ctx, o.Source, c.Msg, waiting); err != nil {
+					if ctx.Err() != nil {
+						res.Interrupted = true
+						break loop
+					}
+					progress.Done("")
+					return res, notConfirmed(c, info, err)
+				}
+				res.Verified = true
+			}
+			accept(c, info)
+		default:
+			accept(c, info)
 		}
 	}
+
+	// Give the phone a little time to confirm the last deletions.
+	if mode == byNotices && !res.Interrupted {
+		deadline := time.Now().Add(finishWait)
+	wait:
+		for len(p.outstanding) > 0 && time.Now().Before(deadline) {
+			progress.Update(fmt.Sprintf("Deleted %s/%s · waiting for the phone to confirm the last %d",
+				ui.Count(res.Deleted), ui.Count(len(cands)), len(p.outstanding)))
+			select {
+			case id := <-p.notices:
+				if p.got(id) {
+					confirmed(1)
+				}
+			case <-time.After(noticeTick):
+			case <-ctx.Done():
+				res.Interrupted = true
+				break wait
+			}
+		}
+	}
+	confirmed(p.take())
 	line := fmt.Sprintf("Deleted %s/%s · %s freed", ui.Count(res.Deleted), ui.Count(len(cands)), ui.Size(res.Bytes))
 	progress.Done(line)
 	return res, nil

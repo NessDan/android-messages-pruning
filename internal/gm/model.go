@@ -106,6 +106,10 @@ type Source interface {
 	DeleteMessage(ctx context.Context, msg Message) error
 	// StillThere re-reads the phone to see whether a message exists.
 	StillThere(ctx context.Context, msg Message) (bool, error)
+	// DeletedNotices delivers the IDs of messages the phone reports as deleted. After accepting a
+	// deletion, the phone sends one once it has done it, so how far these lag behind shows how far
+	// behind the phone is. A phone that doesn't send them leaves the channel empty.
+	DeletedNotices() <-chan string
 	// DownloadMedia streams one attachment.
 	DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error)
 	Close() error

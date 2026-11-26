@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ func TestMain(m *testing.M) {
 	// Wait for a busy fake phone in milliseconds, not minutes.
 	phoneWait, stillThereGrace, pollInterval = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
 	slowReadBack, cooldown, checkedPace = 20*time.Millisecond, time.Millisecond, time.Millisecond
+	noticeWait, firstNotice, finishWait, noticeTick = 100*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, 5*time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -191,6 +193,7 @@ func TestStopsWhenThePhoneSaysYesButKeepsTheMessage(t *testing.T) {
 
 func TestWaitsForABusyPhone(t *testing.T) {
 	f := testPhone()
+	f.NoNotices = true
 	f.SilentReads = 3 // the first read-backs go unanswered, then the phone catches up
 	inv := scanned(t, f)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
@@ -203,6 +206,7 @@ func TestWaitsForABusyPhone(t *testing.T) {
 // again instead of piling on more.
 func TestLetsASlowPhoneCatchUp(t *testing.T) {
 	f := testPhone()
+	f.NoNotices = true
 	f.SlowReads, f.ReadDelay = 2, 40*time.Millisecond
 	inv := scanned(t, f)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
@@ -216,11 +220,12 @@ func TestLetsASlowPhoneCatchUp(t *testing.T) {
 
 func TestStopsWhenThePhoneStaysSilent(t *testing.T) {
 	f := testPhone()
+	f.NoNotices = true
 	f.SilentReads = 1 << 30
 	inv := scanned(t, f)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || f.Deletes != 0 {
-		t.Fatalf("want a stop before deleting anything; got err=%v res=%+v deletes=%d", err, res, f.Deletes)
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || f.Deletes != 1 {
+		t.Fatalf("want a stop after the first, unconfirmable deletion; got err=%v res=%+v deletes=%d", err, res, f.Deletes)
 	}
 }
 
@@ -228,6 +233,7 @@ func TestStopsWhenThePhoneStaysSilent(t *testing.T) {
 // read-backs, so msgprune stopped without confirming it. The next run skips it and carries on.
 func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
 	f := testPhone()
+	f.NoNotices = true
 	inv := scanned(t, f)
 	f.SilentAfter = 1
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
@@ -236,10 +242,10 @@ func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
 	}
 	f.SilentAfter = 0
 	res, err = Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if err != nil || res.AlreadyGone != 1 || res.Deleted != 3 || !res.Verified {
+	if err != nil || res.Failed != 1 || res.Deleted != 3 || !res.Verified {
 		t.Fatalf("second run: err=%v res=%+v", err, res)
 	}
-	if ev := journalEvents(t, res.Journal); ev["already_gone"] != 1 || ev["deleted"] != 3 {
+	if ev := journalEvents(t, res.Journal); ev["delete_failed"] != 1 || ev["deleted"] != 3 {
 		t.Fatalf("journal: %v", ev)
 	}
 	if n := len(Select(inv, DefaultFilters())); n != 0 {
@@ -256,6 +262,7 @@ func TestNoCheckDeletesWithoutReadingBack(t *testing.T) {
 	if err := f.DeleteMessage(context.Background(), cands[0].Msg); err != nil { // an earlier, unconfirmed deletion
 		t.Fatal(err)
 	}
+	f.NoNotices = true
 	f.SilentReads = 1 << 30 // any read-back would hang the run
 	opts := applyOpts(t, f, inv)
 	opts.NoCheck = true
@@ -268,45 +275,79 @@ func TestNoCheckDeletesWithoutReadingBack(t *testing.T) {
 	}
 }
 
-func TestNoCheckStillStopsAfterFiveFailuresInARow(t *testing.T) {
+func manyVideos(n int) *gm.Fake {
 	var msgs []gm.Message
-	for i := 0; i < 12; i++ {
-		msgs = append(msgs, gm.Message{ID: "m" + string(rune('a'+i)), ConversationID: "c", Time: day("2020-01-01").Add(time.Duration(i) * time.Hour),
-			OnPhone: true, Media: media("video/mp4", 10*MB)})
+	for i := 0; i < n; i++ {
+		msgs = append(msgs, gm.Message{ID: fmt.Sprintf("m%03d", i), ConversationID: "c",
+			Time: day("2020-01-01").Add(time.Duration(i) * time.Hour), OnPhone: true, Media: media("video/mp4", 10*MB)})
 	}
-	phone := gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
-	phone.RefuseDeletes = true
-	inv := scanned(t, phone)
-	opts := applyOpts(t, phone, inv)
-	opts.NoCheck = true
-	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
-	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || res.Failed != 5 {
-		t.Fatalf("want a stop after 5 refusals in a row; got err=%v res=%+v", err, res)
-	}
+	return gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
 }
 
-func TestStopsWhenTheFirstDeleteFails(t *testing.T) {
-	f := testPhone()
-	f.RefuseDeletes = true
-	inv := scanned(t, f)
-	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || res.Failed != 1 {
+// A refusal is most likely a message that's already gone, so only many in a row stop the run.
+func TestStopsAfterManyRefusalsInARow(t *testing.T) {
+	phone := manyVideos(40)
+	phone.FailAfter = 2
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if !errors.Is(err, ErrStopped) || res.Deleted != 2 || res.Failed != maxRefusedInARow {
 		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	// Refused messages leave the inventory, so the next run doesn't trip over them again.
+	if n := len(Select(inv, DefaultFilters())); n != 40-2-maxRefusedInARow {
+		t.Fatalf("%d candidates left", n)
 	}
 }
 
 func TestStopsAfterFiveFailuresInARow(t *testing.T) {
-	phone := gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, nil)
-	var msgs []gm.Message
-	for i := 0; i < 12; i++ {
-		msgs = append(msgs, gm.Message{ID: "m" + string(rune('a'+i)), ConversationID: "c", Time: day("2020-01-01").Add(time.Duration(i) * time.Hour),
-			OnPhone: true, Media: media("video/mp4", 10*MB)})
-	}
-	phone = gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
-	phone.FailAfter = 2
+	phone := manyVideos(12)
+	phone.DeleteErr = gm.ErrNoResponse
 	inv := scanned(t, phone)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
-	if !errors.Is(err, ErrStopped) || res.Deleted != 2 || res.Failed != 5 {
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || res.Failed != maxFailedInARow {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+}
+
+// With notices, each deletion waits for the last one's: never more than one in flight, however
+// slowly the phone confirms them.
+func TestPacesByNotices(t *testing.T) {
+	phone := manyVideos(20)
+	phone.NoticeEvery = 10 * time.Millisecond
+	inv := scanned(t, phone)
+	began := time.Now()
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if err != nil || res.Deleted != 20 || res.Confirmed != 20 || res.Unconfirmed != 0 || res.CheckedBy != "notices" {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if took := time.Since(began); took < 19*phone.NoticeEvery {
+		t.Fatalf("20 deletions took %s, faster than the phone confirms them", took)
+	}
+	if ev := journalEvents(t, res.Journal); ev["deleted"] != 20 {
+		t.Fatalf("journal: %v", ev)
+	}
+}
+
+func TestGoesOnWhenANoticeIsLost(t *testing.T) {
+	phone := manyVideos(6)
+	phone.DropNotices = map[string]bool{"m002": true}
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if err != nil || res.Deleted != 6 || res.Confirmed != 5 || res.Unconfirmed != 1 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["unconfirmed"] != 1 || ev["no_notice_yet"] != 1 {
+		t.Fatalf("journal: %v", ev)
+	}
+}
+
+// A phone that stops confirming has fallen behind: stop rather than pile on more.
+func TestStopsWhenTheNoticesStop(t *testing.T) {
+	phone := manyVideos(30)
+	phone.NoticesUntil = 4
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if !errors.Is(err, ErrStopped) || res.Deleted != 4+maxNoNoticeRow || res.Unconfirmed != maxNoNoticeRow {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
 }

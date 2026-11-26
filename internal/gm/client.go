@@ -57,6 +57,7 @@ type Client struct {
 	ready     chan struct{}
 	readyOnce sync.Once
 	fatal     chan error
+	deleted   chan string // IDs from the phone's "deleted" updates
 	restoring atomic.Bool
 	saidOnce  sync.Map
 	lastClaim atomic.Int64
@@ -197,7 +198,7 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 		notice = func(string) {}
 	}
 	c := &Client{auth: auth, path: sessionPath, log: log, notice: notice,
-		ready: make(chan struct{}), fatal: make(chan error, 4)}
+		ready: make(chan struct{}), fatal: make(chan error, 4), deleted: make(chan string, 4096)}
 	c.cli = libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
 	c.cli.SetEventHandler(c.handleEvent)
 	if err := c.cli.FetchConfig(ctx); err != nil {
@@ -311,6 +312,13 @@ func (c *Client) handleEvent(evt any) {
 		c.log.Debug().Bool("old", e.IsOld).Int("media", media).Int("with_id", withID).Int("with_thumb", withThumb).
 			Ints64("sizes", sizes).Int32("status", int32(e.GetMessageStatus().GetStatus())).
 			Msg("Message update from the phone")
+		if e.GetMessageStatus().GetStatus() == gmproto.MessageStatusType_MESSAGE_DELETED {
+			select {
+			case c.deleted <- e.GetMessageID():
+			default:
+				c.log.Warn().Msg("Too many deletion notices waiting; dropped one")
+			}
+		}
 	default:
 		c.log.Debug().Type("event", evt).Msg("Ignoring event")
 	}
@@ -482,6 +490,8 @@ func (c *Client) StillThere(ctx context.Context, msg Message) (bool, error) {
 	}
 	return false, nil
 }
+
+func (c *Client) DeletedNotices() <-chan string { return c.deleted }
 
 func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
 	if len(m.Key) == 0 {

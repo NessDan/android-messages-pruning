@@ -739,6 +739,11 @@ func cmdPrune(ctx context.Context, args []string) error {
 		res.Failed += r.Failed
 		res.Saved += r.Saved
 		res.AlreadyGone += r.AlreadyGone
+		res.Confirmed += r.Confirmed
+		res.Unconfirmed += r.Unconfirmed
+		if r.CheckedBy != "" {
+			res.CheckedBy, res.PerSecond = r.CheckedBy, r.PerSecond
+		}
 		res.Interrupted = r.Interrupted
 		res.Journal = r.Journal
 		if c.canRefresh(err) {
@@ -768,12 +773,23 @@ func cmdPrune(ctx context.Context, args []string) error {
 		}
 		if res.Failed > 0 {
 			fmt.Printf("%s couldn't be deleted (details in the journal).\n", ui.Plural(res.Failed, "message", "messages"))
-			if *noCheck {
-				fmt.Println("Without read-backs, a message an earlier run already deleted counts here too.")
+			if res.CheckedBy != "read-back" {
+				fmt.Println("That includes any message an earlier, cut-off run had already deleted.")
 			}
 		}
-		if *noCheck && res.Deleted > 0 {
-			fmt.Println("These deletions weren't read back (--no-check); the phone said yes to each one.")
+		switch res.CheckedBy {
+		case "notices":
+			if res.Unconfirmed == 0 {
+				fmt.Println("The phone confirmed every deletion.")
+			} else {
+				fmt.Printf("The phone confirmed %s; %s accepted but not confirmed yet.\n",
+					ui.Count(res.Confirmed), ui.Plural(res.Unconfirmed, "was", "were"))
+			}
+			if res.PerSecond > 0 {
+				fmt.Printf("Pace: %.1f deletions a second, as fast as the phone confirmed them.\n", res.PerSecond)
+			}
+		case "nothing":
+			fmt.Println("These deletions weren't checked (--no-check); the phone said yes to each one.")
 		}
 		if res.Saved > 0 {
 			fmt.Printf("Copies saved: %s files in %s\n", ui.Count(res.Saved), ui.Home(*saveTo))

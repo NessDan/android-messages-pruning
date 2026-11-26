@@ -21,7 +21,7 @@ and deletes the photo and video messages you pick. It never deletes a message wi
 - 🔍 **See where the space is:** by conversation, year, type and size, for RCS and MMS alike.
 - 🧹 **Delete media, keep words:** only messages that are *just* a photo, video or file are ever deleted.
 - 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Pair once with your Google account.
-- 🛡️ **Careful by default:** it previews unless you add `--apply`, asks you to type `delete`, and checks its first deletion before doing more.
+- 🛡️ **Careful by default:** it previews unless you add `--apply`, asks you to type `delete`, and waits for your phone to confirm each deletion before the next.
 - 💾 **Keep copies if you like:** `--save-to` downloads each file before deleting it.
 - 🎮 **Try it without a phone:** `msgprune --demo scan` runs everything on a made-up phone.
 
@@ -184,7 +184,7 @@ estimated sizes for older attachments.
 | `--limit 5` | Stop after this many messages. |
 | `--largest-first` | Take the biggest first instead of the oldest first (great with `--limit`). |
 | `--save-to ~/Messages-media` | Download a copy of each attachment before deleting it. |
-| `--no-check` | Don't read deleted messages back to confirm them. Only for a phone too slow to answer that; deletes one per second. |
+| `--no-check` | For a phone that sends no deletion notices and is too slow to read back: trust its answer to each deletion and delete one per second. |
 | `--apply` | Actually delete. Without it, `prune` only previews. |
 | `--yes` | Don't ask for confirmation. |
 
@@ -215,9 +215,13 @@ keeps its files), `--verbose` (debug logs).
 - **Text is never deleted.** Only messages made entirely of attachments are candidates. Anything
   with text, a subject line or a location stays, and so does media that was never downloaded.
 - **You see it first.** `prune` previews unless you add `--apply`, then asks you to type `delete`.
-- **It checks itself.** The first deletion is confirmed by reading the conversation back, and so
-  is every 50th after that. If the phone ever says "deleted" but the message is still there,
-  msgprune stops. It also stops if the first deletion fails, or five in a row do.
+- **It checks itself, at your phone's pace.** After each deletion, your phone sends Messages for
+  Web a notice once it has actually done it. msgprune waits for that notice before the next
+  deletion, so it goes exactly as fast as your phone keeps up (deleting faster than that can jam
+  Messages for Web for hours). If five deletions in a row go unconfirmed, it stops. A phone that
+  sends no notices gets its deletions read back instead, and if one is still there, msgprune stops.
+  It also stops after five failed deletions in a row, or 25 refusals (a refusal is usually a
+  message that's already gone).
 - **Copies on request.** With `--save-to`, each file is downloaded and its size checked *before*
   its message is deleted. If a download fails, that message is left alone.
 - **Everything is logged** to a journal as it happens.
