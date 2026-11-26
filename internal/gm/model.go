@@ -112,10 +112,11 @@ type Source interface {
 }
 
 var (
-	ErrNotPaired     = errors.New("msgprune isn't paired with a phone yet: run `msgprune pair` first")
-	ErrUnpaired      = errors.New("your phone ended this pairing (or it expired): run `msgprune pair` again")
-	ErrNoResponse    = errors.New("your phone didn't answer. Check that it's on, unlocked recently, connected to the internet, and that Messages is installed and set up")
-	ErrDeleteRefused = errors.New("the phone said it couldn't delete the message")
+	ErrNotPaired      = errors.New("msgprune isn't paired with a phone yet: run `msgprune pair` first")
+	ErrUnpaired       = errors.New("your phone ended this pairing (or it expired): run `msgprune pair` again")
+	ErrNoResponse     = errors.New("your phone didn't answer. Check that it's on, unlocked recently, connected to the internet, and that Messages is installed and set up")
+	ErrDeleteRefused  = errors.New("the phone said it couldn't delete the message")
+	ErrConnectionLost = errors.New("lost the connection to Google Messages")
 	// ErrSignInEnded: Google stopped accepting msgprune's copy of the Google sign-in (usually because
 	// the browser it was copied from refreshed it). The pairing with the phone is fine; it just needs
 	// a freshly copied sign-in (`msgprune pair` asks for one, no emoji needed).

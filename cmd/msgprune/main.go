@@ -518,7 +518,33 @@ func cmdScan(ctx context.Context, args []string) error {
 		return err
 	}
 	restoring, firstPass := false, true
+	// A phone can stop answering for a few minutes in the middle of a long scan. The scan keeps its
+	// place, so wait a minute and carry on, up to 5 times in a row without progress.
+	failures := 0
+	retryLater := func(err error, progressed bool) bool {
+		if !gm.IsTransient(err) || ctx.Err() != nil {
+			return false
+		}
+		if progressed {
+			failures = 0
+		}
+		if failures++; failures > 5 {
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "\n! %v\n  Trying again in a minute (Ctrl-C to stop; the scan keeps its place either way).\n", err)
+		select {
+		case <-time.After(time.Minute):
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	stopped := func() error {
+		fmt.Fprintln(os.Stderr, "\nStopped. Run `msgprune scan` again to pick up where it left off.")
+		return nil
+	}
 	for {
+		before := inv.MessageCount()
 		src, r, err := c.open(ctx, log)
 		if err != nil {
 			if c.canRefresh(err) {
@@ -526,6 +552,12 @@ func cmdScan(ctx context.Context, args []string) error {
 					return err
 				}
 				continue
+			}
+			if retryLater(err, false) {
+				continue
+			}
+			if ctx.Err() != nil {
+				return stopped()
 			}
 			return err
 		}
@@ -553,9 +585,11 @@ func cmdScan(ctx context.Context, args []string) error {
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				fmt.Fprintln(os.Stderr, "\nStopped. Run `msgprune scan` again to pick up where it left off.")
-				return nil
+			if retryLater(err, inv.MessageCount() > before) {
+				continue
+			}
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return stopped()
 			}
 			return err
 		}

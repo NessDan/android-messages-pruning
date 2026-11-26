@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -279,7 +280,7 @@ func (c *Client) handleEvent(evt any) {
 		case isCredentialError(e.Error):
 			c.fail(c.credentialError())
 		default:
-			c.fail(fmt.Errorf("lost the connection to Google Messages: %w", e.Error))
+			c.fail(fmt.Errorf("%w: %w", ErrConnectionLost, e.Error))
 		}
 	case *gmproto.RevokePairData:
 		c.revoked.Store(true)
@@ -633,6 +634,21 @@ func saveAuth(path string, auth *libgm.AuthData) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// IsTransient reports whether err is trouble that usually passes: the phone not answering for a
+// while, or a dropped connection. Reconnecting and trying again later usually works.
+func IsTransient(err error) bool {
+	if err == nil || errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) || errors.Is(err, ErrNotPaired) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, libgm.ErrPhoneNotResponding) || errors.Is(err, ErrNoResponse) || errors.Is(err, ErrConnectionLost) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func isCredentialError(err error) bool {

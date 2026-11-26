@@ -104,6 +104,15 @@ func (inv *Inventory) Save(path string) error {
 	return os.Rename(tmp, path)
 }
 
+// MessageCount is how many messages the inventory has read so far.
+func (inv *Inventory) MessageCount() int {
+	n := 0
+	for _, c := range inv.Convs {
+		n += c.Messages
+	}
+	return n
+}
+
 // Empty reports whether nothing has been scanned yet.
 func (inv *Inventory) Empty() bool { return len(inv.Convs) == 0 }
 

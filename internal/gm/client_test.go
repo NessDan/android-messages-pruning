@@ -1,11 +1,16 @@
 package gm
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 func TestSlowPhoneNotice(t *testing.T) {
@@ -33,5 +38,27 @@ func TestSlowPhoneNotice(t *testing.T) {
 	}
 	if len(said) != 1 {
 		t.Fatalf("repeated the notice: %q", said)
+	}
+}
+
+func TestTransientErrors(t *testing.T) {
+	transient := []error{
+		libgm.ErrPhoneNotResponding,
+		fmt.Errorf("reading Mom: %w", libgm.ErrPhoneNotResponding),
+		ErrNoResponse,
+		fmt.Errorf("%w: %w", ErrConnectionLost, errors.New("EOF")),
+		context.DeadlineExceeded,
+		&net.OpError{Op: "read", Err: errors.New("connection reset by peer")},
+	}
+	for _, err := range transient {
+		if !IsTransient(err) {
+			t.Errorf("%v should be worth trying again", err)
+		}
+	}
+	for _, err := range []error{nil, ErrSignInEnded, ErrUnpaired, context.Canceled, ErrDeleteRefused,
+		fmt.Errorf("while reading %q: %w", "Mom", ErrSignInEnded)} {
+		if IsTransient(err) {
+			t.Errorf("%v shouldn't be retried as is", err)
+		}
 	}
 }
