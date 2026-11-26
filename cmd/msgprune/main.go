@@ -622,6 +622,8 @@ func cmdPrune(ctx context.Context, args []string) error {
 	apply := fs.Bool("apply", false, "actually delete (otherwise this only previews)")
 	yes := fs.Bool("yes", false, "don't ask for confirmation")
 	saveTo := fs.String("save-to", "", "download a copy of each attachment to this folder before deleting it")
+	noCheck := fs.Bool("no-check", false, "don't read deletions back to confirm them, for a phone too slow to answer;\n"+
+		"trusts the phone's answer to each deletion and makes one per second")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -727,6 +729,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 			SaveInv:    func() error { return inv.Save(c.path("inventory.json")) },
 			JournalDir: c.path("journals"),
 			SaveTo:     *saveTo,
+			NoCheck:    *noCheck,
 			Rules:      prune.DescribeRules(f),
 			Out:        os.Stdout,
 		})
@@ -765,6 +768,12 @@ func cmdPrune(ctx context.Context, args []string) error {
 		}
 		if res.Failed > 0 {
 			fmt.Printf("%s couldn't be deleted (details in the journal).\n", ui.Plural(res.Failed, "message", "messages"))
+			if *noCheck {
+				fmt.Println("Without read-backs, a message an earlier run already deleted counts here too.")
+			}
+		}
+		if *noCheck && res.Deleted > 0 {
+			fmt.Println("These deletions weren't read back (--no-check); the phone said yes to each one.")
 		}
 		if res.Saved > 0 {
 			fmt.Printf("Copies saved: %s files in %s\n", ui.Count(res.Saved), ui.Home(*saveTo))

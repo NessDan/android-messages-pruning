@@ -20,7 +20,7 @@ const MB = 1_000_000
 func TestMain(m *testing.M) {
 	// Wait for a busy fake phone in milliseconds, not minutes.
 	phoneWait, stillThereGrace, pollInterval = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
-	slowReadBack, cooldown = 20*time.Millisecond, time.Millisecond
+	slowReadBack, cooldown, checkedPace = 20*time.Millisecond, time.Millisecond, time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -244,6 +244,44 @@ func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
 	}
 	if n := len(Select(inv, DefaultFilters())); n != 0 {
 		t.Fatalf("%d candidates left in the inventory", n)
+	}
+}
+
+// --no-check, for a phone too slow to read back: it never reads back, and a message an earlier
+// run already deleted (the phone refuses it) doesn't stop the run.
+func TestNoCheckDeletesWithoutReadingBack(t *testing.T) {
+	f := testPhone()
+	inv := scanned(t, f)
+	cands := Select(inv, DefaultFilters())
+	if err := f.DeleteMessage(context.Background(), cands[0].Msg); err != nil { // an earlier, unconfirmed deletion
+		t.Fatal(err)
+	}
+	f.SilentReads = 1 << 30 // any read-back would hang the run
+	opts := applyOpts(t, f, inv)
+	opts.NoCheck = true
+	res, err := Apply(context.Background(), cands, opts)
+	if err != nil || res.Deleted != 3 || res.Failed != 1 || res.Verified {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if f.SilentReads != 1<<30 {
+		t.Fatalf("read back %d times", 1<<30-f.SilentReads)
+	}
+}
+
+func TestNoCheckStillStopsAfterFiveFailuresInARow(t *testing.T) {
+	var msgs []gm.Message
+	for i := 0; i < 12; i++ {
+		msgs = append(msgs, gm.Message{ID: "m" + string(rune('a'+i)), ConversationID: "c", Time: day("2020-01-01").Add(time.Duration(i) * time.Hour),
+			OnPhone: true, Media: media("video/mp4", 10*MB)})
+	}
+	phone := gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
+	phone.RefuseDeletes = true
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.NoCheck = true
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || res.Failed != 5 {
+		t.Fatalf("want a stop after 5 refusals in a row; got err=%v res=%+v", err, res)
 	}
 }
 

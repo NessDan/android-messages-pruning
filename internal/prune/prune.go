@@ -303,7 +303,13 @@ type Options struct {
 	SaveTo     string // optional folder for copies
 	Rules      string
 	Out        io.Writer
+	// NoCheck skips reading deletions back, for a phone too slow to answer that: msgprune trusts
+	// the phone's answer to each deletion and makes one every checkedPace instead.
+	NoCheck bool
 }
+
+// The pace without read-backs: at three a second, a real phone fell minutes behind.
+var checkedPace = time.Second
 
 // Result of Apply.
 type Result struct {
@@ -433,7 +439,8 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 	for _, c := range cands {
 		totalBytes += c.Size
 	}
-	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "bytes": totalBytes, "save_to": o.SaveTo})
+	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "bytes": totalBytes, "save_to": o.SaveTo,
+		"checked": !o.NoCheck})
 	defer func() {
 		journal("run_end", map[string]any{"deleted": res.Deleted, "bytes": res.Bytes, "failed": res.Failed,
 			"saved": res.Saved, "interrupted": res.Interrupted})
@@ -481,7 +488,15 @@ loop:
 
 		// Read the message back before deleting it: every message until that has found one, then
 		// every verifyEvery-th. A message that isn't there any more is skipped below.
-		check := (!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0)
+		check := !o.NoCheck && ((!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0))
+		if o.NoCheck && i > 0 {
+			select {
+			case <-time.After(checkedPace):
+			case <-ctx.Done():
+				res.Interrupted = true
+				break loop
+			}
+		}
 		gone := false
 		if check {
 			asked := time.Now()
@@ -539,7 +554,9 @@ loop:
 			res.Failed++
 			consecutiveFailures++
 			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
-			if res.Deleted == 0 {
+			// Without read-backs, a message an earlier run already deleted can't be told apart from a
+			// refusal, so only failures in a row stop the run.
+			if res.Deleted == 0 && !o.NoCheck {
 				progress.Done("")
 				return res, fmt.Errorf("%w: the first deletion failed (%v), so nothing else was touched", ErrStopped, err)
 			}

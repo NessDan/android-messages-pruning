@@ -184,6 +184,7 @@ estimated sizes for older attachments.
 | `--limit 5` | Stop after this many messages. |
 | `--largest-first` | Take the biggest first instead of the oldest first (great with `--limit`). |
 | `--save-to ~/Messages-media` | Download a copy of each attachment before deleting it. |
+| `--no-check` | Don't read deleted messages back to confirm them. Only for a phone too slow to answer that; deletes one per second. |
 | `--apply` | Actually delete. Without it, `prune` only previews. |
 | `--yes` | Don't ask for confirmation. |
 
