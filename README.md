@@ -216,12 +216,14 @@ keeps its files), `--verbose` (debug logs).
   with text, a subject line or a location stays, and so does media that was never downloaded.
 - **You see it first.** `prune` previews unless you add `--apply`, then asks you to type `delete`.
 - **It checks itself, at your phone's pace.** After each deletion, your phone sends Messages for
-  Web a notice once it has actually done it. msgprune waits for that notice before the next
-  deletion, so it goes exactly as fast as your phone keeps up (deleting faster than that can jam
-  Messages for Web for hours). If five deletions in a row go unconfirmed, it stops. A phone that
-  sends no notices gets its deletions read back instead, and if one is still there, msgprune stops.
-  It also stops after five failed deletions in a row, or 25 refusals (a refusal is usually a
-  message that's already gone).
+  Web a notice once it has actually done it, usually within a quarter of a second. msgprune waits
+  up to a second for that notice before the next deletion, so it goes about as fast as your phone
+  keeps up. If more than 25 deletions are ever waiting for notices, it pauses until the phone
+  catches up (deleting faster than the phone keeps up can jam Messages for Web for hours), and it
+  stops if the phone confirms nothing for 5 minutes. A phone that sends no notices gets its
+  deletions read back instead, and if one is still there, msgprune stops. It also stops after
+  five failed deletions in a row, or 25 refusals (a refusal is usually a message that's already
+  gone).
 - **Copies on request.** With `--save-to`, each file is downloaded and its size checked *before*
   its message is deleted. If a download fails, that message is left alone.
 - **Everything is logged** to a journal as it happens.

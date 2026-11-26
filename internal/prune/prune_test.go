@@ -22,7 +22,8 @@ func TestMain(m *testing.M) {
 	// Wait for a busy fake phone in milliseconds, not minutes.
 	phoneWait, stillThereGrace, pollInterval = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
 	slowReadBack, cooldown, checkedPace = 20*time.Millisecond, time.Millisecond, time.Millisecond
-	noticeWait, firstNotice, finishWait, noticeTick = 100*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, 5*time.Millisecond
+	noticeWait, firstNotice, finishWait, noticeTick = 50*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond, 5*time.Millisecond
+	lostAfter, silenceStop, maxBehind, resumeBelow = time.Second, 300*time.Millisecond, 5, 1
 	os.Exit(m.Run())
 }
 
@@ -336,8 +337,23 @@ func TestGoesOnWhenANoticeIsLost(t *testing.T) {
 	if err != nil || res.Deleted != 6 || res.Confirmed != 5 || res.Unconfirmed != 1 {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
-	if ev := journalEvents(t, res.Journal); ev["unconfirmed"] != 1 || ev["no_notice_yet"] != 1 {
+	if ev := journalEvents(t, res.Journal); ev["unconfirmed"] != 1 {
 		t.Fatalf("journal: %v", ev)
+	}
+}
+
+// A phone that confirms more slowly than msgprune deletes: once more than maxBehind deletions
+// wait for notices, it pauses until the phone catches up, and every deletion gets confirmed.
+func TestPausesWhenThePhoneFallsBehind(t *testing.T) {
+	phone := manyVideos(15)
+	phone.NoticeEvery = 120 * time.Millisecond // slower than noticeWait
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if err != nil || res.Deleted != 15 || res.Confirmed != 15 || res.Unconfirmed != 0 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["paused"] == 0 {
+		t.Fatalf("never paused for the phone, journal: %v", ev)
 	}
 }
 
@@ -347,8 +363,8 @@ func TestStopsWhenTheNoticesStop(t *testing.T) {
 	phone.NoticesUntil = 4
 	inv := scanned(t, phone)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
-	if !errors.Is(err, ErrStopped) || res.Deleted != 4+maxNoNoticeRow || res.Unconfirmed != maxNoNoticeRow {
-		t.Fatalf("got err=%v res=%+v", err, res)
+	if !errors.Is(err, ErrStopped) || res.Confirmed != 4 || res.Deleted != 4+maxBehind+1 {
+		t.Fatalf("want a stop once %d deletions waited and the phone stayed silent; got err=%v res=%+v", maxBehind+1, err, res)
 	}
 }
 

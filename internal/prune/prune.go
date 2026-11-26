@@ -470,7 +470,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 		for _, d := range p.outstanding {
 			journal("unconfirmed", d.info)
 		}
-		res.Unconfirmed = len(p.outstanding)
+		res.Unconfirmed = p.lost + len(p.outstanding)
 		res.CheckedBy = checkedBy[mode]
 		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 && took > 0 {
 			res.PerSecond = float64(pacedCount) / took.Seconds()
@@ -485,9 +485,9 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 
 	progress := ui.NewProgress()
 	start := time.Now()
-	refused, failed, noNotice := 0, 0, 0 // in a row
-	canVerify := false                   // byReadBack: the read-back has found a message, so it can confirm deletions
-	unseen := 0                          // byReadBack: messages it didn't find before that
+	refused, failed := 0, 0 // in a row
+	canVerify := false      // byReadBack: the read-back has found a message, so it can confirm deletions
+	unseen := 0             // byReadBack: messages it didn't find before that
 
 	accept := func(c Candidate, info map[string]any) {
 		res.Deleted++
@@ -569,6 +569,37 @@ loop:
 		check := mode == byReadBack && ((!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0))
 		gone := false
 		switch {
+		case mode == byNotices:
+			for _, d := range p.expire() {
+				journal("unconfirmed", d.info)
+			}
+			if len(p.outstanding) > maxBehind {
+				journal("paused", map[string]any{"unconfirmed": len(p.outstanding)})
+			}
+			for len(p.outstanding) > maxBehind || (p.silent() && len(p.outstanding) > resumeBelow) {
+				if p.silent() {
+					progress.Done("")
+					return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
+						"Run the same command again later to carry on", ErrStopped, ui.Duration(silenceStop))
+				}
+				progress.Update(fmt.Sprintf("%s · letting the phone catch up (%d unconfirmed)", head, len(p.outstanding)))
+				select {
+				case id := <-p.notices:
+					if p.got(id) {
+						confirmed(1)
+					}
+				case <-time.After(noticeTick):
+					for _, d := range p.expire() {
+						journal("unconfirmed", d.info)
+					}
+				case <-ctx.Done():
+					res.Interrupted = true
+					break loop
+				}
+				if len(p.outstanding) <= resumeBelow {
+					break
+				}
+			}
 		case mode == unchecked:
 			select {
 			case <-time.After(checkedPace):
@@ -691,23 +722,11 @@ loop:
 			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
 			accept(c, info)
 			pacedCount++
-			n, ok := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming)
+			n, _ := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming)
 			confirmed(n)
 			if ctx.Err() != nil {
 				res.Interrupted = true
 				break loop
-			}
-			if ok {
-				noNotice = 0
-				continue
-			}
-			// No notice yet: it may just be late. Several in a row means the phone has stopped
-			// keeping up, so stop rather than pile on more.
-			journal("no_notice_yet", info)
-			if noNotice++; noNotice >= maxNoNoticeRow {
-				progress.Done("")
-				return res, fmt.Errorf("%w: the phone accepted %d deletions in a row but hasn't confirmed them, so it may be "+
-					"falling behind. Run the same command again later to carry on", ErrStopped, noNotice)
 			}
 		case byReadBack:
 			if check && canVerify && !gone {
@@ -727,7 +746,7 @@ loop:
 		}
 	}
 
-	// Give the phone a little time to confirm the last deletions.
+	// Wait for the last notices, for as long as they keep coming (up to finishWait between two).
 	if mode == byNotices && !res.Interrupted {
 		deadline := time.Now().Add(finishWait)
 	wait:
@@ -738,6 +757,7 @@ loop:
 			case id := <-p.notices:
 				if p.got(id) {
 					confirmed(1)
+					deadline = time.Now().Add(finishWait) // still coming: keep waiting
 				}
 			case <-time.After(noticeTick):
 			case <-ctx.Done():
