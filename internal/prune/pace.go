@@ -11,7 +11,9 @@ import (
 // phone, deleting three a second without waiting made the notices fall minutes behind, and every
 // other request then waited behind them for hours.
 var (
-	noticeWait     = 2 * time.Minute  // how long to wait for one deletion's notice before going on
+	// A notice normally comes back within a second. On a real phone, 1 in 200 never came, so after
+	// noticeWait the run goes on (and stops after maxNoNoticeRow in a row).
+	noticeWait     = 15 * time.Second
 	maxNoNoticeRow = 5                // deletions in a row without a notice before stopping
 	firstNotice    = 30 * time.Second // no notice for the first deletion by then: the phone doesn't send them
 	finishWait     = 2 * time.Minute  // at the end, how long to wait for notices still on their way

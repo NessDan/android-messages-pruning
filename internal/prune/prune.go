@@ -528,7 +528,8 @@ loop:
 			res.Interrupted = true
 			break
 		}
-		status := fmt.Sprintf("Deleting %s/%s · %s freed", ui.Count(i), ui.Count(len(cands)), ui.Size(res.Bytes))
+		head := fmt.Sprintf("Deleting %s/%s", ui.Count(i), ui.Count(len(cands)))
+		status := fmt.Sprintf("%s · %s freed", head, ui.Size(res.Bytes))
 		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 {
 			status += fmt.Sprintf(" · %.1f a second", float64(pacedCount)/took.Seconds())
 		}
@@ -536,11 +537,10 @@ loop:
 		waiting := func(waited time.Duration) {
 			progress.Update(fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
 		}
-		confirming := func(status string) func(time.Duration) {
-			return func(waited time.Duration) {
-				if waited >= 3*time.Second {
-					progress.Update(fmt.Sprintf("%s · waiting for the phone to confirm (%s)", status, ui.Duration(waited)))
-				}
+		// While waiting, the line leads with that: a narrow terminal cuts off the end of it.
+		confirming := func(waited time.Duration) {
+			if waited >= 3*time.Second {
+				progress.Update(fmt.Sprintf("%s · waiting for the phone to confirm (%s)", head, ui.Duration(waited)))
 			}
 		}
 		catchingUp := func(waited time.Duration) {
@@ -655,7 +655,7 @@ loop:
 		case learning:
 			// Does this phone confirm deletions with notices? The first one tells.
 			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
-			n, ok := p.waitFor(ctx, c.Msg.ID, firstNotice, confirming(status))
+			n, ok := p.waitFor(ctx, c.Msg.ID, firstNotice, confirming)
 			confirmed(n)
 			if ok {
 				mode = byNotices
@@ -691,7 +691,7 @@ loop:
 			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
 			accept(c, info)
 			pacedCount++
-			n, ok := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming(status))
+			n, ok := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming)
 			confirmed(n)
 			if ctx.Err() != nil {
 				res.Interrupted = true
