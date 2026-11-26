@@ -196,8 +196,8 @@ keeps its files), `--verbose` (debug logs).
   messages.google.com tab will say it's being used elsewhere; click "Use here" afterwards.
 - **Your phone has to be on and online** while msgprune runs, ideally awake with Google Messages
   open and on the charger (see the tip under step 2).
-- **Trash:** if your version of Messages has a Trash folder, deleted messages may stay there for
-  30 days. Empty it to get the space back sooner.
+- **No Trash:** Messages' Trash only keeps whole deleted conversations. Messages that msgprune
+  deletes don't go there, so they're gone for good.
 - **Settings shows more than the scan.** Settings > Apps > Messages counts Messages' database,
   caches and anything else it keeps. The scan counts attachments, which is what you can delete.
 - **What msgprune keeps on your computer** (in `~/Library/Application Support/msgprune` on a Mac,
@@ -238,8 +238,9 @@ Apps > Messages shows the real total, and how much it drops after a prune.
 **Does it work with Samsung Messages or other texting apps?** No, it needs Google Messages. For
 other apps, see [msgprune-adb](#other-texting-apps-msgprune-adb).
 
-**Can I undo a deletion?** Messages' Trash (if your version has it) keeps deleted items for 30
-days. For a copy that's yours, use `--save-to`.
+**Can I undo a deletion?** No. Messages' Trash only keeps whole conversations, and msgprune deletes
+single messages. For a copy that's yours, use `--save-to`. It can only copy attachments Google can
+still hand out, mostly recent ones, and msgprune won't delete a message whose copy failed.
 
 **Does anything go to a server?** Only the same traffic Messages for Web sends, between your
 computer, Google's relay and your phone. msgprune has no server of its own and sends nothing anywhere else.

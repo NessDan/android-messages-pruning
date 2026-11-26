@@ -765,7 +765,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 			fmt.Printf("Copies saved: %s files in %s\n", ui.Count(res.Saved), ui.Home(*saveTo))
 		}
 		if res.Deleted > 0 && !c.demo {
-			fmt.Println("If your Messages app has a Trash folder, the space comes back once it's emptied (or after 30 days).")
+			fmt.Println("These don't go to Messages' Trash, which only keeps whole conversations: they're gone for good.")
 		}
 	}
 	if res.Interrupted {
