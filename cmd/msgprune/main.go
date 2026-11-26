@@ -34,7 +34,7 @@ const usage = `msgprune: free up space in Google Messages by deleting big photos
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
-  msgprune pair              Link to your phone (sign in from a private window, tap the emoji)
+  msgprune pair              Link to your phone (copy a sign-in from your browser, tap the emoji)
   msgprune scan              See what's using the space (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
   msgprune status            Show pairing and the last scan
@@ -209,8 +209,8 @@ func newFlags(name, help string) *flag.FlagSet {
 func cmdPair(ctx context.Context, args []string) error {
 	var c common
 	fs := newFlags("pair", "msgprune pair: link msgprune to your phone through your Google account, the way\n"+
-		"Messages for Web pairs. You sign in to Google in a private window of your own browser, copy one\n"+
-		"request from it, then tap a matching emoji on your phone.")
+		"Messages for Web pairs. You copy one request from your own browser, which carries your Google\n"+
+		"sign-in, then tap a matching emoji on your phone.")
 	c.register(fs)
 	force := fs.Bool("force", false, "pair again even if already paired")
 	window := fs.Bool("window", false, "instead, sign in to Google in a separate temporary browser window msgprune opens")
@@ -799,11 +799,13 @@ func cmdStatus(args []string) error {
 	if err == nil && !inv.Empty() {
 		var n int
 		var b int64
+		estimated := false
 		for _, cv := range inv.Convs {
 			for _, m := range cv.Items {
 				if m.OnPhone {
 					n++
 					b += m.MediaSize()
+					estimated = estimated || m.HasEstimate()
 				}
 			}
 		}
@@ -811,8 +813,12 @@ func cmdStatus(args []string) error {
 		if !inv.Complete() {
 			state = "incomplete"
 		}
+		size := ui.Size(b)
+		if estimated {
+			size = "≈ " + size
+		}
 		fmt.Printf("Last scan: %s (%s): %s conversations, %s photos/videos/files, %s.\n",
-			inv.UpdatedAt.Format("2006-01-02 15:04"), state, ui.Count(len(inv.Convs)), ui.Count(n), ui.Size(b))
+			inv.UpdatedAt.Format("2006-01-02 15:04"), state, ui.Count(len(inv.Convs)), ui.Count(n), size)
 	} else {
 		fmt.Println("No scan yet.")
 	}

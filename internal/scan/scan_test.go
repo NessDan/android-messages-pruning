@@ -241,3 +241,33 @@ func TestUnfinishedScanCarriesOnWithItsConversationList(t *testing.T) {
 	}
 	sameAsFreshScan(t, f, inv)
 }
+
+// An unfinished scan is saved before sizes are estimated; loading it must fill them in, or
+// previews would count only the few attachments Google reported a size for.
+func TestLoadEstimatesSizesOfAnUnfinishedScan(t *testing.T) {
+	inv := New()
+	inv.Unfinished = true
+	c := &Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}
+	for i := 0; i < 6; i++ {
+		c.Items = append(c.Items, gm.Message{ID: fmt.Sprint("sized", i), OnPhone: true,
+			Media: []gm.Media{{ID: fmt.Sprint("m", i), MimeType: "video/mp4", Size: int64(10+i) * 1_000_000}}})
+	}
+	c.Items = append(c.Items, gm.Message{ID: "unsized", OnPhone: true,
+		Media: []gm.Media{{ID: "u", MimeType: "video/mp4"}}})
+	inv.Convs["c"] = c
+	path := filepath.Join(t.TempDir(), "inventory.json")
+	if err := inv.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := got.Convs["c"].Items
+	if x := items[6].Media[0]; !x.Estimated || x.Size != 13_000_000 {
+		t.Fatalf("unsized video: want this phone's typical 13 MB, marked as an estimate; got %+v", x)
+	}
+	if x := items[0].Media[0]; x.Estimated || x.Size != 10_000_000 {
+		t.Fatalf("a reported size changed: %+v", x)
+	}
+}

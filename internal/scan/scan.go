@@ -84,6 +84,9 @@ func Load(path string) (*Inventory, error) {
 	if inv.Convs == nil {
 		inv.Convs = map[string]*Conv{}
 	}
+	// A scan estimates missing sizes when it finishes. An unfinished one was saved without
+	// them, and its previews would count only the few attachments Google gave a size for.
+	EstimateSizes(inv)
 	return inv, nil
 }
 
