@@ -50,6 +50,19 @@ type common struct {
 	dataDir string
 	demo    bool
 	verbose bool
+	// The app sets these: how a run gets a fresh copy of the Google sign-in, and where notices
+	// go. The commands leave them nil and ask, or print, in the terminal.
+	getSignIn func(ctx context.Context, midRun bool) (map[string]string, error)
+	notify    func(msg string)
+}
+
+// say passes a notice on to the person.
+func (c *common) say(msg string) {
+	if c.notify != nil {
+		c.notify(msg)
+		return
+	}
+	notice(msg)
 }
 
 func (c *common) register(fs *flag.FlagSet) {
@@ -110,7 +123,7 @@ func (c *common) open(ctx context.Context, log zerolog.Logger) (gm.Source, bool,
 		return src, false, err
 	}
 	fmt.Fprint(os.Stderr, "Connecting to your phone… ")
-	cli, err := gm.Open(ctx, c.path("session.json"), log, notice)
+	cli, err := gm.Open(ctx, c.path("session.json"), log, c.say)
 	if err != nil {
 		fmt.Fprintln(os.Stderr)
 		return nil, false, err
@@ -358,16 +371,22 @@ func readCopiedSignIn(ctx context.Context, paste bool) (map[string]string, error
 // refreshSignIn gives the existing pairing a freshly copied Google sign-in and checks it connects.
 // midRun is true when it interrupts a scan or prune.
 func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bool) (map[string]string, error) {
-	fmt.Println()
-	if midRun {
-		// Ring the terminal bell: this can happen long into a run, while nobody's looking.
-		fmt.Println("\aGoogle ended msgprune's sign-in (your browser refreshed it). To carry on, copy it again:")
+	var cookies map[string]string
+	var err error
+	if c.getSignIn != nil {
+		cookies, err = c.getSignIn(ctx, midRun)
 	} else {
-		fmt.Println("msgprune is already paired with your phone; it just needs a fresh copy of your Google sign-in.")
+		fmt.Println()
+		if midRun {
+			// Ring the terminal bell: this can happen long into a run, while nobody's looking.
+			fmt.Println("\aGoogle ended msgprune's sign-in (your browser refreshed it). To carry on, copy it again:")
+		} else {
+			fmt.Println("msgprune is already paired with your phone; it just needs a fresh copy of your Google sign-in.")
+		}
+		fmt.Println("  Reload https://messages.google.com/web/config in your browser with the developer tools open on")
+		fmt.Println("  Network, right-click \"config\" > Copy > Copy all as cURL, then press Enter here (Ctrl-C to stop).")
+		cookies, err = readCopiedSignIn(ctx, false)
 	}
-	fmt.Println("  Reload https://messages.google.com/web/config in your browser with the developer tools open on")
-	fmt.Println("  Network, right-click \"config\" > Copy > Copy all as cURL, then press Enter here (Ctrl-C to stop).")
-	cookies, err := readCopiedSignIn(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +394,11 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 	if err != nil {
 		return cookies, err
 	}
-	fmt.Printf("  Signed in again as %s.\n", email)
+	if c.getSignIn != nil {
+		c.say("Signed in again as " + email + ".")
+	} else {
+		fmt.Printf("  Signed in again as %s.\n", email)
+	}
 	if midRun {
 		return cookies, nil // the scan or prune reconnects right away, which checks the pairing
 	}
@@ -391,7 +414,7 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 
 // canRefresh says whether an error can be fixed by copying the sign-in again, right now.
 func (c *common) canRefresh(err error) bool {
-	return !c.demo && errors.Is(err, gm.ErrSignInEnded) && ui.IsTerminal(os.Stdin)
+	return !c.demo && errors.Is(err, gm.ErrSignInEnded) && (c.getSignIn != nil || ui.IsTerminal(os.Stdin))
 }
 
 // signInWithWindow opens a separate, temporary browser window for signing in.
@@ -517,83 +540,13 @@ func cmdScan(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	restoring, firstPass := false, true
-	// A phone can stop answering for a few minutes in the middle of a long scan. The scan keeps its
-	// place, so wait a minute and carry on, up to 5 times in a row without progress.
-	failures := 0
-	retryLater := func(err error, progressed bool) bool {
-		if !gm.IsTransient(err) || ctx.Err() != nil {
-			return false
+	restoring, err := c.runScan(ctx, log, inv, scanRun{Refresh: *refresh, Workers: *workers, PageSize: *pageSize})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, "\nStopped. Run `msgprune scan` again to pick up where it left off.")
+			return nil
 		}
-		if progressed {
-			failures = 0
-		}
-		if failures++; failures > 5 {
-			return false
-		}
-		fmt.Fprintf(os.Stderr, "\n! %v\n  Trying again in a minute (Ctrl-C to stop; the scan keeps its place either way).\n", err)
-		select {
-		case <-time.After(time.Minute):
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
-	stopped := func() error {
-		fmt.Fprintln(os.Stderr, "\nStopped. Run `msgprune scan` again to pick up where it left off.")
-		return nil
-	}
-	for {
-		before := inv.MessageCount()
-		src, r, err := c.open(ctx, log)
-		if err != nil {
-			if c.canRefresh(err) {
-				if _, err := refreshSignIn(ctx, &c, log, true); err != nil {
-					return err
-				}
-				continue
-			}
-			if retryLater(err, false) {
-				continue
-			}
-			if ctx.Err() != nil {
-				return stopped()
-			}
-			return err
-		}
-		if cli, ok := src.(*gm.Client); ok {
-			cli.PageSize = int64(*pageSize)
-		}
-		// Only the first pass honours --refresh; after a sign-in refresh, carry on where it stopped.
-		st, err := scan.Run(ctx, src, inv, scan.Options{Refresh: *refresh && firstPass, Workers: *workers,
-			Save: func() error { return inv.Save(invPath) }})
-		firstPass = false
-		if cli, ok := src.(*gm.Client); ok {
-			restoring = restoring || r || cli.Restoring()
-		}
-		src.Close()
-		log.Info().Int("conversations", st.Conversations).Int("reread", st.Reread).Int("reused", st.Reused).
-			Int("messages", st.Messages).Dur("took", st.Duration).Int("workers", *workers).
-			Int("page_size", *pageSize).Bool("list_reused", st.ListReused).Err(err).Msg("Scan pass finished")
-		if saveErr := inv.Save(invPath); err == nil {
-			err = saveErr
-		}
-		if c.canRefresh(err) {
-			if _, err := refreshSignIn(ctx, &c, log, true); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil {
-			if retryLater(err, inv.MessageCount() > before) {
-				continue
-			}
-			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-				return stopped()
-			}
-			return err
-		}
-		break
+		return err
 	}
 	text := report.Scan(inv, *top, restoring)
 	fmt.Println()
@@ -715,53 +668,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 	}
 	log, closeLog := c.logger()
 	defer closeLog()
-	var res prune.Result
-	var applyErr error
-	remaining := cands
-	for {
-		src, _, err := c.open(ctx, log)
-		if err != nil {
-			if c.canRefresh(err) {
-				if _, err := refreshSignIn(ctx, &c, log, true); err != nil {
-					return err
-				}
-				continue
-			}
-			return err
-		}
-		r, err := prune.Apply(ctx, remaining, prune.Options{
-			Source:     src,
-			Inventory:  inv,
-			SaveInv:    func() error { return inv.Save(c.path("inventory.json")) },
-			JournalDir: c.path("journals"),
-			SaveTo:     *saveTo,
-			NoCheck:    *noCheck,
-			Rules:      prune.DescribeRules(f),
-			Out:        os.Stdout,
-		})
-		src.Close()
-		res.Deleted += r.Deleted
-		res.Bytes += r.Bytes
-		res.Failed += r.Failed
-		res.Saved += r.Saved
-		res.AlreadyGone += r.AlreadyGone
-		res.Confirmed += r.Confirmed
-		res.Unconfirmed += r.Unconfirmed
-		if r.CheckedBy != "" {
-			res.CheckedBy, res.PerSecond = r.CheckedBy, r.PerSecond
-		}
-		res.Interrupted = r.Interrupted
-		res.Journal = r.Journal
-		if c.canRefresh(err) {
-			if _, err := refreshSignIn(ctx, &c, log, true); err != nil {
-				return err
-			}
-			remaining = prune.StillPending(remaining)
-			continue
-		}
-		applyErr = err
-		break
-	}
+	res, applyErr := c.runPrune(ctx, log, inv, cands, pruneRun{SaveTo: *saveTo, NoCheck: *noCheck, Rules: prune.DescribeRules(f)})
 	fmt.Println()
 	if res.Deleted > 0 || res.Failed > 0 {
 		freed := ui.Size(res.Bytes)

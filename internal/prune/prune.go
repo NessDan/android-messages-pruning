@@ -318,6 +318,15 @@ type Options struct {
 	// NoCheck: for a phone that sends no deletion notices, don't read deletions back either (it's
 	// too slow to answer); trust its answer to each deletion and make one every checkedPace.
 	NoCheck bool
+	// OnProgress, if set, hears how far the run is, with the status line.
+	OnProgress func(Progress)
+}
+
+// Progress is how far a run is.
+type Progress struct {
+	Done, Total int // messages tried so far, and in all
+	Bytes       int64
+	Line        string
 }
 
 // The pace with no way to check: at three a second, a real phone fell minutes behind.
@@ -496,6 +505,12 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 	}()
 
 	progress := ui.NewProgress()
+	show := func(done int, line string) {
+		progress.Update(line)
+		if o.OnProgress != nil {
+			o.OnProgress(Progress{Done: done, Total: len(cands), Bytes: res.Bytes, Line: line})
+		}
+	}
 	start := time.Now()
 	refused, failed := 0, 0 // in a row
 	canVerify := false      // byReadBack: the read-back has found a message, so it can confirm deletions
@@ -545,18 +560,18 @@ loop:
 		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 {
 			status += fmt.Sprintf(" · %.1f a second", float64(pacedCount)/took.Seconds())
 		}
-		progress.Update(status + ui.ETA(start, i, len(cands)))
+		show(i, status+ui.ETA(start, i, len(cands)))
 		waiting := func(waited time.Duration) {
-			progress.Update(fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
+			show(i, fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
 		}
 		// While waiting, the line leads with that: a narrow terminal cuts off the end of it.
 		confirming := func(waited time.Duration) {
 			if waited >= 3*time.Second {
-				progress.Update(fmt.Sprintf("%s · waiting for the phone to confirm (%s)", head, ui.Duration(waited)))
+				show(i, fmt.Sprintf("%s · waiting for the phone to confirm (%s)", head, ui.Duration(waited)))
 			}
 		}
 		catchingUp := func(waited time.Duration) {
-			progress.Update(fmt.Sprintf("%s · letting the phone catch up on deletions (%s)", status, ui.Duration(waited)))
+			show(i, fmt.Sprintf("%s · letting the phone catch up on deletions (%s)", status, ui.Duration(waited)))
 		}
 		info := map[string]any{"message": c.Msg.ID, "conversation": c.Conv.Name,
 			"time": c.Msg.Time.Format(time.RFC3339), "size": c.Size, "type": c.Msg.Category()}
@@ -594,7 +609,7 @@ loop:
 					return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
 						"Run the same command again later to carry on", ErrStopped, ui.Duration(silenceStop))
 				}
-				progress.Update(fmt.Sprintf("%s · letting the phone catch up (%d unconfirmed)", head, len(p.outstanding)))
+				show(i, fmt.Sprintf("%s · letting the phone catch up (%d unconfirmed)", head, len(p.outstanding)))
 				select {
 				case id := <-p.notices:
 					if p.got(id) {
@@ -763,7 +778,7 @@ loop:
 		deadline := time.Now().Add(finishWait)
 	wait:
 		for len(p.outstanding) > 0 && time.Now().Before(deadline) {
-			progress.Update(fmt.Sprintf("Deleted %s/%s · waiting for the phone to confirm the last %d",
+			show(len(cands), fmt.Sprintf("Deleted %s/%s · waiting for the phone to confirm the last %d",
 				ui.Count(res.Deleted), ui.Count(len(cands)), len(p.outstanding)))
 			select {
 			case id := <-p.notices:

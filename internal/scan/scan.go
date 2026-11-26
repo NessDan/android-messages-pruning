@@ -175,6 +175,14 @@ type Options struct {
 	Refresh bool         // re-read every conversation in full, even unchanged ones
 	Save    func() error // called every few seconds and at the end, so an interrupted scan resumes
 	Workers int          // conversations read at the same time (default 1)
+	// OnProgress, if set, hears how far the scan is, a few times a second.
+	OnProgress func(Progress)
+}
+
+// Progress is how far a scan is. Total is 0 while it lists the conversations.
+type Progress struct {
+	Done, Total, Messages, Attachments int
+	Line                               string // the same, as the status line
 }
 
 // Stats summarizes one scan run.
@@ -245,6 +253,9 @@ func Run(ctx context.Context, src gm.Source, inv *Inventory, opts Options) (Stat
 	}
 	if convs == nil {
 		s.progress.Update("Listing conversations…")
+		if opts.OnProgress != nil {
+			opts.OnProgress(Progress{Line: "Listing conversations…"})
+		}
 		var err error
 		if convs, err = src.Conversations(ctx); err != nil {
 			s.progress.Done("")
@@ -484,6 +495,10 @@ func (s *scanner) show() {
 	}
 	s.lastShow = time.Now()
 	msgs, media := s.totals()
-	s.progress.Update(fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s attachments · %s",
-		s.done, s.total, ui.Count(msgs), ui.Count(media), ui.Duration(time.Since(s.started))))
+	line := fmt.Sprintf("Scanning %d/%d conversations · %s messages · %s attachments · %s",
+		s.done, s.total, ui.Count(msgs), ui.Count(media), ui.Duration(time.Since(s.started)))
+	s.progress.Update(line)
+	if s.opts.OnProgress != nil {
+		s.opts.OnProgress(Progress{Done: s.done, Total: s.total, Messages: msgs, Attachments: media, Line: line})
+	}
 }
