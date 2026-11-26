@@ -12,6 +12,9 @@ const key = (() => {
   try { return sessionStorage.getItem("msgprune-key") || ""; } catch (_) { return ""; }
 })();
 
+// A new key in the address (msgprune was started again on the same port): start over with it.
+window.addEventListener("hashchange", () => { if (/k=[0-9a-f]+/.test(location.hash)) location.reload(); });
+
 const $ = (id) => document.getElementById(id);
 
 async function api(path, body) {
@@ -24,7 +27,11 @@ async function api(path, body) {
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch (_) { data = { error: text.trim() }; }
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    const err = new Error(data.error || res.statusText);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -58,13 +65,16 @@ function el(tag, attrs, ...children) {
 
 function showAlert(msg) {
   const a = $("alert");
+  const changed = (msg || "") !== a.textContent;
   a.textContent = msg || "";
   a.hidden = !msg;
+  if (msg && changed) a.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 // ----- state --------------------------------------------------------------------------------------
 
 let state = null;
+let actionError = ""; // what went wrong with the last button press, shown until the next one
 let report = null;
 let reportFor = ""; // the scan time the report belongs to
 let lastJob = null;
@@ -73,8 +83,11 @@ async function refresh() {
   try {
     state = await api("state");
   } catch (e) {
-    if (!key) showAlert("Open msgprune from the address it printed in its window (it has a key in it).");
-    else showAlert("msgprune isn't answering: is its window still open? " + e.message);
+    if (e.status === 403) {
+      showAlert("This page isn't from the msgprune that's running now. Open the address msgprune printed in its window.");
+    } else {
+      showAlert("msgprune isn't answering. Is its window still open? (Start it again if you closed it.)");
+    }
     return;
   }
   render();
@@ -84,7 +97,8 @@ function busy() { return !!(state && state.job && state.job.running); }
 
 function render() {
   const s = state;
-  showAlert("");
+  const job = s.job;
+  showAlert(actionError || (job && !job.running && job.error) || "");
   $("data-dir").textContent = s.dataDir;
   $("login-link").href = s.loginURL;
 
@@ -161,7 +175,6 @@ function renderJobResults(s) {
   if (!job) return;
   const ended = !job.running;
   const id = job.kind + job.started + ended;
-  if (job.error && ended) showAlert(job.error);
   if (job.kind === "delete") renderDelete(job);
   if (ended && lastJob !== id) {
     lastJob = id;
@@ -338,11 +351,11 @@ async function updatePreview() {
 // ----- actions ------------------------------------------------------------------------------------
 
 async function act(fn) {
+  actionError = "";
   try {
-    showAlert("");
     await fn();
   } catch (e) {
-    showAlert(e.message);
+    actionError = e.message;
   }
   refresh();
 }
