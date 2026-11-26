@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestSlowPhoneNotice(t *testing.T) {
@@ -34,17 +33,5 @@ func TestSlowPhoneNotice(t *testing.T) {
 	}
 	if len(said) != 1 {
 		t.Fatalf("repeated the notice: %q", said)
-	}
-}
-
-func TestUnknownFieldsShowNumbersButNotBytes(t *testing.T) {
-	var b []byte
-	b = protowire.AppendTag(b, 13, protowire.VarintType)
-	b = protowire.AppendVarint(b, 42000)
-	b = protowire.AppendTag(b, 20, protowire.BytesType)
-	b = protowire.AppendBytes(b, []byte("secret text"))
-	got := strings.Join(unknownFields(b), " ")
-	if got != "13=42000 20=<12 bytes>" || strings.Contains(got, "secret") {
-		t.Fatalf("unknownFields = %q", got)
 	}
 }

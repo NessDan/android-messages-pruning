@@ -25,7 +25,6 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -63,7 +62,6 @@ type Client struct {
 	saveLock  sync.Mutex
 	revoked   atomic.Bool  // the phone dropped the pairing: the session file is useless now
 	slowRun   atomic.Int32 // requests in a row that took longer than slowReply
-	unknowns  atomic.Int32 // attachment-field log lines written so far
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -317,66 +315,6 @@ func (c *Client) handleEvent(evt any) {
 	}
 }
 
-// noteUnknownFields logs (a few times per run) protobuf fields of attachments that libgm doesn't
-// know about: their numbers, and values only for numbers (never text or bytes). The phone might
-// send details such as a video's length or an older file's size there.
-func (c *Client) noteUnknownFields(m *gmproto.Message) {
-	for _, part := range m.GetMessageInfo() {
-		mc := part.GetMediaContent()
-		if mc == nil {
-			continue
-		}
-		fields := unknownFields(mc.ProtoReflect().GetUnknown())
-		if len(fields) == 0 || c.unknowns.Add(1) > 40 {
-			continue
-		}
-		c.log.Debug().Str("mime", mc.GetMimeType()).Int64("size", mc.GetSize()).Strs("unknown", fields).
-			Msg("Attachment fields libgm doesn't know")
-	}
-}
-
-// unknownFields describes raw protobuf fields: "number=value" for numbers, "number=<n bytes>"
-// for anything else.
-func unknownFields(b []byte) []string {
-	var out []string
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			break
-		}
-		b = b[n:]
-		var desc string
-		switch typ {
-		case protowire.VarintType:
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return out
-			}
-			b, desc = b[m:], fmt.Sprintf("%d=%d", num, v)
-		case protowire.Fixed32Type:
-			v, m := protowire.ConsumeFixed32(b)
-			if m < 0 {
-				return out
-			}
-			b, desc = b[m:], fmt.Sprintf("%d=%d", num, v)
-		case protowire.Fixed64Type:
-			v, m := protowire.ConsumeFixed64(b)
-			if m < 0 {
-				return out
-			}
-			b, desc = b[m:], fmt.Sprintf("%d=%d", num, v)
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, b)
-			if m < 0 {
-				return out
-			}
-			b, desc = b[m:], fmt.Sprintf("%d=<%d bytes>", num, m)
-		}
-		out = append(out, desc)
-	}
-	return out
-}
-
 // notePace keeps track of how quickly the phone answers and, when it keeps answering slowly,
 // suggests keeping it awake.
 func (c *Client) notePace(took time.Duration) {
@@ -473,7 +411,6 @@ func (c *Client) Messages(ctx context.Context, conv Conversation, from string, p
 			}
 			seen[m.GetMessageID()] = true
 			batch = append(batch, convertMessage(m, conv.ID))
-			c.noteUnknownFields(m)
 		}
 		if len(batch) == 0 {
 			return nil
