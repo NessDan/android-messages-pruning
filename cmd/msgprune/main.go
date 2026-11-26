@@ -657,12 +657,16 @@ func cmdPrune(ctx context.Context, args []string) error {
 		return nil
 	}
 	var total int64
+	rough := ""
 	for _, cd := range cands {
 		total += cd.Size
+		if cd.Msg.HasEstimate() {
+			rough = "≈ "
+		}
 	}
 	if !*yes {
-		prompt := fmt.Sprintf("\nType 'delete' to delete %s (%s) from your phone, anything else to cancel: ",
-			ui.Plural(len(cands), "message", "messages"), ui.Size(total))
+		prompt := fmt.Sprintf("\nType 'delete' to delete %s (%s%s) from your phone, anything else to cancel: ",
+			ui.Plural(len(cands), "message", "messages"), rough, ui.Size(total))
 		if !ui.Confirm(ctx, prompt, "delete") {
 			fmt.Println("Cancelled; nothing was deleted.")
 			return nil
@@ -700,7 +704,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 				fmt.Printf("The phone confirmed %s; %s accepted but not confirmed yet.\n",
 					ui.Count(res.Confirmed), ui.Plural(res.Unconfirmed, "was", "were"))
 			}
-			if res.PerSecond > 0 {
+			if res.PerSecond > 0 && !c.demo { // the demo phone answers instantly
 				fmt.Printf("Pace: %.1f deletions a second, as fast as the phone confirmed them.\n", res.PerSecond)
 			}
 		case "nothing":

@@ -31,7 +31,7 @@ CHROME_CANDIDATES = [
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     shutil.which("google-chrome") or "", shutil.which("chromium") or "",
 ]
-FILTER = "--types video --min-size 20MB --older-than 2y"
+FILTER = "--types video --older-than 2y"
 SHOTS = [
     ("pair", "./msgprune --demo pair", None),
     ("scan", "./msgprune --demo scan", None),
