@@ -132,6 +132,10 @@ var (
 	ErrNoResponse     = errors.New("your phone didn't answer. Check that it's on, unlocked recently, connected to the internet, and that Messages is installed and set up")
 	ErrDeleteRefused  = errors.New("the phone said it couldn't delete the message")
 	ErrConnectionLost = errors.New("lost the connection to Google Messages")
+	// ErrPairingReplaced: what the phone sends can't be decrypted, so it's using a different pairing.
+	ErrPairingReplaced = errors.New("your phone stopped using msgprune's pairing: what it sends can't be decrypted any " +
+		"more. Pairing Messages for Web in a browser replaces it (the phone keeps one web pairing at a time), and so " +
+		"does removing it in Messages > Device pairing. Run `msgprune pair --force` to pair again")
 	// ErrSignInEnded: Google stopped accepting msgprune's copy of the Google sign-in (usually because
 	// the browser it was copied from refreshed it). The pairing with the phone is fine; it just needs
 	// a freshly copied sign-in (`msgprune pair` asks for one, no emoji needed).

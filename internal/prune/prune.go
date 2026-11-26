@@ -41,6 +41,7 @@ type Filters struct {
 	Types        map[string]bool // image, video, audio, other
 	Before       time.Time       // only messages older than this; zero means any age
 	Only, Skip   []string        // conversation names or numbers
+	SkipIDs      map[string]bool // conversations to leave alone, by ID
 	Limit        int
 	LargestFirst bool
 }
@@ -66,6 +67,9 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 			continue
 		}
 		if len(f.Skip) > 0 && Matches(c.Conversation, f.Skip) {
+			continue
+		}
+		if f.SkipIDs[c.ID] {
 			continue
 		}
 		for _, m := range c.Items {
@@ -186,6 +190,9 @@ func DescribeRules(f Filters) string {
 	}
 	if len(f.Skip) > 0 {
 		parts = append(parts, "skipping conversations matching "+quoteList(f.Skip))
+	}
+	if len(f.SkipIDs) > 0 {
+		parts = append(parts, "skipping "+ui.Plural(len(f.SkipIDs), "conversation", "conversations"))
 	}
 	return strings.Join(parts, "; ")
 }

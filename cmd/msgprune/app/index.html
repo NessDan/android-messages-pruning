@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>msgprune</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>msgprune</h1>
+    <p class="tagline">Free up space in Google Messages. Every message with text stays.</p>
+  </div>
+  <span id="connection" class="pill">Starting…</span>
+</header>
+
+<main>
+  <div id="alert" class="alert" role="alert" hidden></div>
+  <ul id="notices" class="notices" aria-live="polite"></ul>
+
+  <section id="connect" class="card">
+    <h2><span class="step">1</span> Connect your phone</h2>
+    <div id="connect-done" hidden>
+      <p class="ok">Connected. msgprune shows up on your phone under Messages &rsaquo; Device pairing.</p>
+      <button type="button" class="link" id="connect-again">Connect again</button>
+    </div>
+    <div id="connect-demo" hidden>
+      <p class="ok">This is the demo phone: made-up conversations, so you can try everything safely.</p>
+    </div>
+    <div id="connect-form" hidden>
+      <p id="connect-intro">msgprune connects the way Messages for Web does, through your Google account. You copy one
+        request from your browser, then tap an emoji on your phone.</p>
+      <ol class="steps">
+        <li>Open <a id="login-link" target="_blank" rel="noreferrer">this sign-in page</a> and pick the Google account your
+          phone's Messages uses. It ends on a page of plain text.</li>
+        <li>Open the developer tools (Chrome: <kbd>Cmd</kbd>+<kbd>Option</kbd>+<kbd>I</kbd> on a Mac,
+          <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd> on Windows), click <b>Network</b>, and reload the page.</li>
+        <li>Right-click <b>config</b> in the list, then <b>Copy</b> &rsaquo; <b>Copy all as cURL</b>.</li>
+        <li>Paste it here:</li>
+      </ol>
+      <textarea id="connect-paste" rows="3" spellcheck="false" autocomplete="off"
+        placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
+      <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
+        folder, and is only used to talk to Google Messages.</p>
+      <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
+    </div>
+    <div id="connect-job" hidden>
+      <p id="connect-line" class="line"></p>
+      <div id="emoji" class="emoji" hidden></div>
+      <p id="emoji-help" class="hint" hidden>Google Messages on your phone is showing a pairing request with a few emoji
+        (open Messages if you don't see it). Tap this one.</p>
+      <button type="button" class="secondary" data-stop>Cancel</button>
+    </div>
+  </section>
+
+  <section id="scan" class="card">
+    <h2><span class="step">2</span> Scan your messages</h2>
+    <p id="scan-summary">Not scanned yet. Scanning only reads: it stores sizes, types and dates, never what your
+      messages say.</p>
+    <div id="scan-controls" class="row">
+      <button type="button" id="scan-go" class="primary">Scan</button>
+      <label class="check"><input type="checkbox" id="scan-refresh"> Re-read everything</label>
+    </div>
+    <div id="scan-job" hidden>
+      <progress id="scan-progress"></progress>
+      <p id="scan-line" class="line"></p>
+      <button type="button" class="secondary" data-stop>Stop (keeps its place)</button>
+    </div>
+    <details class="tips">
+      <summary>Tips for a big phone</summary>
+      <ul>
+        <li>A first scan reads every message, which can take a few hours on a busy phone. Stopping is fine: the next
+          scan picks up where it left off, and after that only new messages are read.</li>
+        <li>Keep the phone on Wi-Fi and the charger, with Google Messages open.</li>
+        <li>Google ends msgprune's sign-in about 20 minutes after you copy it, while the browser you copied it from
+          keeps running. msgprune then asks you here for a fresh copy and carries on. For a long scan, quit that
+          browser after starting it: msgprune keeps going without it, and you can come back to this page later.</li>
+        <li>Your phone keeps one web connection at a time. Opening or pairing Messages for Web in a browser
+          disconnects msgprune.</li>
+      </ul>
+    </details>
+  </section>
+
+  <section id="space" class="card" hidden>
+    <h2><span class="step">3</span> What's using the space</h2>
+    <div id="space-totals" class="totals"></div>
+    <p id="space-estimate" class="hint" hidden></p>
+    <div class="columns">
+      <div>
+        <h3>By kind</h3>
+        <div id="space-kinds" class="bars"></div>
+      </div>
+      <div>
+        <h3>By year</h3>
+        <div id="space-years" class="bars"></div>
+      </div>
+    </div>
+    <h3>Biggest conversations</h3>
+    <div class="table-wrap"><table id="space-convs"></table></div>
+  </section>
+
+  <section id="clean" class="card" hidden>
+    <h2><span class="step">4</span> Clean up</h2>
+    <p>Pick what to delete. Only messages that are just a photo, video or file are deleted: anything with text stays, and
+      so does the rest of each conversation.</p>
+    <div class="choices">
+      <fieldset>
+        <legend>What</legend>
+        <label class="check"><input type="checkbox" name="kind" value="video" checked> Videos</label>
+        <label class="check"><input type="checkbox" name="kind" value="image"> Photos</label>
+        <label class="check"><input type="checkbox" name="kind" value="audio"> Audio and voice messages</label>
+        <label class="check"><input type="checkbox" name="kind" value="other"> Other files</label>
+      </fieldset>
+      <fieldset>
+        <legend>Older than</legend>
+        <select id="older-than">
+          <option value="">Any age</option>
+          <option value="30d">A month</option>
+          <option value="3mo">3 months</option>
+          <option value="6mo">6 months</option>
+          <option value="1y">A year</option>
+          <option value="2y">2 years</option>
+        </select>
+      </fieldset>
+      <fieldset>
+        <legend>At least</legend>
+        <select id="min-size">
+          <option value="0">Any size</option>
+          <option value="1">1 MB</option>
+          <option value="5">5 MB</option>
+          <option value="20">20 MB</option>
+        </select>
+        <p class="hint">Google doesn't report sizes for most older videos, so those count whatever you pick here.</p>
+      </fieldset>
+    </div>
+    <details id="skip-box">
+      <summary>Leave some conversations alone <span id="skip-count"></span></summary>
+      <div id="skip-list" class="skip-list"></div>
+    </details>
+    <div id="preview" class="preview" aria-live="polite"></div>
+    <div class="row">
+      <button type="button" id="delete-go" class="danger" disabled>Delete</button>
+    </div>
+    <div id="delete-job" hidden>
+      <progress id="delete-progress"></progress>
+      <p id="delete-line" class="line"></p>
+      <button type="button" class="secondary" data-stop>Stop</button>
+    </div>
+    <div id="delete-result" class="result" hidden></div>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <h2>Delete <span id="confirm-what"></span>?</h2>
+    <p>This can't be undone. Deleted messages don't go to Messages' Trash, which only keeps whole conversations.
+      Messages with text are never deleted.</p>
+    <label for="confirm-word">Type <b>delete</b> to go ahead:</label>
+    <input id="confirm-word" autocomplete="off" spellcheck="false">
+    <div class="row end">
+      <button value="cancel" class="secondary">Cancel</button>
+      <button value="ok" id="confirm-go" class="danger" disabled>Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="signin">
+  <form method="dialog">
+    <h2>Copy your sign-in again</h2>
+    <p>Google ended msgprune's sign-in, which happens about 20 minutes after it's copied while that browser keeps running.
+      msgprune is waiting, and will carry on where it stopped.</p>
+    <ol class="steps">
+      <li>Reload <a href="https://messages.google.com/web/config" target="_blank" rel="noreferrer">messages.google.com/web/config</a>
+        with the developer tools open on <b>Network</b>.</li>
+      <li>Right-click <b>config</b>, then <b>Copy</b> &rsaquo; <b>Copy all as cURL</b>, and paste it here:</li>
+    </ol>
+    <textarea id="signin-paste" rows="3" spellcheck="false" autocomplete="off"></textarea>
+    <p class="hint">Then quit that browser, so this copy lasts. msgprune keeps going without it.</p>
+    <p id="signin-error" class="error" hidden></p>
+    <div class="row end">
+      <button value="stop" class="secondary" id="signin-stop">Stop instead</button>
+      <button value="ok" class="primary" id="signin-go">Carry on</button>
+    </div>
+  </form>
+</dialog>
+
+<footer>
+  <p>Everything stays on this computer and your phone. msgprune's files are in <code id="data-dir"></code>.</p>
+  <button type="button" class="link" id="quit">Quit msgprune</button>
+</footer>
+</body>
+</html>

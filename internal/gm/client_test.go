@@ -41,6 +41,23 @@ func TestSlowPhoneNotice(t *testing.T) {
 	}
 }
 
+func TestUndecryptableMessagesMeanThePairingWasReplaced(t *testing.T) {
+	c := &Client{fatal: make(chan error, 4)}
+	log := zerolog.Nop().Hook(&decodeFailures{c: c})
+	log = log.Level(zerolog.DebugLevel)
+	for i := 0; i < 3; i++ {
+		log.Error().Str("error", "failed to decrypt data event: HMAC mismatch").Msg("Failed to decode incoming RPC message")
+	}
+	select {
+	case err := <-c.fatal:
+		if !errors.Is(err, ErrPairingReplaced) || IsTransient(err) {
+			t.Fatalf("got %v", err)
+		}
+	default:
+		t.Fatal("three undecryptable messages went unnoticed")
+	}
+}
+
 func TestTransientErrors(t *testing.T) {
 	transient := []error{
 		libgm.ErrPhoneNotResponding,

@@ -34,6 +34,7 @@ const usage = `msgprune: free up space in Google Messages by deleting big photos
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
+  msgprune                   Open the app in your browser: connect, scan and clean up there
   msgprune pair              Link to your phone (copy a sign-in from your browser, tap the emoji)
   msgprune scan              See what's using the space (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
@@ -41,7 +42,7 @@ Usage:
   msgprune unpair            Unlink from your phone
   msgprune version
 
-Try it without a phone:  msgprune --demo scan
+Try it without a phone:  msgprune --demo   (or msgprune --demo scan)
 
 Run "msgprune <command> -h" for a command's options.
 `
@@ -161,8 +162,7 @@ func run(args []string) int {
 		args = args[1:]
 	}
 	if len(args) == 0 {
-		fmt.Print(usage)
-		return 2
+		args = []string{"app"} // what double-clicking msgprune does: open the app
 	}
 	cmd, rest := args[0], append(pre, args[1:]...)
 	// SIGHUP too: closing the terminal should still clean up (e.g. the sign-in window's profile).
@@ -174,6 +174,8 @@ func run(args []string) int {
 	}()
 	var err error
 	switch cmd {
+	case "app":
+		err = cmdApp(ctx, rest)
 	case "pair":
 		err = cmdPair(ctx, rest)
 	case "scan":

@@ -199,7 +199,7 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	}
 	c := &Client{auth: auth, path: sessionPath, log: log, notice: notice,
 		ready: make(chan struct{}), fatal: make(chan error, 4), deleted: make(chan string, 4096)}
-	c.cli = libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	c.cli = libgm.NewClient(auth, nil, log.Hook(&decodeFailures{c: c}), exhttp.SensibleClientSettings)
 	c.cli.SetEventHandler(c.handleEvent)
 	if err := c.cli.FetchConfig(ctx); err != nil {
 		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
@@ -240,6 +240,21 @@ func (c *Client) say(key, msg string) {
 		}
 	}
 	c.notice(msg)
+}
+
+// decodeFailures watches libgm's log for messages from the phone that fail to decrypt. That
+// doesn't happen otherwise, so a few of them mean the phone is encrypting for another pairing:
+// on a real phone, everything failed with "HMAC mismatch" after Messages for Web was paired in a
+// browser, and msgprune could only report that the phone wasn't answering.
+type decodeFailures struct {
+	c *Client
+	n atomic.Int32
+}
+
+func (h *decodeFailures) Run(e *zerolog.Event, level zerolog.Level, msg string) {
+	if level >= zerolog.ErrorLevel && msg == "Failed to decode incoming RPC message" && h.n.Add(1) == 3 {
+		h.c.fail(ErrPairingReplaced)
+	}
 }
 
 func (c *Client) fail(err error) {
