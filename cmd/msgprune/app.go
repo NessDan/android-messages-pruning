@@ -427,7 +427,7 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 					src.Close()
 					return map[string]string{"email": email}, nil
 				}
-				if !errors.Is(err, gm.ErrUnpaired) {
+				if !errors.Is(err, gm.ErrUnpaired) && !errors.Is(err, gm.ErrPairingReplaced) {
 					return nil, err
 				}
 			} else if !strings.Contains(err.Error(), "paired using") {
