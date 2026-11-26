@@ -513,8 +513,10 @@ func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string) ([
 			name += fmt.Sprintf("_%d", n+1)
 		}
 		path := filepath.Join(dir, name+extFor(m))
-		if st, err := os.Stat(path); err == nil && m.Size > 0 && st.Size() == m.Size {
-			files = append(files, path) // already saved on an earlier run
+		// Only a size the phone reported can check a download; most older sizes are estimates.
+		known := m.Size > 0 && !m.Estimated
+		if st, err := os.Stat(path); err == nil && (!known || st.Size() == m.Size) {
+			files = append(files, path) // saved on an earlier run (a copy gets its name only once complete)
 			continue
 		}
 		body, err := src.DownloadMedia(ctx, m)
@@ -532,7 +534,7 @@ func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string) ([
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
-		if err == nil && m.Size > 0 && written != m.Size {
+		if err == nil && known && written != m.Size {
 			err = fmt.Errorf("got %d bytes, expected %d", written, m.Size)
 		}
 		if err != nil {

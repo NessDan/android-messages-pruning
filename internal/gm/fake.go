@@ -33,6 +33,9 @@ type Fake struct {
 	Deletes       int  // successful DeleteMessage calls
 	Pages         int  // pages of messages served
 	StopAfter     int  // if > 0, asking for more pages than this fails with ErrNoResponse
+	// FileSizes gives the real size of attachments whose size the phone doesn't report, by media
+	// ID: what DownloadMedia returns for them.
+	FileSizes map[string]int64
 }
 
 // Add puts new messages on the phone, as if they had just been sent or received.
@@ -174,7 +177,11 @@ func (zeros) Read(p []byte) (int, error) {
 }
 
 func (f *Fake) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
-	return io.NopCloser(io.LimitReader(zeros{}, m.Size)), nil
+	n := m.Size
+	if real, ok := f.FileSizes[m.ID]; ok {
+		n = real
+	}
+	return io.NopCloser(io.LimitReader(zeros{}, n)), nil
 }
 
 func (f *Fake) Close() error { return nil }

@@ -226,6 +226,32 @@ func TestSaveToKeepsCopiesBeforeDeleting(t *testing.T) {
 	}
 }
 
+// Google reports sizes only for recent attachments, so most sizes are msgprune's estimates. A
+// download that doesn't match an estimate is fine.
+func TestSaveToAcceptsAttachmentsWhoseSizeWasEstimated(t *testing.T) {
+	f := testPhone()
+	f.Add(gm.Message{ID: "vid-unsized", ConversationID: "bob", Time: day("2022-05-01"), OnPhone: true,
+		Media: []gm.Media{{ID: "unsized", MimeType: "video/mp4", Key: []byte{1}}}})
+	f.FileSizes = map[string]int64{"unsized": 12 * MB}
+	inv := scanned(t, f)
+	opts := applyOpts(t, f, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "copies")
+	fl := DefaultFilters()
+	fl.Only = []string{"Bob"}
+	cands := Select(inv, fl)
+	if len(cands) != 2 || !cands[0].Msg.HasEstimate() {
+		t.Fatalf("want the unsized video (with an estimated size) and vid-bob, got %v", ids(cands))
+	}
+	res, err := Apply(context.Background(), cands, opts)
+	if err != nil || res.Deleted != 2 || res.Saved != 2 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	path := filepath.Join(opts.SaveTo, "Bob Jones", "2022-05-01_12-00-00_received_vid-unsized.mp4")
+	if st, err := os.Stat(path); err != nil || st.Size() != 12*MB {
+		t.Fatalf("copy: %v %v", st, err)
+	}
+}
+
 func TestInterruptStopsCleanly(t *testing.T) {
 	f := testPhone()
 	inv := scanned(t, f)
