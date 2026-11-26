@@ -735,6 +735,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 		res.Bytes += r.Bytes
 		res.Failed += r.Failed
 		res.Saved += r.Saved
+		res.AlreadyGone += r.AlreadyGone
 		res.Interrupted = r.Interrupted
 		res.Journal = r.Journal
 		if c.canRefresh(err) {
@@ -758,6 +759,10 @@ func cmdPrune(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("Deleted %s (%s). No message with text was touched.\n",
 			ui.Plural(res.Deleted, "message", "messages"), freed)
+		if res.AlreadyGone > 0 {
+			fmt.Printf("%s already gone, most likely deleted by an earlier run that stopped before confirming it.\n",
+				ui.Plural(res.AlreadyGone, "message was", "messages were"))
+		}
 		if res.Failed > 0 {
 			fmt.Printf("%s couldn't be deleted (details in the journal).\n", ui.Plural(res.Failed, "message", "messages"))
 		}

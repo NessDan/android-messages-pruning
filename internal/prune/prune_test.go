@@ -17,6 +17,12 @@ import (
 
 const MB = 1_000_000
 
+func TestMain(m *testing.M) {
+	// Wait for a busy fake phone in milliseconds, not minutes.
+	phoneWait, stillThereGrace, pollInterval = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
+	os.Exit(m.Run())
+}
+
 var day = func(s string) time.Time {
 	t, err := time.ParseInLocation("2006-01-02", s, time.Local)
 	if err != nil {
@@ -179,6 +185,49 @@ func TestStopsWhenThePhoneSaysYesButKeepsTheMessage(t *testing.T) {
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
 	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || f.Deletes != 1 {
 		t.Fatalf("want a stop after the first delete; got err=%v res=%+v deletes=%d", err, res, f.Deletes)
+	}
+}
+
+func TestWaitsForABusyPhone(t *testing.T) {
+	f := testPhone()
+	f.SilentReads = 3 // the first read-backs go unanswered, then the phone catches up
+	inv := scanned(t, f)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
+	if err != nil || res.Deleted != 4 || !res.Verified {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+}
+
+func TestStopsWhenThePhoneStaysSilent(t *testing.T) {
+	f := testPhone()
+	f.SilentReads = 1 << 30
+	inv := scanned(t, f)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || f.Deletes != 0 {
+		t.Fatalf("want a stop before deleting anything; got err=%v res=%+v deletes=%d", err, res, f.Deletes)
+	}
+}
+
+// What happened on a real phone: after ~950 deletions it accepted one more but stopped answering
+// read-backs, so msgprune stopped without confirming it. The next run skips it and carries on.
+func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
+	f := testPhone()
+	inv := scanned(t, f)
+	f.SilentAfter = 1
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 || f.Deletes != 1 {
+		t.Fatalf("want a stop after one unconfirmed deletion; got err=%v res=%+v deletes=%d", err, res, f.Deletes)
+	}
+	f.SilentAfter = 0
+	res, err = Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
+	if err != nil || res.AlreadyGone != 1 || res.Deleted != 3 || !res.Verified {
+		t.Fatalf("second run: err=%v res=%+v", err, res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["already_gone"] != 1 || ev["deleted"] != 3 {
+		t.Fatalf("journal: %v", ev)
+	}
+	if n := len(Select(inv, DefaultFilters())); n != 0 {
+		t.Fatalf("%d candidates left in the inventory", n)
 	}
 }
 

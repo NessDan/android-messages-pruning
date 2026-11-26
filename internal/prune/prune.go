@@ -314,12 +314,72 @@ type Result struct {
 	Journal     string
 	Verified    bool // deletions could be checked by reading back
 	Interrupted bool
+	AlreadyGone int // no longer on the phone, e.g. deleted by a run that stopped before confirming it
 }
 
 // ErrStopped is returned when the run stops early because something looked wrong.
 var ErrStopped = errors.New("stopped")
 
-const verifyEvery = 50
+const (
+	verifyEvery = 50
+	maxUnseen   = 5 // messages the read-back can't find before msgprune stops checking
+)
+
+// Waiting for a busy phone. On a real phone, after ~950 quick deletions, reading a conversation
+// went unanswered for over ten minutes while deletions were still accepted at once.
+var (
+	phoneWait       = 30 * time.Minute // how long to keep asking a phone that doesn't answer
+	stillThereGrace = time.Minute      // how long a phone may keep listing a message it agreed to delete
+	pollInterval    = 15 * time.Second
+)
+
+var errStillThere = errors.New("still listed")
+
+// readBack asks the phone whether msg is still there, asking again while it doesn't answer.
+func readBack(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) (bool, error) {
+	began := time.Now()
+	for {
+		present, err := src.StillThere(ctx, msg)
+		if err == nil || !gm.IsTransient(err) || time.Since(began) >= phoneWait {
+			return present, err
+		}
+		waiting(time.Since(began))
+		select {
+		case <-time.After(pollInterval):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+// confirmGone reads a just-deleted message back until the phone no longer lists it, giving a
+// busy phone stillThereGrace to apply a deletion it accepted.
+func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) error {
+	var listed time.Time
+	for {
+		still, err := readBack(ctx, src, msg, waiting)
+		if err != nil {
+			return err
+		}
+		if !still {
+			return nil
+		}
+		if listed.IsZero() {
+			listed = time.Now()
+		} else if time.Since(listed) >= stillThereGrace {
+			return errStillThere
+		}
+		select {
+		case <-time.After(stillThereGrace / 10):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func signedOut(err error) bool {
+	return errors.Is(err, gm.ErrSignInEnded) || errors.Is(err, gm.ErrUnpaired)
+}
 
 // Apply deletes the candidates, in order.
 func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
@@ -357,14 +417,19 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 	progress := ui.NewProgress()
 	start := time.Now()
 	consecutiveFailures := 0
-	canVerify := false
+	canVerify := false // the read-back has found a message, so it can confirm deletions
+	unseen := 0        // messages it didn't find before that
+loop:
 	for i, c := range cands {
 		if ctx.Err() != nil {
 			res.Interrupted = true
 			break
 		}
-		progress.Update(fmt.Sprintf("Deleting %s/%s · %s freed%s", ui.Count(i), ui.Count(len(cands)),
-			ui.Size(res.Bytes), ui.ETA(start, i, len(cands))))
+		status := fmt.Sprintf("Deleting %s/%s · %s freed", ui.Count(i), ui.Count(len(cands)), ui.Size(res.Bytes))
+		progress.Update(status + ui.ETA(start, i, len(cands)))
+		waiting := func(waited time.Duration) {
+			progress.Update(fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
+		}
 		info := map[string]any{"message": c.Msg.ID, "conversation": c.Conv.Name,
 			"time": c.Msg.Time.Format(time.RFC3339), "size": c.Size, "type": c.Msg.Category()}
 
@@ -383,17 +448,36 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 			journal("saved", merge(info, map[string]any{"files": files}))
 		}
 
-		check := i == 0 || (canVerify && i%verifyEvery == 0)
+		// Read the message back before deleting it: every message until that has found one, then
+		// every verifyEvery-th. A message that isn't there any more is skipped below.
+		check := (!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0)
+		gone := false
 		if check {
-			present, err := o.Source.StillThere(ctx, c.Msg)
-			switch {
-			case err != nil:
+			present, err := readBack(ctx, o.Source, c.Msg, waiting)
+			if err != nil {
+				if ctx.Err() != nil {
+					res.Interrupted = true
+					break loop
+				}
+				progress.Done("")
+				if signedOut(err) {
+					journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
+					return res, err
+				}
 				journal("verify_unavailable", merge(info, map[string]any{"error": err.Error()}))
-			case !present && i == 0:
-				// The read-back can't see this message, so it can't prove anything later either.
-				journal("verify_unavailable", merge(info, map[string]any{"error": "message not visible by read-back"}))
-			case present && i == 0:
+				return res, fmt.Errorf("%w: the phone stopped answering (%v), so msgprune couldn't check its deletions. "+
+					"Run the same command again later to carry on", ErrStopped, err)
+			}
+			switch {
+			case present:
 				canVerify = true
+			case canVerify:
+				gone = true
+			default:
+				gone = true
+				if unseen++; unseen == maxUnseen {
+					journal("verify_unavailable", merge(info, map[string]any{"error": "the read-back found none of the first messages"}))
+				}
 			}
 		}
 
@@ -402,15 +486,22 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 				res.Interrupted = true
 				break
 			}
-			if errors.Is(err, gm.ErrSignInEnded) || errors.Is(err, gm.ErrUnpaired) {
+			if signedOut(err) {
 				progress.Done("")
 				journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
 				return res, err
 			}
+			if gone && errors.Is(err, gm.ErrDeleteRefused) {
+				// Most likely deleted by an earlier run that stopped before it could confirm it.
+				res.AlreadyGone++
+				c.Conv.RemoveItem(c.Msg.ID)
+				journal("already_gone", info)
+				continue
+			}
 			res.Failed++
 			consecutiveFailures++
 			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
-			if i == 0 {
+			if res.Deleted == 0 {
 				progress.Done("")
 				return res, fmt.Errorf("%w: the first deletion failed (%v), so nothing else was touched", ErrStopped, err)
 			}
@@ -422,20 +513,29 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (Result, error) {
 		}
 		consecutiveFailures = 0
 
-		if check && canVerify {
-			gone := false
-			for attempt := 0; attempt < 3 && !gone; attempt++ {
-				if attempt > 0 {
-					time.Sleep(2 * time.Second)
+		if check && canVerify && !gone {
+			// Unconfirmed deletions stay in the inventory: the next run finds them gone and skips them.
+			if err := confirmGone(ctx, o.Source, c.Msg, waiting); err != nil {
+				switch {
+				case ctx.Err() != nil:
+					res.Interrupted = true
+					break loop
+				case signedOut(err):
+					progress.Done("")
+					journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
+					return res, err
+				case errors.Is(err, errStillThere):
+					progress.Done("")
+					journal("verify_failed", info)
+					return res, fmt.Errorf("%w: the phone said it deleted a message from %s (%s) but it's still there, so msgprune stopped",
+						ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name)
+				default:
+					progress.Done("")
+					journal("verify_unavailable", merge(info, map[string]any{"error": err.Error()}))
+					return res, fmt.Errorf("%w: the phone accepted deleting a message from %s (%s) but then stopped answering (%v), "+
+						"so msgprune couldn't confirm it. Run the same command again later to carry on",
+						ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name, err)
 				}
-				still, err := o.Source.StillThere(ctx, c.Msg)
-				gone = err == nil && !still
-			}
-			if !gone {
-				progress.Done("")
-				journal("verify_failed", info)
-				return res, fmt.Errorf("%w: the phone said it deleted a message from %s (%s) but it's still there, so msgprune stopped",
-					ErrStopped, c.Msg.Time.Format("2006-01-02"), c.Conv.Name)
 			}
 			res.Verified = true
 		}

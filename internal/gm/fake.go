@@ -36,6 +36,10 @@ type Fake struct {
 	// FileSizes gives the real size of attachments whose size the phone doesn't report, by media
 	// ID: what DownloadMedia returns for them.
 	FileSizes map[string]int64
+	// A busy phone: StillThere fails with ErrNoResponse for the next SilentReads calls, and for
+	// every call once SilentAfter (if > 0) deletions were made.
+	SilentReads int
+	SilentAfter int
 }
 
 // Add puts new messages on the phone, as if they had just been sent or received.
@@ -161,6 +165,13 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 func (f *Fake) StillThere(ctx context.Context, msg Message) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.SilentReads > 0 {
+		f.SilentReads--
+		return false, ErrNoResponse
+	}
+	if f.SilentAfter > 0 && f.Deletes >= f.SilentAfter {
+		return false, ErrNoResponse
+	}
 	for _, m := range f.msgs[msg.ConversationID] {
 		if m.ID == msg.ID {
 			return !f.deleted[m.ID], nil
