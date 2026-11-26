@@ -173,9 +173,10 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		w("")
 	}
 
-	w("NEXT")
-	w("  Preview a cleanup (changes nothing):   msgprune prune --types video --older-than 1y")
-	w("  Big photos and videos of any age:      msgprune prune --min-size 20MB")
+	w("NEXT (previews change nothing)")
+	w("  Videos older than a year:     msgprune prune --types video --older-than 1y")
+	w("  Photos and videos over 5 MB:  msgprune prune")
+	w("  Or pick and delete in the app: msgprune")
 	return b.String()
 }
 

@@ -635,6 +635,12 @@ func cmdPrune(ctx context.Context, args []string) error {
 	if f.MinSize, err = ui.ParseSize(*minSize); err != nil {
 		return err
 	}
+	// A minimum you typed is a minimum: messages whose size is only a guess don't get a pass.
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "min-size" {
+			f.UnknownSizes = false
+		}
+	})
 	f.Types = map[string]bool{}
 	for _, t := range strings.Split(*types, ",") {
 		t = strings.TrimSpace(strings.ToLower(t))

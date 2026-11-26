@@ -33,7 +33,11 @@ import (
 
 // Filters say which messages to delete.
 type Filters struct {
-	MinSize      int64
+	MinSize int64
+	// UnknownSizes also takes messages whose size is only a guess (SizeGuessed), whatever MinSize
+	// says: Google gives no size for most older videos, so every one of them gets the same guess,
+	// and a minimum size would keep or drop them all at once.
+	UnknownSizes bool
 	Types        map[string]bool // image, video, audio, other
 	Before       time.Time       // only messages older than this; zero means any age
 	Only, Skip   []string        // conversation names or numbers
@@ -41,9 +45,10 @@ type Filters struct {
 	LargestFirst bool
 }
 
-// DefaultFilters: photos and videos of 5 MB or more, any age, any conversation.
+// DefaultFilters: photos and videos of 5 MB or more (and any whose size is unknown), any age, any
+// conversation.
 func DefaultFilters() Filters {
-	return Filters{MinSize: 5e6, Types: map[string]bool{"image": true, "video": true}}
+	return Filters{MinSize: 5e6, UnknownSizes: true, Types: map[string]bool{"image": true, "video": true}}
 }
 
 // Candidate is one message that would be deleted.
@@ -68,7 +73,7 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 				continue
 			}
 			size := m.MediaSize()
-			if size <= 0 || size < f.MinSize {
+			if size <= 0 || (size < f.MinSize && !(f.UnknownSizes && m.SizeGuessed())) {
 				continue
 			}
 			if len(f.Types) > 0 && !f.Types[m.Category()] {
@@ -163,7 +168,14 @@ func DescribeRules(f Filters) string {
 			kinds = append(kinds, typeNames[k][1])
 		}
 	}
-	parts := []string{fmt.Sprintf("%s of %s or more, in messages with no text", strings.Join(kinds, ", "), ui.Size(f.MinSize))}
+	size := fmt.Sprintf("of %s or more", ui.Size(f.MinSize))
+	switch {
+	case f.MinSize <= 0:
+		size = "of any size"
+	case f.UnknownSizes:
+		size += " (or of unknown size)"
+	}
+	parts := []string{fmt.Sprintf("%s %s, in messages with no text", strings.Join(kinds, ", "), size)}
 	if f.Before.IsZero() {
 		parts = append(parts, "any age")
 	} else {

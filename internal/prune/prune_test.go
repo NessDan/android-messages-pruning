@@ -458,3 +458,23 @@ func TestSignInEndingStopsWithoutCountingFailures(t *testing.T) {
 		t.Fatalf("second pass: err=%v res=%+v", err, res)
 	}
 }
+
+// Google gives no size for most older videos, so they all get the same guess. A default minimum
+// shouldn't keep or drop all of them at once; one you typed still applies.
+func TestUnknownSizesPassTheDefaultMinimum(t *testing.T) {
+	inv := scan.New()
+	c := &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}
+	c.Items = []gm.Message{
+		{ID: "old-video", ConversationID: "c", Time: day("2023-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "v", MimeType: "video/mp4", Size: 3 * MB, Estimated: true}}},
+		{ID: "small-photo", ConversationID: "c", Time: day("2023-01-02"), OnPhone: true,
+			Media: []gm.Media{{ID: "p", MimeType: "image/jpeg", Size: 3 * MB, Estimated: true, Width: 4000, Height: 3000}}},
+	}
+	inv.Convs["c"] = c
+	eq(t, ids(Select(inv, DefaultFilters())), "old-video")
+	typed := DefaultFilters()
+	typed.UnknownSizes = false
+	if n := len(Select(inv, typed)); n != 0 {
+		t.Fatalf("a typed minimum let %d through", n)
+	}
+}
