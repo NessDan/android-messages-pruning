@@ -60,8 +60,10 @@ type Inventory struct {
 	ListedAt   time.Time         `json:"listed_at,omitzero"`
 }
 
-// listLifetime is how long an unfinished scan keeps using its conversation list.
-const listLifetime = time.Hour
+// listLifetime is how long an unfinished scan keeps using its conversation list. A first scan of
+// a big phone can take hours, with breaks to copy the sign-in again; listing a few thousand
+// conversations takes minutes each time. Changes since then are picked up by the next scan.
+const listLifetime = 12 * time.Hour
 
 func New() *Inventory {
 	return &Inventory{Version: inventoryVersion, Convs: map[string]*Conv{}}
