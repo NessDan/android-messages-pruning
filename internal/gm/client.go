@@ -462,11 +462,13 @@ func (c *Client) DeleteMessage(ctx context.Context, msg Message) error {
 	return nil
 }
 
-// StillThere asks for the messages at and just before msg's timestamp and looks for msg.
+// StillThere asks for the messages at and just before msg's timestamp and looks for msg. It asks
+// once: a phone that's behind on deletions answers late, and asking again only adds to its queue,
+// so the caller decides when to ask again.
 func (c *Client) StillThere(ctx context.Context, msg Message) (bool, error) {
 	cursor := &gmproto.Cursor{LastItemTimestamp: msg.Time.UnixMilli() + 1}
 	var resp *gmproto.ListMessagesResponse
-	err := c.retry(ctx, "checking a message", func(ctx context.Context) (err error) {
+	err := c.try(ctx, "checking a message", 1, func(ctx context.Context) (err error) {
 		resp, err = c.cli.FetchMessages(ctx, msg.ConversationID, 10, cursor)
 		return err
 	})
@@ -563,8 +565,13 @@ func retireSession(path string) {
 
 // retry runs one request with a timeout, retrying twice on errors that aren't about credentials.
 func (c *Client) retry(ctx context.Context, what string, fn func(context.Context) error) error {
+	return c.try(ctx, what, 3, fn)
+}
+
+// try runs a request up to attempts times.
+func (c *Client) try(ctx context.Context, what string, attempts int, fn func(context.Context) error) error {
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-time.After(time.Duration(attempt*attempt) * 3 * time.Second):

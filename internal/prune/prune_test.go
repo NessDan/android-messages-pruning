@@ -20,6 +20,7 @@ const MB = 1_000_000
 func TestMain(m *testing.M) {
 	// Wait for a busy fake phone in milliseconds, not minutes.
 	phoneWait, stillThereGrace, pollInterval = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
+	slowReadBack, cooldown = 20*time.Millisecond, time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -195,6 +196,21 @@ func TestWaitsForABusyPhone(t *testing.T) {
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
 	if err != nil || res.Deleted != 4 || !res.Verified {
 		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+}
+
+// A phone that reads back slowly is falling behind on deletions: msgprune pauses until it's quick
+// again instead of piling on more.
+func TestLetsASlowPhoneCatchUp(t *testing.T) {
+	f := testPhone()
+	f.SlowReads, f.ReadDelay = 2, 40*time.Millisecond
+	inv := scanned(t, f)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
+	if err != nil || res.Deleted != 4 || !res.Verified {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["phone_slow"] != 1 {
+		t.Fatalf("want one pause for the slow phone, journal: %v", ev)
 	}
 }
 

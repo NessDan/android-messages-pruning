@@ -321,16 +321,19 @@ type Result struct {
 var ErrStopped = errors.New("stopped")
 
 const (
-	verifyEvery = 50
+	verifyEvery = 25
 	maxUnseen   = 5 // messages the read-back can't find before msgprune stops checking
 )
 
-// Waiting for a busy phone. On a real phone, after ~950 quick deletions, reading a conversation
-// went unanswered for over ten minutes while deletions were still accepted at once.
+// Pacing for a busy phone. A phone accepts deletions at once and does the work afterwards. On a
+// real phone, reading a conversation back took under a second for ~700 deletions made at three a
+// second, then 24 s, 57 s and finally minutes, while deletions were still accepted at once.
 var (
-	phoneWait       = 30 * time.Minute // how long to keep asking a phone that doesn't answer
-	stillThereGrace = time.Minute      // how long a phone may keep listing a message it agreed to delete
-	pollInterval    = 15 * time.Second
+	slowReadBack    = 5 * time.Second // a read-back slower than this: the phone is falling behind
+	cooldown        = 2 * time.Minute // pause before asking a phone that's falling behind again
+	pollInterval    = time.Minute     // pause before asking a phone that didn't answer again
+	phoneWait       = time.Hour       // how long to keep waiting for a phone before stopping
+	stillThereGrace = time.Minute     // how long a phone may keep listing a message it agreed to delete
 )
 
 var errStillThere = errors.New("still listed")
@@ -373,6 +376,31 @@ func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting fun
 		case <-time.After(stillThereGrace / 10):
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+	}
+}
+
+// catchUp pauses until the phone reads msg back quickly again, so deletions don't pile up faster
+// than it works through them. A phone that answers, however slowly, after phoneWait gets the next
+// deletions anyway; one that stopped answering ends the run.
+func catchUp(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) error {
+	began := time.Now()
+	for {
+		waiting(time.Since(began))
+		select {
+		case <-time.After(cooldown):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		asked := time.Now()
+		_, err := src.StillThere(ctx, msg)
+		switch {
+		case err == nil && time.Since(asked) <= slowReadBack:
+			return nil
+		case err != nil && !gm.IsTransient(err):
+			return err
+		case time.Since(began) >= phoneWait:
+			return err // nil if it answered, slowly
 		}
 	}
 }
@@ -430,6 +458,9 @@ loop:
 		waiting := func(waited time.Duration) {
 			progress.Update(fmt.Sprintf("%s · waiting for the phone to answer (%s)", status, ui.Duration(waited)))
 		}
+		catchingUp := func(waited time.Duration) {
+			progress.Update(fmt.Sprintf("%s · letting the phone catch up on deletions (%s)", status, ui.Duration(waited)))
+		}
 		info := map[string]any{"message": c.Msg.ID, "conversation": c.Conv.Name,
 			"time": c.Msg.Time.Format(time.RFC3339), "size": c.Size, "type": c.Msg.Category()}
 
@@ -453,7 +484,14 @@ loop:
 		check := (!canVerify && unseen < maxUnseen) || (canVerify && i%verifyEvery == 0)
 		gone := false
 		if check {
+			asked := time.Now()
 			present, err := readBack(ctx, o.Source, c.Msg, waiting)
+			if err == nil {
+				if took := time.Since(asked); took > slowReadBack {
+					journal("phone_slow", merge(info, map[string]any{"read_back_seconds": int(took.Seconds())}))
+					err = catchUp(ctx, o.Source, c.Msg, catchingUp)
+				}
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					res.Interrupted = true

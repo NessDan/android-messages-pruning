@@ -37,9 +37,12 @@ type Fake struct {
 	// ID: what DownloadMedia returns for them.
 	FileSizes map[string]int64
 	// A busy phone: StillThere fails with ErrNoResponse for the next SilentReads calls, and for
-	// every call once SilentAfter (if > 0) deletions were made.
+	// every call once SilentAfter (if > 0) deletions were made. The next SlowReads calls take
+	// ReadDelay to answer.
 	SilentReads int
 	SilentAfter int
+	SlowReads   int
+	ReadDelay   time.Duration
 }
 
 // Add puts new messages on the phone, as if they had just been sent or received.
@@ -171,6 +174,10 @@ func (f *Fake) StillThere(ctx context.Context, msg Message) (bool, error) {
 	}
 	if f.SilentAfter > 0 && f.Deletes >= f.SilentAfter {
 		return false, ErrNoResponse
+	}
+	if f.SlowReads > 0 {
+		f.SlowReads--
+		time.Sleep(f.ReadDelay)
 	}
 	for _, m := range f.msgs[msg.ConversationID] {
 		if m.ID == msg.ID {
