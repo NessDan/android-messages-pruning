@@ -77,8 +77,8 @@
 
   <section id="scan" class="card">
     <h2><span class="step">2</span> Scan your messages</h2>
-    <p id="scan-summary">Not scanned yet. Scanning only reads: it stores sizes, types and dates, never what your
-      messages say.</p>
+    <p id="scan-summary">Not scanned yet. Scanning only reads: it notes which messages have a photo, video or file,
+      and when they were sent, never what your messages say.</p>
     <div id="scan-controls" class="row">
       <button type="button" id="scan-go" class="primary">Scan</button>
       <label class="check"><input type="checkbox" id="scan-refresh"> Re-read everything</label>
@@ -104,9 +104,10 @@
   </section>
 
   <section id="space" class="card" hidden>
-    <h2><span class="step">3</span> What's using the space</h2>
+    <h2><span class="step">3</span> What's on your phone</h2>
     <div id="space-totals" class="totals"></div>
-    <p id="space-estimate" class="hint" hidden></p>
+    <p class="hint">msgprune counts messages rather than sizing them: Google doesn't report sizes for most older
+      attachments. For the space they take, see Settings &rsaquo; Apps &rsaquo; Messages &rsaquo; Storage on your phone.</p>
     <div class="columns">
       <div>
         <h3>By kind</h3>
@@ -117,7 +118,7 @@
         <div id="space-years" class="bars"></div>
       </div>
     </div>
-    <h3>Biggest conversations</h3>
+    <h3>Most photos, videos and files</h3>
     <div class="table-wrap"><table id="space-convs"></table></div>
   </section>
 
@@ -143,16 +144,6 @@
           <option value="1y">A year</option>
           <option value="2y">2 years</option>
         </select>
-      </fieldset>
-      <fieldset>
-        <legend>At least</legend>
-        <select id="min-size">
-          <option value="0">Any size</option>
-          <option value="1">1 MB</option>
-          <option value="5">5 MB</option>
-          <option value="20">20 MB</option>
-        </select>
-        <p class="hint">Google doesn't report sizes for most older videos, so those count whatever you pick here.</p>
       </fieldset>
     </div>
     <details id="skip-box">

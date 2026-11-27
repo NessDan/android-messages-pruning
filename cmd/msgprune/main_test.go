@@ -20,8 +20,8 @@ func TestDemoFlow(t *testing.T) {
 	steps := [][]string{
 		{"status"},
 		{"scan"},
-		{"prune", "--min-size", "50MB"},
-		{"prune", "--min-size", "50MB", "--types", "video", "--apply", "--yes", "--limit", "3", "--largest-first"},
+		{"prune", "--older-than", "1y"},
+		{"prune", "--types", "video", "--apply", "--yes", "--limit", "3"},
 		{"scan"},
 		{"status"},
 	}

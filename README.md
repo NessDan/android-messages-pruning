@@ -1,6 +1,6 @@
 # msgprune
 
-**Free up space in Google Messages: delete the big photos and videos, keep every text.**
+**Free up space in Google Messages: delete old photos and videos, keep every text.**
 
 [![Tests](https://github.com/NessDan/android-messages-pruning/actions/workflows/tests.yml/badge.svg)](https://github.com/NessDan/android-messages-pruning/actions/workflows/tests.yml)
 [![Latest release](https://img.shields.io/github/v/release/NessDan/android-messages-pruning?label=download)](https://github.com/NessDan/android-messages-pruning/releases/latest)
@@ -9,18 +9,18 @@
 [![AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 <p align="center">
-  <img src="docs/images/app-scan.png" width="760" alt="The msgprune app in a browser: step 1 connect your phone, step 2 scan your messages, step 3 what's using the space (76 GB of photos, videos and files, 75.8 GB of it in messages that are just a photo, video or file, 462 MB in messages that also have text), broken down by kind and year">
+  <img src="docs/images/app-scan.png" width="760" alt="The msgprune app in a browser: step 1 connect your phone, step 2 scan your messages, step 3 what's on your phone: 29,400 messages with photos, videos or files, 26,581 of them just a photo, video or file that can go, 2,819 that also have text and are always kept, counted by kind and year">
 </p>
 
 Years of photos and videos can quietly grow Google Messages past 100 GB. Android has no
 "delete old media but keep my texts" button, and no other app is allowed to touch Messages'
 storage. **msgprune** is that button. It runs on your computer and opens in your browser,
 connects to your phone the same way [Messages for Web](https://messages.google.com) does, shows
-you exactly where the space goes, and deletes the photo and video messages you pick. It never
-deletes a message with text in it.
+you how many photos and videos are in each conversation and year, and deletes the ones you pick.
+It never deletes a message with text in it.
 
 - 🖱️ **Point and click:** pick what to delete on a page in your browser, with a live preview. (Prefer a terminal? Every step is a command too.)
-- 🔍 **See where the space is:** by conversation, year, kind and size, for RCS and MMS alike.
+- 🔍 **See what's there:** photos, videos and files counted by conversation, year and kind, for RCS and MMS alike.
 - 🧹 **Delete media, keep words:** only messages that are *just* a photo, video or file are ever deleted.
 - 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Pair once with your Google account.
 - 🛡️ **Careful by default:** it shows you what it will delete, asks you to type `delete`, and waits for your phone to confirm each deletion before the next.
@@ -78,15 +78,16 @@ one message; msgprune leaves those alone.)
    - **Connect your phone.** You copy one request from your browser (see
      [Copying the sign-in](#copying-the-sign-in); the page shows the same steps), then tap an
      emoji on your phone. It's the one fiddly part.
-   - **Scan.** msgprune reads your conversations and notes the size, type and date of every
-     photo, video and file. It never stores what your messages say. A big phone takes a while
+   - **Scan.** msgprune reads your conversations and notes the type and date of every photo,
+     video and file. It never stores what your messages say. A big phone takes a while
      the first time; later scans only read what's new.
-   - **See what's using the space**, by kind, year and conversation.
-   - **Clean up.** Pick what goes (videos, photos, how old, how big, which conversations to leave
-     alone) and watch the preview update. Then press **Delete** and type `delete`.
+   - **See what's on your phone:** how many photos, videos and files, by kind, year and conversation.
+   - **Clean up.** Pick what goes (videos, photos, how old, which conversations to leave alone)
+     and watch the preview update. Then press **Delete** and type `delete`. To see the space it
+     freed, compare **Settings › Apps › Messages › Storage** on your phone before and after.
 
 <p align="center">
-  <img src="docs/images/app-cleanup.png" width="760" alt="The Clean up step: videos of any age chosen, a preview of 1,049 messages (about 35.5 GB) and where most of them are, a red Delete 1,049 messages button, and the result of an earlier run: deleted 3,936 messages, the phone confirmed every deletion">
+  <img src="docs/images/app-cleanup.png" width="760" alt="The Clean up step: videos of any age chosen, a preview of 1,048 videos and where most of them are, a red Delete 1,048 messages button, and the result of an earlier run: deleted 3,937 videos, the phone confirmed every deletion">
 </p>
 
 **Tips for a smooth run:**
@@ -166,15 +167,15 @@ msgprune then shows up under **Messages → Device pairing**, like a browser wou
 > from a private window and close it *without signing out*. Don't want to use developer tools?
 > `msgprune pair --window` opens a temporary browser window to sign in instead.
 
-### 2. See what's using the space
+### 2. Scan: see what's on your phone
 
 ```bash
 ./msgprune scan
 ```
 
-It prints a report of what's using the space, and changes nothing:
+It counts the photos, videos and files on your phone, and changes nothing:
 
-<img src="docs/images/scan-summary.png" width="760" alt="msgprune scan: how much space photos, videos and files take on the phone, how much of it is in photo/video-only messages that msgprune can delete, and how much is in messages with text that are always kept, broken down by type">
+<img src="docs/images/scan-summary.png" width="760" alt="msgprune scan: how many messages have photos, videos or files, how many of them are just a photo, video or file (msgprune can delete these) and how many also have text (always kept), by kind">
 
 msgprune reads 4 conversations at a time (`--workers`), but every page of 100 messages makes a
 round trip through Google's relay to your phone, so the first scan of a big history takes a while. Later scans only read what's new.
@@ -187,17 +188,15 @@ up where it left off, even in the middle of a long conversation. `--refresh` re-
 > and set a long screen timeout (Settings > Display > Screen timeout) until msgprune finishes.
 > msgprune tells you if the phone keeps answering slowly.
 
-**Sizes marked ≈ are estimates.** Google only reports file sizes for recent attachments. For older
-ones msgprune estimates: photos from their dimensions (calibrated on your own recent photos), other
-kinds from your typical size for that kind. Counts are always exact. Video sizes are only a rough
-guess, and real videos can be far bigger (on one phone, deleting 15 videos freed about 1 GB). So
-choose videos by age (`--types video --older-than 1y`) rather than by size: a size you pick doesn't
-leave out videos whose size Google never reported.
+**msgprune counts; Settings measures.** Google only tells Messages for Web the size of recent
+attachments, and gives nothing to work out a video's size from, so msgprune counts messages
+instead of guessing (on one phone, 15 videos freed about 1 GB). For the space, look at
+**Settings › Apps › Messages › Storage** on your phone before and after a clean-up.
 
 <details>
-<summary><b>Show the full scan report</b> (sizes, biggest conversations, years, what each choice would free)</summary>
+<summary><b>Show the full scan report</b> (by kind, the conversations with the most photos and videos, by year)</summary>
 <br>
-<img src="docs/images/scan.png" width="760" alt="The full msgprune scan report: sizes per message, what each --min-size would free, the biggest conversations and totals by year">
+<img src="docs/images/scan.png" width="760" alt="The full msgprune scan report: messages with photos, videos or files by kind, the 15 conversations with the most of them, and totals by year">
 </details>
 
 ### 3. Preview a cleanup (changes nothing)
@@ -206,7 +205,7 @@ leave out videos whose size Google never reported.
 ./msgprune prune --types video --older-than 2y
 ```
 
-<img src="docs/images/preview.png" width="760" alt="msgprune prune preview: 3,936 video messages older than two years, about 130 GB, listed by conversation with the largest ones; nothing has been changed">
+<img src="docs/images/preview.png" width="760" alt="msgprune prune preview: 3,937 video messages older than two years, counted by conversation, with their dates; nothing has been changed">
 
 ### 4. Delete a few first, then the rest
 
@@ -214,7 +213,7 @@ leave out videos whose size Google never reported.
 ./msgprune prune --types video --older-than 2y --apply --limit 5
 ```
 
-<img src="docs/images/apply.png" width="760" alt="msgprune prune --apply --limit 5: asks you to type delete, deletes 5 video messages (about 165 MB), says no message with text was touched and that the phone confirmed every deletion">
+<img src="docs/images/apply.png" width="760" alt="msgprune prune --apply --limit 5: asks you to type delete, deletes the 5 oldest video messages, says no message with text was touched and that the phone confirmed every deletion">
 
 Look at those messages on your phone (the dates are listed). Happy? Run the same command
 without `--limit`. If anything interrupts it, run it again and it carries on.
@@ -229,18 +228,15 @@ Or remove it on the phone under **Device pairing**.
 
 ## Prune options
 
-`prune` works from your last `scan`. All of these work in preview mode too. `--min-size` uses the
-estimated sizes for older attachments.
+`prune` works from your last `scan`, oldest messages first. All of these work in preview mode too.
 
 | Option | What it does |
 |---|---|
-| `--min-size 20MB` | Only messages whose attachments add up to at least this. Default `5MB`. |
 | `--types video` | Which kinds: `image`, `video`, `audio`, `other` (comma-separated). Default `image,video`. |
 | `--older-than 1y` | Only messages older than this: `90d`, `12w`, `6mo`, `2y`, or a date like `2024-01-31`. |
 | `--skip "Mom"` | Leave conversations matching a name or number alone. Can be repeated. |
 | `--only "555-0101"` | Only conversations matching a name or number. Can be repeated. |
-| `--limit 5` | Stop after this many messages. |
-| `--largest-first` | Take the biggest first instead of the oldest first (great with `--limit`). |
+| `--limit 5` | Only the oldest this many messages. |
 | `--save-to ~/Messages-media` | Download a copy of each attachment before deleting it. |
 | `--no-check` | For a phone that sends no deletion notices and is too slow to read back: trust its answer to each deletion and delete one per second. |
 | `--apply` | Actually delete. Without it, `prune` only previews. |
@@ -260,8 +256,9 @@ keeps its files), `--verbose` (debug logs).
   open and on the charger (see the tip under step 2).
 - **No Trash:** Messages' Trash only keeps whole deleted conversations. Messages that msgprune
   deletes don't go there, so they're gone for good.
-- **Settings shows more than the scan.** Settings > Apps > Messages counts Messages' database,
-  caches and anything else it keeps. The scan counts attachments, which is what you can delete.
+- **For the space, look in Settings.** Settings > Apps > Messages > Storage shows what Messages
+  takes, including its database and caches, so check it before and after a clean-up. msgprune
+  counts messages rather than sizing them.
 - **What msgprune keeps on your computer** (in `~/Library/Application Support/msgprune` on a Mac,
   `~/.config/msgprune` on Linux, `%AppData%\msgprune` on Windows):
   - `session.json`, the pairing, including a copy of your Google sign-in. Treat it like a
@@ -299,9 +296,10 @@ the same trade-off as other unofficial Messages clients.
 makes msgprune's copy stale. The pairing with your phone is unaffected, so a fresh copy is all it
 needs (no emoji). Quitting that browser while msgprune runs avoids most of these.
 
-**Why are the sizes approximate?** Google Messages only tells Messages for Web the size of recent
-attachments, so msgprune estimates the rest (see [step 2](#2-see-whats-using-the-space)). Settings >
-Apps > Messages shows the real total, and how much it drops after a prune.
+**Why doesn't it say how much space it'll free?** Google Messages only tells Messages for Web the
+size of recent attachments, and nothing to work out a video's size from, so any number would be a
+guess, and for videos a poor one. Settings > Apps > Messages > Storage shows the real total, and
+how much it drops after a clean-up.
 
 **Does it work with Samsung Messages or other texting apps?** No, it needs Google Messages. For
 other apps, see [msgprune-adb](#other-texting-apps-msgprune-adb).

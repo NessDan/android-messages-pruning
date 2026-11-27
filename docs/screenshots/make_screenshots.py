@@ -101,15 +101,13 @@ def clean(text):
     return lines
 
 
-SUBHEADS = ("By type", "By size", "What `msgprune prune` would free", "Biggest conversations", "By year",
-            "Conversations most affected", "Largest:")
+SUBHEADS = ("By kind", "Most photos, videos and files", "By year", "Conversations most affected")
 RULES = [  # (pattern, css class); earlier rules win where they overlap
-    (r"^[A-Z][A-Z ]{3,}[A-Z](?=\s|$)", "h"),
+    (r"^[A-Z][A-Z' ]{3,}[A-Z](?=\s|$)", "h"),
     (r"msgprune can delete these", "good"), (r"always kept", "good"), (r"not using space", "dim"),
     (r"<- default", "warn"), (r"^Deleted \d.*", "good"), (r"Nothing has been changed\.", "good"),
     (r"Every message with text stays\.", "good"), (r"No message with text was touched\.", "good"),
     (r"^Type 'delete'.*", "warn"), (r"\(Demo:.*", "dim"),
-    (r"\b\d[\d,]*(?:\.\d+)? (?:B|KB|MB|GB|TB)\b", "sz"),
 ]
 QR_CHARS = set("█▀▄ ")
 

@@ -82,17 +82,6 @@ func (m Message) HasEstimate() bool {
 	return false
 }
 
-// SizeGuessed reports whether the message's size is only a rough guess: an attachment Google
-// gave no size for that isn't a photo with dimensions to go on (mostly videos).
-func (m Message) SizeGuessed() bool {
-	for _, x := range m.Media {
-		if x.Estimated && !(x.Category() == "image" && x.Width > 0 && x.Height > 0) {
-			return true
-		}
-	}
-	return false
-}
-
 // Category of the message: the category of its largest attachment.
 func (m Message) Category() string {
 	best, cat := int64(-1), "other"

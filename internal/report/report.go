@@ -1,4 +1,8 @@
 // Package report turns an inventory into the summary `msgprune scan` prints.
+//
+// It counts rather than sizes things: Google reports no size for most older attachments, and for
+// videos there's nothing to estimate one from, so sizes were mostly guesses (and on a real phone,
+// far too low). Settings > Apps > Messages shows the real space, before and after a clean-up.
 package report
 
 import (
@@ -7,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NessDan/android-messages-pruning/internal/prune"
 	"github.com/NessDan/android-messages-pruning/internal/scan"
 	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
@@ -15,53 +18,65 @@ import (
 var categoryNames = map[string]string{"image": "Photos", "video": "Videos", "audio": "Audio", "other": "Files"}
 var categoryOrder = []string{"image", "video", "audio", "other"}
 
-type tally struct {
-	n     int
-	bytes int64
+// Counts is how many messages with attachments there are of each kind.
+type Counts map[string]int
+
+// Total is the sum over all kinds.
+func (c Counts) Total() int {
+	n := 0
+	for _, v := range c {
+		n += v
+	}
+	return n
 }
 
-func (t *tally) add(b int64) { t.n++; t.bytes += b }
+// Describe lists the kinds that are there, like "408 videos, 12 photos".
+func (c Counts) Describe() string {
+	var parts []string
+	for _, k := range categoryOrder {
+		if n := c[k]; n > 0 {
+			parts = append(parts, ui.Count(n)+" "+strings.ToLower(categoryNames[k]))
+		}
+	}
+	if len(parts) == 0 {
+		return "nothing"
+	}
+	return strings.Join(parts, ", ")
+}
 
 // Scan renders the full report.
 func Scan(inv *scan.Inventory, top int, restoring bool) string {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
 
-	var messages, exact, estimated int
-	var onPhone, withText, deletable, notOnPhone tally
-	byType := map[string]*tally{}
-	byYear := map[int]*tally{}
+	var messages, onPhone, withText, notOnPhone int
+	all, deletable := Counts{}, Counts{}
+	byYear := map[int]int{}
+	type convCounts struct {
+		c *scan.Conv
+		Counts
+	}
+	var convs []convCounts
 	for _, c := range inv.Convs {
 		messages += c.Messages
+		cc := convCounts{c, Counts{}}
 		for _, m := range c.Items {
-			size := m.MediaSize()
 			if !m.OnPhone {
-				notOnPhone.add(size)
+				notOnPhone++
 				continue
 			}
-			for _, x := range m.Media {
-				if x.Estimated {
-					estimated++
-				} else {
-					exact++
-				}
-			}
-			onPhone.add(size)
+			onPhone++
+			all[m.Category()]++
+			byYear[m.Time.Year()]++
 			if m.HasText {
-				withText.add(size)
-			} else {
-				deletable.add(size)
+				withText++
+				continue
 			}
-			cat := m.Category()
-			if byType[cat] == nil {
-				byType[cat] = &tally{}
-			}
-			byType[cat].add(size)
-			y := m.Time.Year()
-			if byYear[y] == nil {
-				byYear[y] = &tally{}
-			}
-			byYear[y].add(size)
+			deletable[m.Category()]++
+			cc.Counts[m.Category()]++
+		}
+		if cc.Total() > 0 {
+			convs = append(convs, cc)
 		}
 	}
 
@@ -71,91 +86,40 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 		w("  Note: your phone says Messages is still restoring from a backup; scan again when it's done.")
 	}
 	w("")
-	sz := ui.Size
-	if estimated > 0 {
-		sz = func(n int64) string { return "≈ " + ui.Size(n) }
+	w("WHAT'S ON YOUR PHONE")
+	w("  %s messages with photos, videos or files:", ui.Count(onPhone))
+	w("    %10s that are just a photo, video or file: msgprune can delete these", ui.Count(deletable.Total()))
+	w("    %10s that also have text: always kept", ui.Count(withText))
+	if notOnPhone > 0 {
+		w("  Plus %s never downloaded or expired, so not using space", ui.Plural(notOnPhone, "attachment that was", "attachments that were"))
 	}
-	w("WHERE THE SPACE IS")
-	w("  %-38s %11s   in %s messages", "Photos, videos & files on your phone", sz(onPhone.bytes), ui.Count(onPhone.n))
-	w("  %-38s %11s   %s", "  in photo/video-only messages", sz(deletable.bytes), "msgprune can delete these")
-	w("  %-38s %11s   %s", "  in messages that also have text", sz(withText.bytes), "always kept")
-	if estimated > 0 {
-		w("  ≈ Google reports sizes only for recent attachments: %s exact, %s estimated from their",
-			ui.Count(exact), ui.Count(estimated))
-		w("    type and dimensions. Counts are exact; video sizes especially are rough.")
-	}
-	if notOnPhone.n > 0 {
-		w("  Plus %s never downloaded or expired, so not using space", ui.Plural(notOnPhone.n, "attachment that was", "attachments that were"))
+	w("")
+	w("  %-24s %10s %12s", "By kind", "messages", "deletable")
+	for _, k := range categoryOrder {
+		w("    %-22s %10s %12s", categoryNames[k], ui.Count(all[k]), ui.Count(deletable[k]))
 	}
 	w("")
 
-	w("  %-24s %10s %11s", "By type", "messages", "size")
-	for _, c := range categoryOrder {
-		t := byType[c]
-		if t == nil {
-			t = &tally{}
-		}
-		w("    %-22s %10s %11s", categoryNames[c], ui.Count(t.n), sz(t.bytes))
-	}
-	w("")
-
-	buckets := []struct {
-		lo, hi int64
-		label  string
-	}{{0, 1e6, "under 1 MB"}, {1e6, 5e6, "1-5 MB"}, {5e6, 20e6, "5-20 MB"}, {20e6, 100e6, "20-100 MB"},
-		{100e6, 1 << 62, "100 MB and up"}}
-	w("  %-24s %10s %11s", "By size (per message)", "messages", "size")
-	for _, bk := range buckets {
-		var t tally
-		for _, c := range inv.Convs {
-			for _, m := range c.Items {
-				if s := m.MediaSize(); m.OnPhone && s >= bk.lo && s < bk.hi {
-					t.add(s)
-				}
-			}
-		}
-		w("    %-22s %10s %11s", bk.label, ui.Count(t.n), sz(t.bytes))
-	}
-	w("")
-
-	w("  What `msgprune prune` would free (photo/video-only messages, sent and received):")
-	def := prune.DefaultFilters()
-	for _, min := range []int64{1e6, 5e6, 20e6, 50e6, 100e6} {
-		f := def
-		f.MinSize = min
-		sel := prune.Select(inv, f)
-		var total int64
-		for _, c := range sel {
-			total += c.Size
-		}
-		mark := ""
-		if min == def.MinSize {
-			mark = "   <- default"
-		}
-		w("    --min-size %-8s %9s messages %11s%s", sizeArg(min), ui.Count(len(sel)), sz(total), mark)
-	}
-	w("")
-
-	convs := inv.Sorted()
 	if len(convs) > 0 {
-		shown := min(top, len(convs))
-		w("  Biggest conversations (top %d of %s)", shown, ui.Count(len(convs)))
-		w("    %11s %8s  %s", "size", "messages", "conversation")
-		for _, c := range convs[:shown] {
-			n := 0
-			for _, m := range c.Items {
-				if m.OnPhone {
-					n++
-				}
+		sort.Slice(convs, func(i, j int) bool {
+			if a, b := convs[i].Total(), convs[j].Total(); a != b {
+				return a > b
 			}
-			label := c.Name
-			if c.IsGroup && !strings.Contains(label, "(group)") {
+			return convs[i].c.Name < convs[j].c.Name
+		})
+		shown := min(top, len(convs))
+		w("  Most photos, videos and files (top %d of %s conversations)", shown, ui.Count(len(inv.Convs)))
+		w("    %7s %7s %7s  %s", "photos", "videos", "other", "conversation")
+		for _, cc := range convs[:shown] {
+			label := cc.c.Name
+			if cc.c.IsGroup && !strings.Contains(label, "(group)") {
 				label += "  (group)"
 			}
-			if c.Folder == "archive" {
+			if cc.c.Folder == "archive" {
 				label += "  [archived]"
 			}
-			w("    %11s %8s  %s", sz(c.MediaOnPhone()), ui.Count(n), truncate(label, 70))
+			w("    %7s %7s %7s  %s", ui.Count(cc.Counts["image"]), ui.Count(cc.Counts["video"]),
+				ui.Count(cc.Counts["audio"]+cc.Counts["other"]), truncate(label, 66))
 		}
 		w("")
 	}
@@ -166,22 +130,21 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 			years = append(years, y)
 		}
 		sort.Ints(years)
-		w("  %-24s %10s %11s", "By year", "messages", "size")
+		w("  %-24s %10s", "By year", "messages")
 		for _, y := range years {
-			w("    %-22d %10s %11s", y, ui.Count(byYear[y].n), sz(byYear[y].bytes))
+			w("    %-22d %10s", y, ui.Count(byYear[y]))
 		}
 		w("")
 	}
 
+	w("  For the space they take, see Settings > Apps > Messages > Storage: Google doesn't report sizes")
+	w("  for most older attachments, so msgprune counts them instead.")
+	w("")
 	w("NEXT (previews change nothing)")
 	w("  Videos older than a year:     msgprune prune --types video --older-than 1y")
-	w("  Photos and videos over 5 MB:  msgprune prune")
+	w("  All videos:                   msgprune prune --types video")
 	w("  Or pick and delete in the app: msgprune")
 	return b.String()
-}
-
-func sizeArg(n int64) string {
-	return strings.ReplaceAll(ui.Size(n), " ", "")
 }
 
 func truncate(s string, n int) string {

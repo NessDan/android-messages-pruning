@@ -518,12 +518,12 @@ func (a *app) handleScan(w http.ResponseWriter, r *http.Request) {
 
 // ----- report -------------------------------------------------------------------------------------
 
-type tally struct {
-	Count int   `json:"count"`
-	Bytes int64 `json:"bytes"`
-}
+// Everything is counted, not sized: Google reports no size for most older attachments, and for
+// videos there's nothing to estimate one from.
 
-func (t *tally) add(n int64) { t.Count++; t.Bytes += n }
+type tally struct {
+	Count int `json:"count"`
+}
 
 type kindRow struct {
 	Kind  string `json:"kind"`
@@ -536,11 +536,27 @@ type yearRow struct {
 	tally
 }
 
+// convRow counts a conversation's messages that are just a photo, video or file.
 type convRow struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Group bool   `json:"group"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Group  bool   `json:"group"`
+	Photos int    `json:"photos"`
+	Videos int    `json:"videos"`
+	Other  int    `json:"other"`
 	tally
+}
+
+func (c *convRow) add(kind string) {
+	c.Count++
+	switch kind {
+	case "image":
+		c.Photos++
+	case "video":
+		c.Videos++
+	default:
+		c.Other++
+	}
 }
 
 type summary struct {
@@ -551,9 +567,6 @@ type summary struct {
 	OnPhone       tally     `json:"onPhone"`   // messages with attachments that are on the phone
 	Deletable     tally     `json:"deletable"` // of those, the ones with no text
 	WithText      tally     `json:"withText"`
-	Estimated     bool      `json:"estimated"`
-	Exact         int       `json:"exact"`   // attachments with a size Google reported
-	Guessed       int       `json:"guessed"` // with only a rough guess (mostly videos)
 	ByKind        []kindRow `json:"byKind,omitempty"`
 	ByYear        []yearRow `json:"byYear,omitempty"`
 	Convs         []convRow `json:"convs,omitempty"`
@@ -562,8 +575,8 @@ type summary struct {
 // summarize sums up an inventory; top > 0 adds the breakdowns, with that many conversations.
 func summarize(inv *scan.Inventory, top int) summary {
 	s := summary{When: inv.UpdatedAt, Complete: inv.Complete(), Conversations: len(inv.Convs)}
-	kinds := map[string]*tally{}
-	years := map[int]*tally{}
+	kinds := map[string]int{}
+	years := map[int]int{}
 	var convs []convRow
 	for _, c := range inv.Convs {
 		s.Messages += c.Messages
@@ -572,35 +585,15 @@ func summarize(inv *scan.Inventory, top int) summary {
 			if !m.OnPhone {
 				continue
 			}
-			size := m.MediaSize()
-			s.OnPhone.add(size)
+			s.OnPhone.Count++
+			kinds[m.Category()]++
+			years[m.Time.Year()]++
 			if m.HasText {
-				s.WithText.add(size)
-			} else {
-				s.Deletable.add(size)
-				cr.add(size)
+				s.WithText.Count++
+				continue
 			}
-			for _, x := range m.Media {
-				switch {
-				case !x.Estimated:
-					s.Exact++
-				case x.Category() != "image" || x.Width == 0:
-					s.Guessed++
-				}
-				s.Estimated = s.Estimated || x.Estimated
-			}
-			if top > 0 {
-				k := m.Category()
-				if kinds[k] == nil {
-					kinds[k] = &tally{}
-				}
-				kinds[k].add(size)
-				y := m.Time.Year()
-				if years[y] == nil {
-					years[y] = &tally{}
-				}
-				years[y].add(size)
-			}
+			s.Deletable.Count++
+			cr.add(m.Category())
 		}
 		if top > 0 && cr.Count > 0 {
 			convs = append(convs, cr)
@@ -610,17 +603,17 @@ func summarize(inv *scan.Inventory, top int) summary {
 		return s
 	}
 	for _, k := range []string{"image", "video", "audio", "other"} {
-		if t := kinds[k]; t != nil {
-			s.ByKind = append(s.ByKind, kindRow{Kind: k, Label: report.CategoryName(k), tally: *t})
+		if n := kinds[k]; n > 0 {
+			s.ByKind = append(s.ByKind, kindRow{Kind: k, Label: report.CategoryName(k), tally: tally{n}})
 		}
 	}
-	for y, t := range years {
-		s.ByYear = append(s.ByYear, yearRow{Year: y, tally: *t})
+	for y, n := range years {
+		s.ByYear = append(s.ByYear, yearRow{Year: y, tally: tally{n}})
 	}
 	sort.Slice(s.ByYear, func(i, j int) bool { return s.ByYear[i].Year < s.ByYear[j].Year })
 	sort.Slice(convs, func(i, j int) bool {
-		if convs[i].Bytes != convs[j].Bytes {
-			return convs[i].Bytes > convs[j].Bytes
+		if convs[i].Count != convs[j].Count {
+			return convs[i].Count > convs[j].Count
 		}
 		return convs[i].Name < convs[j].Name
 	})
@@ -646,12 +639,11 @@ func (a *app) handleReport(w http.ResponseWriter, r *http.Request) {
 type filterReq struct {
 	Kinds     []string `json:"kinds"`
 	OlderThan string   `json:"olderThan"` // "", or like 3mo, 1y
-	MinSizeMB float64  `json:"minSizeMB"`
-	Skip      []string `json:"skip"` // conversation IDs
+	Skip      []string `json:"skip"`      // conversation IDs
 }
 
 func (q filterReq) filters() (prune.Filters, error) {
-	f := prune.Filters{MinSize: int64(q.MinSizeMB * 1e6), UnknownSizes: true, Types: map[string]bool{}}
+	f := prune.Filters{Types: map[string]bool{}}
 	for _, k := range q.Kinds {
 		switch k {
 		case "image", "video", "audio", "other":
@@ -680,46 +672,46 @@ func (q filterReq) filters() (prune.Filters, error) {
 
 type previewSummary struct {
 	tally
-	Estimated bool      `json:"estimated"`
-	First     time.Time `json:"first,omitzero"`
-	Last      time.Time `json:"last,omitzero"`
-	ByKind    []kindRow `json:"byKind"`
-	Convs     []convRow `json:"convs"`
-	Rules     string    `json:"rules"`
+	Kinds  string    `json:"kinds"` // like "408 videos, 12 photos"
+	First  time.Time `json:"first,omitzero"`
+	Last   time.Time `json:"last,omitzero"`
+	ByKind []kindRow `json:"byKind"`
+	Convs  []convRow `json:"convs"`
+	Rules  string    `json:"rules"`
 }
 
 func preview(cands []prune.Candidate, f prune.Filters) previewSummary {
-	p := previewSummary{Rules: prune.DescribeRules(f), ByKind: []kindRow{}, Convs: []convRow{}}
-	kinds := map[string]*tally{}
+	p := previewSummary{Rules: prune.DescribeRules(f), Kinds: prune.Kinds(cands), ByKind: []kindRow{}, Convs: []convRow{}}
+	kinds := map[string]int{}
 	convs := map[*scan.Conv]*convRow{}
 	for _, c := range cands {
-		p.add(c.Size)
-		p.Estimated = p.Estimated || c.Msg.HasEstimate()
+		p.Count++
 		if p.First.IsZero() || c.Msg.Time.Before(p.First) {
 			p.First = c.Msg.Time
 		}
 		if c.Msg.Time.After(p.Last) {
 			p.Last = c.Msg.Time
 		}
-		k := c.Msg.Category()
-		if kinds[k] == nil {
-			kinds[k] = &tally{}
-		}
-		kinds[k].add(c.Size)
+		kinds[c.Msg.Category()]++
 		if convs[c.Conv] == nil {
 			convs[c.Conv] = &convRow{ID: c.Conv.ID, Name: c.Conv.Name, Group: c.Conv.IsGroup}
 		}
-		convs[c.Conv].add(c.Size)
+		convs[c.Conv].add(c.Msg.Category())
 	}
 	for _, k := range []string{"image", "video", "audio", "other"} {
-		if t := kinds[k]; t != nil {
-			p.ByKind = append(p.ByKind, kindRow{Kind: k, Label: report.CategoryName(k), tally: *t})
+		if n := kinds[k]; n > 0 {
+			p.ByKind = append(p.ByKind, kindRow{Kind: k, Label: report.CategoryName(k), tally: tally{n}})
 		}
 	}
 	for _, c := range convs {
 		p.Convs = append(p.Convs, *c)
 	}
-	sort.Slice(p.Convs, func(i, j int) bool { return p.Convs[i].Bytes > p.Convs[j].Bytes })
+	sort.Slice(p.Convs, func(i, j int) bool {
+		if p.Convs[i].Count != p.Convs[j].Count {
+			return p.Convs[i].Count > p.Convs[j].Count
+		}
+		return p.Convs[i].Name < p.Convs[j].Name
+	})
 	p.Convs = p.Convs[:min(8, len(p.Convs))]
 	return p
 }
@@ -745,8 +737,7 @@ func (a *app) handlePreview(w http.ResponseWriter, r *http.Request) {
 
 type deleteResult struct {
 	Deleted     int     `json:"deleted"`
-	Bytes       int64   `json:"bytes"`
-	Estimated   bool    `json:"estimated"`
+	Kinds       string  `json:"kinds"` // what was asked for, like "408 videos"
 	Confirmed   int     `json:"confirmed"`
 	Unconfirmed int     `json:"unconfirmed"`
 	Failed      int     `json:"failed"`
@@ -782,17 +773,13 @@ func (a *app) handleDelete(w http.ResponseWriter, r *http.Request) {
 		if len(cands) == 0 {
 			return nil, errors.New("Nothing matches these choices any more.")
 		}
-		estimated := false
-		for _, c := range cands {
-			estimated = estimated || c.Msg.HasEstimate()
-		}
 		a.update(func() { j.Total, j.Line = len(cands), "Connecting to your phone…" })
 		res, err := a.c.runPrune(ctx, a.log, inv, cands, pruneRun{Rules: prune.DescribeRules(f),
 			OnProgress: func(p prune.Progress) {
 				a.update(func() { j.Done, j.Total, j.Line = p.Done, p.Total, p.Line })
 			}})
 		a.update(func() { j.Done = len(cands) })
-		return deleteResult{Deleted: res.Deleted, Bytes: res.Bytes, Estimated: estimated, Confirmed: res.Confirmed,
+		return deleteResult{Deleted: res.Deleted, Kinds: prune.Kinds(cands), Confirmed: res.Confirmed,
 			Unconfirmed: res.Unconfirmed, Failed: res.Failed, CheckedBy: res.CheckedBy, PerSecond: res.PerSecond,
 			Journal: ui.Home(res.Journal)}, err
 	})

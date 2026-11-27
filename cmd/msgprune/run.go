@@ -142,7 +142,6 @@ func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inv
 		})
 		src.Close()
 		res.Deleted += got.Deleted
-		res.Bytes += got.Bytes
 		res.Failed += got.Failed
 		res.Saved += got.Saved
 		res.AlreadyGone += got.AlreadyGone

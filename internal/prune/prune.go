@@ -31,25 +31,19 @@ import (
 	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
 
-// Filters say which messages to delete.
+// Filters say which messages to delete. There's no size filter: Google reports no size for most
+// older attachments, and for videos there's nothing to estimate one from.
 type Filters struct {
-	MinSize int64
-	// UnknownSizes also takes messages whose size is only a guess (SizeGuessed), whatever MinSize
-	// says: Google gives no size for most older videos, so every one of them gets the same guess,
-	// and a minimum size would keep or drop them all at once.
-	UnknownSizes bool
-	Types        map[string]bool // image, video, audio, other
-	Before       time.Time       // only messages older than this; zero means any age
-	Only, Skip   []string        // conversation names or numbers
-	SkipIDs      map[string]bool // conversations to leave alone, by ID
-	Limit        int
-	LargestFirst bool
+	Types      map[string]bool // image, video, audio, other
+	Before     time.Time       // only messages older than this; zero means any age
+	Only, Skip []string        // conversation names or numbers
+	SkipIDs    map[string]bool // conversations to leave alone, by ID
+	Limit      int
 }
 
-// DefaultFilters: photos and videos of 5 MB or more (and any whose size is unknown), any age, any
-// conversation.
+// DefaultFilters: photos and videos, any age, any conversation.
 func DefaultFilters() Filters {
-	return Filters{MinSize: 5e6, UnknownSizes: true, Types: map[string]bool{"image": true, "video": true}}
+	return Filters{Types: map[string]bool{"image": true, "video": true}}
 }
 
 // Candidate is one message that would be deleted.
@@ -59,7 +53,7 @@ type Candidate struct {
 	Size int64
 }
 
-// Select returns the messages matching f: oldest first, or largest first with LargestFirst.
+// Select returns the messages matching f, oldest first.
 func Select(inv *scan.Inventory, f Filters) []Candidate {
 	var out []Candidate
 	for _, c := range inv.Convs {
@@ -77,9 +71,6 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 				continue
 			}
 			size := m.MediaSize()
-			if size <= 0 || (size < f.MinSize && !(f.UnknownSizes && m.SizeGuessed())) {
-				continue
-			}
 			if len(f.Types) > 0 && !f.Types[m.Category()] {
 				continue
 			}
@@ -91,9 +82,6 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
-		if f.LargestFirst && a.Size != b.Size {
-			return a.Size > b.Size
-		}
 		if !a.Msg.Time.Equal(b.Msg.Time) {
 			return a.Msg.Time.Before(b.Msg.Time)
 		}
@@ -172,14 +160,7 @@ func DescribeRules(f Filters) string {
 			kinds = append(kinds, typeNames[k][1])
 		}
 	}
-	size := fmt.Sprintf("of %s or more", ui.Size(f.MinSize))
-	switch {
-	case f.MinSize <= 0:
-		size = "of any size"
-	case f.UnknownSizes:
-		size += " (or of unknown size)"
-	}
-	parts := []string{fmt.Sprintf("%s %s, in messages with no text", strings.Join(kinds, ", "), size)}
+	parts := []string{fmt.Sprintf("%s, in messages with no text", strings.Join(kinds, ", "))}
 	if f.Before.IsZero() {
 		parts = append(parts, "any age")
 	} else {
@@ -205,61 +186,59 @@ func quoteList(items []string) string {
 	return strings.Join(q, ", ")
 }
 
+// Kinds counts candidates by kind and describes them, like "408 videos, 12 photos".
+func Kinds(cands []Candidate) string {
+	n := map[string]int{}
+	for _, c := range cands {
+		n[c.Msg.Category()]++
+	}
+	var parts []string
+	for _, k := range []string{"video", "image", "audio", "other"} {
+		if n[k] > 0 {
+			parts = append(parts, ui.Plural(n[k], typeNames[k][0], typeNames[k][1]))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 // PrintPlan shows what a prune would do.
 func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo string) {
 	title := "PRUNE PREVIEW"
 	if apply {
 		title = "PRUNE PLAN"
 	}
-	var total int64
-	sz := ui.Size
-	for _, c := range cands {
-		if c.Msg.HasEstimate() {
-			sz = func(n int64) string { return "≈ " + ui.Size(n) }
-			break
-		}
-	}
-	byType := map[string][2]int64{}
-	byConv := map[*scan.Conv][2]int64{}
-	for _, c := range cands {
-		total += c.Size
-		t := byType[c.Msg.Category()]
-		byType[c.Msg.Category()] = [2]int64{t[0] + 1, t[1] + c.Size}
-		v := byConv[c.Conv]
-		byConv[c.Conv] = [2]int64{v[0] + 1, v[1] + c.Size}
-	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, title)
 	fmt.Fprintf(w, "  Rules: %s\n", DescribeRules(f))
 	if f.Limit > 0 {
-		order := "oldest"
-		if f.LargestFirst {
-			order = "largest"
-		}
-		fmt.Fprintf(w, "  Limited to the %s %d.\n", order, f.Limit)
+		fmt.Fprintf(w, "  Limited to the oldest %d.\n", f.Limit)
 	}
-	fmt.Fprintf(w, "  Matches %s: %s\n", ui.Plural(len(cands), "message", "messages"), sz(total))
 	if len(cands) == 0 {
+		fmt.Fprintln(w, "  Matches no messages.")
 		return
 	}
-	for _, k := range []string{"video", "image", "audio", "other"} {
-		if t, ok := byType[k]; ok {
-			fmt.Fprintf(w, "    %-10s %9s %11s\n", capitalize(typeNames[k][1]), ui.Count(int(t[0])), sz(t[1]))
+	fmt.Fprintf(w, "  Matches %s: %s\n", ui.Plural(len(cands), "message", "messages"), Kinds(cands))
+	byConv := map[*scan.Conv]int{}
+	for _, c := range cands {
+		byConv[c.Conv]++
+	}
+	type convCount struct {
+		c *scan.Conv
+		n int
+	}
+	var convs []convCount
+	for c, n := range byConv {
+		convs = append(convs, convCount{c, n})
+	}
+	sort.Slice(convs, func(i, j int) bool {
+		if convs[i].n != convs[j].n {
+			return convs[i].n > convs[j].n
 		}
-	}
-	type convTotal struct {
-		c    *scan.Conv
-		n    int64
-		size int64
-	}
-	var convs []convTotal
-	for c, v := range byConv {
-		convs = append(convs, convTotal{c, v[0], v[1]})
-	}
-	sort.Slice(convs, func(i, j int) bool { return convs[i].size > convs[j].size })
+		return convs[i].c.Name < convs[j].c.Name
+	})
 	fmt.Fprintln(w, "  Conversations most affected:")
-	for _, ct := range convs[:min(8, len(convs))] {
-		fmt.Fprintf(w, "    %11s %8s  %s\n", sz(ct.size), ui.Count(int(ct.n)), truncate(ct.c.Name, 70))
+	for _, cc := range convs[:min(8, len(convs))] {
+		fmt.Fprintf(w, "    %8s  %s\n", ui.Count(cc.n), truncate(cc.c.Name, 70))
 	}
 	if len(convs) > 8 {
 		fmt.Fprintf(w, "    … and %s more conversations\n", ui.Count(len(convs)-8))
@@ -274,35 +253,11 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 		}
 	}
 	fmt.Fprintf(w, "  Message dates: %s to %s\n", first.Format("2006-01-02"), last.Format("2006-01-02"))
-	biggest := append([]Candidate(nil), cands...)
-	sort.Slice(biggest, func(i, j int) bool { return biggest[i].Size > biggest[j].Size })
-	fmt.Fprintln(w, "  Largest:")
-	for _, c := range biggest[:min(5, len(biggest))] {
-		dir := "received"
-		if c.Msg.Outgoing {
-			dir = "sent"
-		}
-		size := ui.Size(c.Size)
-		if c.Msg.HasEstimate() {
-			size = "≈ " + size
-		}
-		fmt.Fprintf(w, "    %11s  %-5s  %s  %-8s  %s\n", size, typeNames[c.Msg.Category()][0],
-			c.Msg.Time.Format("2006-01-02"), dir, truncate(c.Conv.Name, 50))
-	}
 	fmt.Fprintln(w, "  Only messages that are just a photo/video/file are deleted. Every message with text stays.")
-	if total > 0 && strings.HasPrefix(sz(1), "≈") {
-		fmt.Fprintln(w, "  ≈ Most sizes are estimates (Google only reports sizes for recent attachments).")
-	}
+	fmt.Fprintln(w, "  For the space this frees, compare Settings > Apps > Messages > Storage before and after.")
 	if saveTo != "" {
 		fmt.Fprintf(w, "  A copy of each is downloaded to %s first.\n", ui.Home(saveTo))
 	}
-}
-
-func capitalize(s string) string {
-	if s == "" {
-		return s
-	}
-	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 func truncate(s string, n int) string {
@@ -332,7 +287,6 @@ type Options struct {
 // Progress is how far a run is.
 type Progress struct {
 	Done, Total int // messages tried so far, and in all
-	Bytes       int64
 	Line        string
 }
 
@@ -344,7 +298,6 @@ type Result struct {
 	Deleted     int // accepted by the phone, and taken out of the inventory
 	Confirmed   int // of those, confirmed by the phone's deletion notice
 	Unconfirmed int // accepted, but no notice by the end of the run
-	Bytes       int64
 	Failed      int
 	Saved       int
 	Journal     string
@@ -483,11 +436,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 		data, _ := json.Marshal(rec)
 		_, _ = jf.Write(append(data, '\n'))
 	}
-	var totalBytes int64
-	for _, c := range cands {
-		totalBytes += c.Size
-	}
-	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "bytes": totalBytes, "save_to": o.SaveTo,
+	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "save_to": o.SaveTo,
 		"no_check": o.NoCheck})
 
 	p := newPacer(o.Source.DeletedNotices())
@@ -504,7 +453,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 			res.PerSecond = float64(pacedCount) / took.Seconds()
 		}
 		journal("run_end", map[string]any{"deleted": res.Deleted, "confirmed": res.Confirmed, "unconfirmed": res.Unconfirmed,
-			"bytes": res.Bytes, "failed": res.Failed, "saved": res.Saved, "interrupted": res.Interrupted,
+			"failed": res.Failed, "saved": res.Saved, "interrupted": res.Interrupted,
 			"checked_by": res.CheckedBy, "per_second": res.PerSecond})
 		if o.SaveInv != nil {
 			_ = o.SaveInv()
@@ -515,7 +464,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 	show := func(done int, line string) {
 		progress.Update(line)
 		if o.OnProgress != nil {
-			o.OnProgress(Progress{Done: done, Total: len(cands), Bytes: res.Bytes, Line: line})
+			o.OnProgress(Progress{Done: done, Total: len(cands), Line: line})
 		}
 	}
 	start := time.Now()
@@ -525,7 +474,6 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 
 	accept := func(c Candidate, info map[string]any) {
 		res.Deleted++
-		res.Bytes += c.Size
 		c.Conv.RemoveItem(c.Msg.ID)
 		journal("deleted", info)
 		if o.SaveInv != nil && res.Deleted%25 == 0 {
@@ -563,7 +511,7 @@ loop:
 			break
 		}
 		head := fmt.Sprintf("Deleting %s/%s", ui.Count(i), ui.Count(len(cands)))
-		status := fmt.Sprintf("%s · %s freed", head, ui.Size(res.Bytes))
+		status := head
 		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 {
 			status += fmt.Sprintf(" · %.1f a second", float64(pacedCount)/took.Seconds())
 		}
@@ -801,7 +749,7 @@ loop:
 		}
 	}
 	confirmed(p.take())
-	line := fmt.Sprintf("Deleted %s/%s · %s freed", ui.Count(res.Deleted), ui.Count(len(cands)), ui.Size(res.Bytes))
+	line := fmt.Sprintf("Deleted %s/%s", ui.Count(res.Deleted), ui.Count(len(cands)))
 	progress.Done(line)
 	return res, nil
 }

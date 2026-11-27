@@ -37,13 +37,6 @@ async function api(path, body) {
 
 // ----- formatting ---------------------------------------------------------------------------------
 
-function size(n, rough) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
-  const num = i === 0 ? String(n) : n < 100 ? n.toFixed(1) : String(Math.round(n));
-  return (rough ? "≈ " : "") + num + " " + units[i];
-}
 const count = (n) => n.toLocaleString();
 const plural = (n, one, many) => count(n) + " " + (n === 1 ? one : many);
 function when(iso) {
@@ -163,7 +156,7 @@ function renderScan(s) {
     const sc = s.scan;
     $("scan-go").textContent = "Scan again";
     let text = `Last scan ${when(sc.when)}: ${plural(sc.conversations, "conversation", "conversations")}, ` +
-      `${plural(sc.onPhone.count, "message", "messages")} with photos, videos or files (${size(sc.onPhone.bytes, sc.estimated)}).`;
+      `${plural(sc.onPhone.count, "message", "messages")} with photos, videos or files.`;
     if (!sc.complete) text += " It didn't finish: scan again to carry on where it stopped.";
     else text += " Scanning again only reads what's new.";
     $("scan-summary").textContent = text;
@@ -207,8 +200,10 @@ function renderDelete(job) {
   const box = $("delete-result");
   if (!r) { box.hidden = true; return; }
   box.hidden = false;
-  const lines = [`Deleted ${plural(r.deleted, "message", "messages")} (${size(r.bytes, r.estimated)}).` +
-    " No message with text was touched."];
+  const what = r.deleted === job.total && r.kinds ? `Deleted ${r.kinds}.`
+    : `Deleted ${count(r.deleted)} of ${plural(job.total, "message", "messages")}` + (r.kinds ? ` (${r.kinds}).` : ".");
+  const lines = [what + " No message with text was touched.",
+    "For the space this freed, see Settings › Apps › Messages › Storage on your phone."];
   if (r.checkedBy === "notices") {
     lines.push(r.unconfirmed ? `The phone confirmed ${count(r.confirmed)}; ${count(r.unconfirmed)} weren't confirmed yet.`
       : "The phone confirmed every deletion.");
@@ -249,12 +244,12 @@ async function loadReport() {
 }
 
 function bars(box, rows, label) {
-  const max = Math.max(1, ...rows.map((r) => r.bytes));
+  const max = Math.max(1, ...rows.map((r) => r.count));
   box.replaceChildren(...rows.map((r) => {
     const fill = el("div", { class: "fill" });
-    fill.style.width = (100 * r.bytes / max).toFixed(1) + "%";
+    fill.style.width = (100 * r.count / max).toFixed(1) + "%";
     return el("div", { class: "bar" }, el("span", { text: label(r) }), el("div", { class: "track" }, fill),
-      el("span", { class: "val", text: size(r.bytes, report.estimated) }));
+      el("span", { class: "val", text: count(r.count) }));
   }));
 }
 
@@ -263,21 +258,17 @@ function renderReport() {
   if (!r || !r.onPhone) return;
   const total = (num, what) => el("div", { class: "total" }, el("div", { class: "num", text: num }), el("div", { class: "what", text: what }));
   $("space-totals").replaceChildren(
-    total(size(r.onPhone.bytes, r.estimated), `in ${plural(r.onPhone.count, "message", "messages")} with photos, videos or files`),
-    total(size(r.deletable.bytes, r.estimated), "in messages that are just a photo, video or file: these can go"),
-    total(size(r.withText.bytes, r.estimated), "in messages that also have text: always kept"));
-  const est = $("space-estimate");
-  est.hidden = !r.estimated;
-  est.textContent = `≈ Google reports sizes only for recent attachments: ${count(r.exact)} sizes are exact, the rest are ` +
-    `estimates. Photos are estimated from their dimensions, which works well. ${count(r.guessed)} videos and files are ` +
-    "only a rough guess, and videos are often much bigger than guessed. Counts are always exact.";
-  bars($("space-kinds"), r.byKind, (k) => `${k.label} (${count(k.count)})`);
+    total(count(r.onPhone.count), "messages with photos, videos or files"),
+    total(count(r.deletable.count), "of them are just a photo, video or file: these can go"),
+    total(count(r.withText.count), "of them also have text: always kept"));
+  bars($("space-kinds"), r.byKind, (k) => k.label);
   bars($("space-years"), r.byYear, (y) => String(y.year));
   const t = $("space-convs");
-  t.replaceChildren(el("tr", {}, el("th", { text: "Conversation" }), el("th", { class: "n", text: "Messages" }),
-    el("th", { class: "n", text: "Size" })),
+  t.replaceChildren(el("tr", {}, el("th", { text: "Conversation" }), el("th", { class: "n", text: "Photos" }),
+    el("th", { class: "n", text: "Videos" }), el("th", { class: "n", text: "Other" })),
     ...r.convs.slice(0, 15).map((c) => el("tr", {}, el("td", { text: c.name + (c.group ? " (group)" : "") }),
-      el("td", { class: "n", text: count(c.count) }), el("td", { class: "n", text: size(c.bytes, r.estimated) }))));
+      el("td", { class: "n", text: count(c.photos) }), el("td", { class: "n", text: count(c.videos) }),
+      el("td", { class: "n", text: count(c.other) }))));
 }
 
 // ----- clean up -----------------------------------------------------------------------------------
@@ -294,7 +285,7 @@ function renderSkipList() {
       $("skip-count").textContent = skipped.size ? `(${skipped.size})` : "";
       schedulePreview();
     });
-    return el("label", { class: "check" }, cb, el("span", { text: `${c.name} · ${size(c.bytes, report.estimated)}` }));
+    return el("label", { class: "check" }, cb, el("span", { text: `${c.name} · ${count(c.count)}` }));
   }));
 }
 
@@ -302,7 +293,6 @@ function filters() {
   return {
     kinds: [...document.querySelectorAll("input[name=kind]:checked")].map((i) => i.value),
     olderThan: $("older-than").value,
-    minSizeMB: Number($("min-size").value),
     skip: [...skipped],
   };
 }
@@ -341,14 +331,13 @@ async function updatePreview() {
   if (!p.count) {
     go.textContent = "Delete";
     box.replaceChildren(el("p", { class: "big", text: "Nothing matches." }),
-      el("p", { class: "hint", text: "Try more kinds, an older cut-off, or a smaller minimum size." }));
+      el("p", { class: "hint", text: "Try more kinds, or a more recent cut-off." }));
     return;
   }
   go.textContent = `Delete ${plural(p.count, "message", "messages")}`;
-  const kinds = p.byKind.map((k) => `${count(k.count)} ${k.label.toLowerCase()}`).join(", ");
   const parts = [
-    el("p", { class: "big", text: `${plural(p.count, "message", "messages")}, ${size(p.bytes, p.estimated)}` }),
-    el("p", { text: `${kinds}, from ${day(p.first)} to ${day(p.last)}.` }),
+    el("p", { class: "big", text: p.kinds }),
+    el("p", { text: `From ${day(p.first)} to ${day(p.last)}.` }),
   ];
   if (p.convs.length) {
     parts.push(el("p", { class: "hint", text: "Most from: " +
@@ -388,7 +377,7 @@ $("scan-go").addEventListener("click", () => act(() => api("scan", { refresh: $(
 
 for (const b of document.querySelectorAll("[data-stop]")) b.addEventListener("click", () => act(() => api("stop", {})));
 
-for (const i of document.querySelectorAll("input[name=kind], #older-than, #min-size")) i.addEventListener("change", schedulePreview);
+for (const i of document.querySelectorAll("input[name=kind], #older-than")) i.addEventListener("change", schedulePreview);
 
 $("delete-go").addEventListener("click", () => {
   $("confirm-what").textContent = plural(previewCount, "message", "messages");

@@ -29,10 +29,10 @@ CHROME_CANDIDATES = [
 WIDTH, HEIGHT = 980, 2700
 
 # (file, top, height): parts of the page to keep. With the demo phone the page is laid out the same
-# way every time (at this width, "Clean up" starts at 1756 and the page ends at 2635).
+# way every time (at this width, "Clean up" starts at 1735 and the page ends at 2622).
 SHOTS = [
     ("app-scan.png", 0, 1000),
-    ("app-cleanup.png", 1740, 900),
+    ("app-cleanup.png", 1720, 902),
 ]
 
 
@@ -44,11 +44,13 @@ def chrome():
 
 
 def main():
-    subprocess.run(["go", "build", "-o", "msgprune", "./cmd/msgprune"], cwd=REPO, check=True)
     data = tempfile.mkdtemp(prefix="msgprune-app-shots-")
+    # Build into the temporary folder: never replace a ./msgprune that might be running.
+    binary = os.path.join(data, "bin", "msgprune")
+    subprocess.run(["go", "build", "-o", binary, "./cmd/msgprune"], cwd=REPO, check=True)
     # A throwaway home, so the page shows msgprune's usual folder (~/Library/...), not a temp path.
     env = dict(os.environ, HOME=data, XDG_CONFIG_HOME=os.path.join(data, ".config"))
-    proc = subprocess.Popen([os.path.join(REPO, "msgprune"), "app", "--demo", "--no-browser"], env=env,
+    proc = subprocess.Popen([binary, "app", "--demo", "--no-browser"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
         base = key = None
@@ -78,7 +80,7 @@ def main():
         api("scan", {"refresh": False})
         finish()
         # Delete the demo's oldest videos, so the page shows a finished clean-up and what's left.
-        api("delete", {"kinds": ["video"], "olderThan": "2y", "minSizeMB": 0, "skip": [], "confirm": "delete"})
+        api("delete", {"kinds": ["video"], "olderThan": "2y", "skip": [], "confirm": "delete"})
         finish()
 
         def screenshot(url, height, path):

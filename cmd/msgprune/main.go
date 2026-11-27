@@ -1,4 +1,4 @@
-// Command msgprune frees up space in Google Messages by deleting big photo and video messages,
+// Command msgprune frees up space in Google Messages by deleting photo and video messages,
 // keeping every message that has text. It connects the way Messages for Web does.
 package main
 
@@ -30,13 +30,13 @@ import (
 
 var version = "0.2.0-dev"
 
-const usage = `msgprune: free up space in Google Messages by deleting big photos and videos,
+const usage = `msgprune: free up space in Google Messages by deleting photos and videos,
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
 
 Usage:
   msgprune                   Open the app in your browser: connect, scan and clean up there
   msgprune pair              Link to your phone (copy a sign-in from your browser, tap the emoji)
-  msgprune scan              See what's using the space (read-only)
+  msgprune scan              Count the photos, videos and files on your phone (read-only)
   msgprune prune [options]   Preview what would be deleted; add --apply to delete
   msgprune status            Show pairing and the last scan
   msgprune unpair            Unlink from your phone
@@ -447,7 +447,7 @@ func pairedMessage() {
 	fmt.Println("It shows up on your phone under Messages > Device pairing. Remove it there or run")
 	fmt.Println("`msgprune unpair` whenever you're done.")
 	fmt.Println()
-	fmt.Println("Next: msgprune scan   (read-only; shows what's using the space)")
+	fmt.Println("Next: msgprune scan   (read-only; counts the photos, videos and files)")
 }
 
 func demoPair() {
@@ -530,7 +530,7 @@ func printQR(code string) {
 
 func cmdScan(ctx context.Context, args []string) error {
 	var c common
-	fs := newFlags("scan", "msgprune scan: read every conversation and show what's using the space. Changes nothing.")
+	fs := newFlags("scan", "msgprune scan: read every conversation and count the photos, videos and files. Changes nothing.")
 	c.register(fs)
 	refresh := fs.Bool("refresh", false, "re-read every conversation, not just ones with new messages")
 	top := fs.Int("top", 15, "how many conversations to list")
@@ -571,14 +571,12 @@ func cmdPrune(ctx context.Context, args []string) error {
 		"Messages with any text are never deleted. Works from your last `msgprune scan`.")
 	c.register(fs)
 	def := prune.DefaultFilters()
-	minSize := fs.String("min-size", "5MB", "only messages whose attachments add up to at least this (e.g. 1MB, 20MB)")
 	types := fs.String("types", "image,video", "which kinds: image, video, audio, other (comma-separated)")
 	olderThan := fs.String("older-than", "", "only messages older than this: 90d, 12w, 6mo, 2y or a date like 2024-01-31")
 	var only, skip stringList
 	fs.Var(&only, "only", "only conversations whose name or number matches (repeatable)")
 	fs.Var(&skip, "skip", "leave conversations whose name or number matches alone (repeatable)")
-	limit := fs.Int("limit", 0, "stop after this many messages (try 5 first)")
-	largest := fs.Bool("largest-first", false, "take the biggest first instead of the oldest first")
+	limit := fs.Int("limit", 0, "stop after the oldest this many messages (try 5 first)")
 	apply := fs.Bool("apply", false, "actually delete (otherwise this only previews)")
 	yes := fs.Bool("yes", false, "don't ask for confirmation")
 	saveTo := fs.String("save-to", "", "download a copy of each attachment to this folder before deleting it")
@@ -592,15 +590,6 @@ func cmdPrune(ctx context.Context, args []string) error {
 	}
 	f := def
 	var err error
-	if f.MinSize, err = ui.ParseSize(*minSize); err != nil {
-		return err
-	}
-	// A minimum you typed is a minimum: messages whose size is only a guess don't get a pass.
-	fs.Visit(func(fl *flag.Flag) {
-		if fl.Name == "min-size" {
-			f.UnknownSizes = false
-		}
-	})
 	f.Types = map[string]bool{}
 	for _, t := range strings.Split(*types, ",") {
 		t = strings.TrimSpace(strings.ToLower(t))
@@ -626,7 +615,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	f.Only, f.Skip, f.Limit, f.LargestFirst = only, skip, *limit, *largest
+	f.Only, f.Skip, f.Limit = only, skip, *limit
 
 	inv, err := scan.Load(c.path("inventory.json"))
 	if err != nil {
@@ -661,17 +650,9 @@ func cmdPrune(ctx context.Context, args []string) error {
 		fmt.Printf("(start small: msgprune%s prune ... --apply --limit 5, then check those on your phone).\n", demo)
 		return nil
 	}
-	var total int64
-	rough := ""
-	for _, cd := range cands {
-		total += cd.Size
-		if cd.Msg.HasEstimate() {
-			rough = "≈ "
-		}
-	}
 	if !*yes {
-		prompt := fmt.Sprintf("\nType 'delete' to delete %s (%s%s) from your phone, anything else to cancel: ",
-			ui.Plural(len(cands), "message", "messages"), rough, ui.Size(total))
+		prompt := fmt.Sprintf("\nType 'delete' to delete %s (%s) from your phone, anything else to cancel: ",
+			ui.Plural(len(cands), "message", "messages"), prune.Kinds(cands))
 		if !ui.Confirm(ctx, prompt, "delete") {
 			fmt.Println("Cancelled; nothing was deleted.")
 			return nil
@@ -682,15 +663,7 @@ func cmdPrune(ctx context.Context, args []string) error {
 	res, applyErr := c.runPrune(ctx, log, inv, cands, pruneRun{SaveTo: *saveTo, NoCheck: *noCheck, Rules: prune.DescribeRules(f)})
 	fmt.Println()
 	if res.Deleted > 0 || res.Failed > 0 {
-		freed := ui.Size(res.Bytes)
-		for _, cd := range cands {
-			if cd.Msg.HasEstimate() {
-				freed = "about " + freed
-				break
-			}
-		}
-		fmt.Printf("Deleted %s (%s). No message with text was touched.\n",
-			ui.Plural(res.Deleted, "message", "messages"), freed)
+		fmt.Printf("Deleted %s. No message with text was touched.\n", ui.Plural(res.Deleted, "message", "messages"))
 		if res.AlreadyGone > 0 {
 			fmt.Printf("%s already gone, most likely deleted by an earlier run that stopped before confirming it.\n",
 				ui.Plural(res.AlreadyGone, "message was", "messages were"))
@@ -752,14 +725,10 @@ func cmdStatus(args []string) error {
 	inv, err := scan.Load(c.path("inventory.json"))
 	if err == nil && !inv.Empty() {
 		var n int
-		var b int64
-		estimated := false
 		for _, cv := range inv.Convs {
 			for _, m := range cv.Items {
 				if m.OnPhone {
 					n++
-					b += m.MediaSize()
-					estimated = estimated || m.HasEstimate()
 				}
 			}
 		}
@@ -767,12 +736,8 @@ func cmdStatus(args []string) error {
 		if !inv.Complete() {
 			state = "incomplete"
 		}
-		size := ui.Size(b)
-		if estimated {
-			size = "≈ " + size
-		}
-		fmt.Printf("Last scan: %s (%s): %s conversations, %s photos/videos/files, %s.\n",
-			inv.UpdatedAt.Format("2006-01-02 15:04"), state, ui.Count(len(inv.Convs)), ui.Count(n), size)
+		fmt.Printf("Last scan: %s (%s): %s conversations, %s messages with photos, videos or files.\n",
+			inv.UpdatedAt.Format("2006-01-02 15:04"), state, ui.Count(len(inv.Convs)), ui.Count(n))
 	} else {
 		fmt.Println("No scan yet.")
 	}

@@ -100,7 +100,7 @@ table { border-collapse: collapse; width: 100%; font-size: 0.92rem; font-variant
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; }
 td.n, th.n { text-align: right; white-space: nowrap; }
-.choices { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 16px; margin: 12px 0; }
+.choices { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; margin: 12px 0; }
 @media (max-width: 640px) { .choices { grid-template-columns: 1fr; } }
 fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin: 0; }
 legend { color: var(--muted); font-size: 0.85rem; padding: 0 4px; }

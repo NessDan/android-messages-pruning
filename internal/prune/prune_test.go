@@ -94,7 +94,7 @@ func eq(t *testing.T, got []string, want ...string) {
 
 func TestSelectNeverTakesTextOrMissingMedia(t *testing.T) {
 	inv := scanned(t, testPhone())
-	all := Filters{MinSize: 0, Types: map[string]bool{"image": true, "video": true, "audio": true, "other": true}}
+	all := Filters{Types: map[string]bool{"image": true, "video": true, "audio": true, "other": true}}
 	got := ids(Select(inv, all))
 	eq(t, got, "vid-old", "photo-small", "vid-fam", "audio", "pdf", "photo-big", "vid-bob")
 	for _, id := range got {
@@ -106,8 +106,11 @@ func TestSelectNeverTakesTextOrMissingMedia(t *testing.T) {
 
 func TestSelectFilters(t *testing.T) {
 	inv := scanned(t, testPhone())
-	f := DefaultFilters() // photos+videos >= 5 MB
-	eq(t, ids(Select(inv, f)), "vid-old", "vid-fam", "photo-big", "vid-bob")
+	f := DefaultFilters() // photos and videos, oldest first
+	eq(t, ids(Select(inv, f)), "vid-old", "photo-small", "vid-fam", "photo-big", "vid-bob")
+	if got := Kinds(Select(inv, f)); got != "3 videos, 2 photos" {
+		t.Fatalf("Kinds: %q", got)
+	}
 
 	f.Types = map[string]bool{"video": true}
 	f.Before = day("2022-01-01")
@@ -122,8 +125,8 @@ func TestSelectFilters(t *testing.T) {
 	eq(t, ids(Select(inv, f)), "vid-bob")
 
 	f = DefaultFilters()
-	f.LargestFirst, f.Limit = true, 2
-	eq(t, ids(Select(inv, f)), "vid-fam", "vid-old")
+	f.Limit = 2 // the oldest two
+	eq(t, ids(Select(inv, f)), "vid-old", "photo-small")
 }
 
 func applyOpts(t *testing.T, f *gm.Fake, inv *scan.Inventory) Options {
@@ -157,10 +160,10 @@ func TestApplyDeletesExactlyTheSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Deleted != 4 || res.Failed != 0 || !res.Verified || res.Bytes != (80+120+9+40)*MB {
+	if res.Deleted != 5 || res.Failed != 0 || !res.Verified {
 		t.Fatalf("unexpected result %+v", res)
 	}
-	// Re-scan the phone: the four are gone, everything else is still there.
+	// Re-scan the phone: the five are gone, everything else is still there.
 	after := scanned(t, f)
 	var left []string
 	for _, c := range []string{"mom", "fam", "bob"} {
@@ -169,11 +172,11 @@ func TestApplyDeletesExactlyTheSelection(t *testing.T) {
 		}
 	}
 	sort.Strings(left)
-	eq(t, left, "audio", "mms-with-caption", "pdf", "photo-small", "vid-expired")
-	if after.Convs["mom"].Messages != 2 { // text1 + photo-small
+	eq(t, left, "audio", "mms-with-caption", "pdf", "vid-expired")
+	if after.Convs["mom"].Messages != 1 { // text1
 		t.Fatalf("mom has %d messages", after.Convs["mom"].Messages)
 	}
-	if ev := journalEvents(t, res.Journal); ev["deleted"] != 4 || ev["run_end"] != 1 {
+	if ev := journalEvents(t, res.Journal); ev["deleted"] != 5 || ev["run_end"] != 1 {
 		t.Fatalf("journal: %v", ev)
 	}
 	// The inventory was updated in place too.
@@ -198,7 +201,7 @@ func TestWaitsForABusyPhone(t *testing.T) {
 	f.SilentReads = 3 // the first read-backs go unanswered, then the phone catches up
 	inv := scanned(t, f)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if err != nil || res.Deleted != 4 || !res.Verified {
+	if err != nil || res.Deleted != 5 || !res.Verified {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
 }
@@ -211,7 +214,7 @@ func TestLetsASlowPhoneCatchUp(t *testing.T) {
 	f.SlowReads, f.ReadDelay = 2, 40*time.Millisecond
 	inv := scanned(t, f)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if err != nil || res.Deleted != 4 || !res.Verified {
+	if err != nil || res.Deleted != 5 || !res.Verified {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
 	if ev := journalEvents(t, res.Journal); ev["phone_slow"] != 1 {
@@ -243,10 +246,10 @@ func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
 	}
 	f.SilentAfter = 0
 	res, err = Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if err != nil || res.Failed != 1 || res.Deleted != 3 || !res.Verified {
+	if err != nil || res.Failed != 1 || res.Deleted != 4 || !res.Verified {
 		t.Fatalf("second run: err=%v res=%+v", err, res)
 	}
-	if ev := journalEvents(t, res.Journal); ev["delete_failed"] != 1 || ev["deleted"] != 3 {
+	if ev := journalEvents(t, res.Journal); ev["delete_failed"] != 1 || ev["deleted"] != 4 {
 		t.Fatalf("journal: %v", ev)
 	}
 	if n := len(Select(inv, DefaultFilters())); n != 0 {
@@ -268,7 +271,7 @@ func TestNoCheckDeletesWithoutReadingBack(t *testing.T) {
 	opts := applyOpts(t, f, inv)
 	opts.NoCheck = true
 	res, err := Apply(context.Background(), cands, opts)
-	if err != nil || res.Deleted != 3 || res.Failed != 1 || res.Verified {
+	if err != nil || res.Deleted != 4 || res.Failed != 1 || res.Verified {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
 	if f.SilentReads != 1<<30 {
@@ -440,41 +443,19 @@ func (s *signInEnds) DeleteMessage(ctx context.Context, msg gm.Message) error {
 func TestSignInEndingStopsWithoutCountingFailures(t *testing.T) {
 	phone := testPhone()
 	inv := scanned(t, phone)
-	cands := Select(inv, DefaultFilters()) // 4 messages
+	cands := Select(inv, DefaultFilters()) // 5 messages
 	opts := applyOpts(t, phone, inv)
 	opts.Source = &signInEnds{Fake: phone, after: 2}
 	res, err := Apply(context.Background(), cands, opts)
 	if !errors.Is(err, gm.ErrSignInEnded) || res.Failed != 0 || res.Deleted != 2 {
 		t.Fatalf("want ErrSignInEnded after 2 deletions and no failures, got err=%v res=%+v", err, res)
 	}
-	// After a fresh sign-in, the run carries on with exactly the two not yet deleted.
+	// After a fresh sign-in, the run carries on with exactly the three not yet deleted.
 	left := StillPending(cands)
-	if len(left) != 2 || left[0].Msg.ID != cands[2].Msg.ID || left[1].Msg.ID != cands[3].Msg.ID {
-		t.Fatalf("StillPending gave %v", ids(left))
-	}
+	eq(t, ids(left), ids(cands[2:])...)
 	opts.Source = phone
 	res, err = Apply(context.Background(), left, opts)
-	if err != nil || res.Deleted != 2 {
+	if err != nil || res.Deleted != 3 {
 		t.Fatalf("second pass: err=%v res=%+v", err, res)
-	}
-}
-
-// Google gives no size for most older videos, so they all get the same guess. A default minimum
-// shouldn't keep or drop all of them at once; one you typed still applies.
-func TestUnknownSizesPassTheDefaultMinimum(t *testing.T) {
-	inv := scan.New()
-	c := &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}
-	c.Items = []gm.Message{
-		{ID: "old-video", ConversationID: "c", Time: day("2023-01-01"), OnPhone: true,
-			Media: []gm.Media{{ID: "v", MimeType: "video/mp4", Size: 3 * MB, Estimated: true}}},
-		{ID: "small-photo", ConversationID: "c", Time: day("2023-01-02"), OnPhone: true,
-			Media: []gm.Media{{ID: "p", MimeType: "image/jpeg", Size: 3 * MB, Estimated: true, Width: 4000, Height: 3000}}},
-	}
-	inv.Convs["c"] = c
-	eq(t, ids(Select(inv, DefaultFilters())), "old-video")
-	typed := DefaultFilters()
-	typed.UnknownSizes = false
-	if n := len(Select(inv, typed)); n != 0 {
-		t.Fatalf("a typed minimum let %d through", n)
 	}
 }

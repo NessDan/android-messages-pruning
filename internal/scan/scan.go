@@ -132,33 +132,6 @@ func (inv *Inventory) Complete() bool {
 	return len(inv.Convs) > 0
 }
 
-// Sorted returns conversations, biggest attachment total first.
-func (inv *Inventory) Sorted() []*Conv {
-	out := make([]*Conv, 0, len(inv.Convs))
-	for _, c := range inv.Convs {
-		out = append(out, c)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i].MediaOnPhone(), out[j].MediaOnPhone()
-		if a != b {
-			return a > b
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
-}
-
-// MediaOnPhone is the total size of attachments actually stored on the phone.
-func (c *Conv) MediaOnPhone() int64 {
-	var n int64
-	for _, m := range c.Items {
-		if m.OnPhone {
-			n += m.MediaSize()
-		}
-	}
-	return n
-}
-
 // RemoveItem drops a message (after it was deleted on the phone).
 func (c *Conv) RemoveItem(id string) {
 	for i, m := range c.Items {
@@ -361,16 +334,8 @@ feed:
 	st.Duration = time.Since(s.started)
 	msgs, media := s.totals()
 	st.Messages = msgs
-	var size int64
-	for _, c := range inv.Convs {
-		size += c.MediaOnPhone()
-	}
-	total := ui.Size(size)
-	if st.Estimated > 0 {
-		total = "≈ " + total
-	}
-	s.progress.Done(fmt.Sprintf("Scanned %s conversations · %s messages · %s photos/videos/files (%s) in %s",
-		ui.Count(len(convs)), ui.Count(msgs), ui.Count(media), total, ui.Duration(st.Duration)))
+	s.progress.Done(fmt.Sprintf("Scanned %s conversations · %s messages · %s photos/videos/files in %s",
+		ui.Count(len(convs)), ui.Count(msgs), ui.Count(media), ui.Duration(st.Duration)))
 	return st, nil
 }
 
