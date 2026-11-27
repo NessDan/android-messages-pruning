@@ -288,7 +288,7 @@ func cmdPair(ctx context.Context, args []string) error {
 			fmt.Printf("        %s\n", emoji)
 			fmt.Println()
 			fmt.Println("  Waiting for your phone (the request lasts a couple of minutes)… Ctrl-C to cancel")
-		})
+		}, nil)
 	if err != nil {
 		return err
 	}
@@ -305,20 +305,21 @@ func signInWithOwnBrowser(ctx context.Context, paste bool) (map[string]string, e
 	fmt.Println("  1. Go to this address in your browser" + map[bool]string{true: " (it's on your clipboard):", false: ":"}[onClipboard])
 	fmt.Println("       " + signin.LoginURL)
 	fmt.Println("     Pick (or sign in to) the Google account your phone's Messages uses. It ends on a plain-text page.")
-	fmt.Println("     A normal tab works: your browser keeps refreshing that sign-in, so msgprune will ask you to")
-	fmt.Println("     copy it again every 20 minutes or so. A private window you close afterwards (without")
-	fmt.Println("     signing out) lasts for weeks instead.")
-	fmt.Println("  2. Open the developer tools, click Network, and reload the page so a \"config\" request appears.")
-	fmt.Println("       Chrome or Firefox: Cmd-Option-I (Ctrl-Shift-I on Windows).  Safari: Develop > Show Web")
-	fmt.Println("       Inspector (turn on Settings > Advanced > \"Show features for web developers\" first).")
-	fmt.Println("  3. Right-click \"config\" > Copy > Copy all as cURL  (Firefox: Copy Value > Copy as cURL;")
-	fmt.Println("     Safari: Copy as cURL; on Windows pick the \"(bash)\" version).")
+	fmt.Println("  2. Right-click anywhere on that page and choose Inspect.")
+	fmt.Println("     (Safari: turn on Settings > Advanced > \"Show features for web developers\" first, then")
+	fmt.Println("     right-click > Inspect Element.)")
+	fmt.Println("  3. In the panel that opens, click the Network tab.")
+	fmt.Println("  4. Reload the page (Cmd-R on a Mac, Ctrl-R on Windows). A list of requests appears.")
+	fmt.Println("  5. Right-click \"config?pli=1\" at the top of that list > Copy > Copy all as cURL.")
+	fmt.Println("     (Firefox: Copy Value > Copy as cURL. Safari: Copy as cURL. On Windows, pick the \"(bash)\" one.)")
 	if paste {
-		fmt.Println("  4. Paste it here and press Enter. Nothing is shown while you paste; it holds a sign-in.")
+		fmt.Println("  6. Paste it here and press Enter. Nothing is shown while you paste; it holds a sign-in.")
 	} else {
-		fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
+		fmt.Println("  6. Come back here and press Enter. msgprune reads it from your clipboard, then clears")
 		fmt.Println("     the clipboard. (If you use a clipboard history app, delete that entry afterwards.)")
 	}
+	fmt.Println("  Google ends this copy about 20 minutes later while that browser keeps running; msgprune then")
+	fmt.Println("  asks for a fresh one. Quit that browser during long runs, and the copy keeps working.")
 	fmt.Println()
 	return readCopiedSignIn(ctx, paste)
 }
@@ -385,8 +386,10 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 		} else {
 			fmt.Println("msgprune is already paired with your phone; it just needs a fresh copy of your Google sign-in.")
 		}
-		fmt.Println("  Reload https://messages.google.com/web/config in your browser with the developer tools open on")
-		fmt.Println("  Network, right-click \"config\" > Copy > Copy all as cURL, then press Enter here (Ctrl-C to stop).")
+		fmt.Println("  1. Open https://messages.google.com/web/config; right-click the page > Inspect > Network tab")
+		fmt.Println("     (skip this if it's still open).")
+		fmt.Println("  2. Reload the page (Cmd-R on a Mac, Ctrl-R on Windows).")
+		fmt.Println("  3. Right-click \"config?pli=1\" > Copy > Copy all as cURL, then press Enter here (Ctrl-C to stop).")
 		cookies, err = readCopiedSignIn(ctx, false)
 	}
 	if err != nil {
@@ -453,9 +456,11 @@ func demoPair() {
 	fmt.Println("Step 1 of 2: copy a Google sign-in from your browser")
 	fmt.Println("  1. Go to the address msgprune puts on your clipboard and pick the Google account your")
 	fmt.Println("     phone's Messages uses. It ends on a plain-text page.")
-	fmt.Println("  2. Open the developer tools, click Network, and reload the page.")
-	fmt.Println("  3. Right-click \"config\" > Copy > Copy all as cURL.")
-	fmt.Println("  4. Come back here and press Enter. msgprune reads it from your clipboard, then clears it.")
+	fmt.Println("  2. Right-click anywhere on that page and choose Inspect.")
+	fmt.Println("  3. In the panel that opens, click the Network tab.")
+	fmt.Println("  4. Reload the page (Cmd-R on a Mac, Ctrl-R on Windows). A list of requests appears.")
+	fmt.Println("  5. Right-click \"config?pli=1\" at the top of that list > Copy > Copy all as cURL.")
+	fmt.Println("  6. Come back here and press Enter. msgprune reads it from your clipboard, then clears it.")
 	fmt.Println()
 	fmt.Println("  Press Enter once it's copied (Ctrl-C to cancel)… ")
 	fmt.Println("  Got it.")

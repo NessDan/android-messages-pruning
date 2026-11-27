@@ -41,20 +41,24 @@ func TestSlowPhoneNotice(t *testing.T) {
 	}
 }
 
-func TestUndecryptableMessagesMeanThePairingWasReplaced(t *testing.T) {
+// Undecryptable messages alone don't end anything (old ones arrive right after pairing again),
+// but a phone that never answers after sending them is using another pairing.
+func TestUndecryptableMessagesExplainAPhoneThatNeverAnswers(t *testing.T) {
 	c := &Client{fatal: make(chan error, 4)}
-	log := zerolog.Nop().Hook(&decodeFailures{c: c})
-	log = log.Level(zerolog.DebugLevel)
+	if err := c.noAnswer(); !errors.Is(err, ErrNoResponse) {
+		t.Fatalf("with nothing undecryptable: %v", err)
+	}
+	log := zerolog.Nop().Hook(&decodeFailures{c: c}).Level(zerolog.DebugLevel)
 	for i := 0; i < 3; i++ {
 		log.Error().Str("error", "failed to decrypt data event: HMAC mismatch").Msg("Failed to decode incoming RPC message")
 	}
 	select {
 	case err := <-c.fatal:
-		if !errors.Is(err, ErrPairingReplaced) || IsTransient(err) {
-			t.Fatalf("got %v", err)
-		}
+		t.Fatalf("undecryptable messages alone ended the connection: %v", err)
 	default:
-		t.Fatal("three undecryptable messages went unnoticed")
+	}
+	if err := c.noAnswer(); !errors.Is(err, ErrPairingReplaced) || IsTransient(err) {
+		t.Fatalf("got %v", err)
 	}
 }
 

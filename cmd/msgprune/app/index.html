@@ -34,15 +34,34 @@
       <p id="connect-intro">msgprune connects the way Messages for Web does, through your Google account. You copy one
         request from your browser, then tap an emoji on your phone.</p>
       <ol class="steps">
-        <li>Open <a id="login-link" target="_blank" rel="noreferrer">this sign-in page</a> and pick the Google account your
-          phone's Messages uses. It ends on a page of plain text.</li>
-        <li>Open the developer tools (Chrome: <kbd>Cmd</kbd>+<kbd>Option</kbd>+<kbd>I</kbd> on a Mac,
-          <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd> on Windows), click <b>Network</b>, and reload the page.</li>
-        <li>Right-click <b>config</b> in the list, then <b>Copy</b> &rsaquo; <b>Copy all as cURL</b>.</li>
+        <li>Open <a id="login-link" target="_blank" rel="noreferrer">this sign-in page</a> in Chrome and pick the Google
+          account your phone's Messages uses. It ends on a page of plain text.</li>
+        <li>Right-click anywhere on that page and choose <b>Inspect</b>.
+          <img class="shot" src="devtools-inspect.png" width="296" height="58"
+            alt="The bottom of Chrome's right-click menu: View Page Source, then Inspect, highlighted"></li>
+        <li>In the panel that opens, click the <b>Network</b> tab at the top.</li>
+        <li>Reload the page: <kbd>Cmd</kbd>+<kbd>R</kbd> on a Mac, <kbd>Ctrl</kbd>+<kbd>R</kbd> on Windows. A list of
+          requests appears in the panel.</li>
+        <li>Right-click <b>config?pli=1</b> at the top of that list, then choose <b>Copy</b> &rsaquo; <b>Copy all as
+            cURL</b>.
+          <a href="devtools-copy.webp" target="_blank" class="shot-link"><img class="shot" src="devtools-copy.webp"
+            width="560" height="669" alt="Chrome's developer tools on the Network tab: config?pli=1 right-clicked,
+            with Copy, then Copy all as cURL, highlighted"></a></li>
         <li>Paste it here:</li>
       </ol>
+      <details class="tips">
+        <summary>Using Edge, Brave, Firefox or Safari?</summary>
+        <ul>
+          <li>Edge and Brave work just like Chrome.</li>
+          <li>Firefox: the same steps, but the last menu is <b>Copy Value</b> &rsaquo; <b>Copy as cURL</b>.</li>
+          <li>Safari: first turn on <b>Settings</b> &rsaquo; <b>Advanced</b> &rsaquo; <b>Show features for web
+            developers</b>. Then right-click &rsaquo; <b>Inspect Element</b>, choose <b>Network</b>, reload, and
+            right-click <b>config</b> &rsaquo; <b>Copy as cURL</b>.</li>
+        </ul>
+      </details>
       <textarea id="connect-paste" rows="3" spellcheck="false" autocomplete="off"
         placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
+      <p id="connect-error" class="error" role="alert" hidden></p>
       <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
         folder, and is only used to talk to Google Messages.</p>
       <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
@@ -173,9 +192,10 @@
     <p>Google ended msgprune's sign-in, which happens about 20 minutes after it's copied while that browser keeps running.
       msgprune is waiting, and will carry on where it stopped.</p>
     <ol class="steps">
-      <li>Reload <a href="https://messages.google.com/web/config" target="_blank" rel="noreferrer">messages.google.com/web/config</a>
-        with the developer tools open on <b>Network</b>.</li>
-      <li>Right-click <b>config</b>, then <b>Copy</b> &rsaquo; <b>Copy all as cURL</b>, and paste it here:</li>
+      <li>Open <a href="https://messages.google.com/web/config" target="_blank" rel="noreferrer">messages.google.com/web/config</a>,
+        right-click the page and choose <b>Inspect</b>, then click <b>Network</b> (skip this if it's still open).</li>
+      <li>Reload the page: <kbd>Cmd</kbd>+<kbd>R</kbd> on a Mac, <kbd>Ctrl</kbd>+<kbd>R</kbd> on Windows.</li>
+      <li>Right-click <b>config?pli=1</b>, then <b>Copy</b> &rsaquo; <b>Copy all as cURL</b>, and paste it here:</li>
     </ol>
     <textarea id="signin-paste" rows="3" spellcheck="false" autocomplete="off"></textarea>
     <p class="hint">Then quit that browser, so this copy lasts. msgprune keeps going without it.</p>

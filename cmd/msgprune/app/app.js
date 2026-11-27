@@ -98,7 +98,7 @@ function busy() { return !!(state && state.job && state.job.running); }
 function render() {
   const s = state;
   const job = s.job;
-  showAlert(actionError || (job && !job.running && job.error) || "");
+  showAlert(actionError || (job && !job.running && job.kind !== "pair" && job.error) || "");
   $("data-dir").textContent = s.dataDir;
   $("login-link").href = s.loginURL;
 
@@ -138,6 +138,12 @@ function renderConnect(s) {
     : "msgprune connects the way Messages for Web does, through your Google account. You copy one request from your browser, then tap an emoji on your phone.";
   $("connect-job").hidden = !job;
   $("connect-go").disabled = busy();
+  // A pairing that just failed: say so right here, with the paste kept for another try.
+  const last = s.job && s.job.kind === "pair" && !s.job.running ? s.job : null;
+  const failed = connectError || (last && last.error && !connected
+    ? `That didn't work: ${last.error.replace(/[.!?]?$/, ".")} Your copied sign-in is still in the box, so press Connect to try again.` : "");
+  $("connect-error").textContent = failed;
+  $("connect-error").hidden = !failed;
   if (job) {
     $("connect-line").textContent = job.line || "Working…";
     $("emoji").hidden = !job.emoji;
@@ -178,7 +184,10 @@ function renderJobResults(s) {
   if (job.kind === "delete") renderDelete(job);
   if (ended && lastJob !== id) {
     lastJob = id;
-    if (job.kind === "pair" && !job.error && !job.stopped) connectAgain = false;
+    if (job.kind === "pair" && !job.error && !job.stopped) {
+      connectAgain = false;
+      $("connect-paste").value = ""; // it holds a Google sign-in: keep it only as long as needed
+    }
     if (job.kind === "scan" || job.kind === "delete") { reportFor = ""; schedulePreview(); }
   }
 }
@@ -360,12 +369,19 @@ async function act(fn) {
   refresh();
 }
 
-$("connect-go").addEventListener("click", () => act(async () => {
+let connectError = ""; // why the Connect button didn't start, shown in the connect card
+
+$("connect-go").addEventListener("click", async () => {
+  connectError = "";
   const text = $("connect-paste").value.trim();
-  if (!text) throw new Error("Paste the copied request first.");
-  await api("connect", { signin: text, again: connectAgain });
-  $("connect-paste").value = "";
-}));
+  try {
+    if (!text) throw new Error("Paste the copied request first.");
+    await api("connect", { signin: text, again: connectAgain });
+  } catch (e) {
+    connectError = e.message;
+  }
+  refresh();
+});
 $("connect-again").addEventListener("click", () => { connectAgain = true; render(); });
 
 $("scan-go").addEventListener("click", () => act(() => api("scan", { refresh: $("scan-refresh").checked })));

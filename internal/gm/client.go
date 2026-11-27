@@ -58,12 +58,14 @@ type Client struct {
 	readyOnce sync.Once
 	fatal     chan error
 	deleted   chan string // IDs from the phone's "deleted" updates
-	restoring atomic.Bool
-	saidOnce  sync.Map
-	lastClaim atomic.Int64
-	saveLock  sync.Mutex
-	revoked   atomic.Bool  // the phone dropped the pairing: the session file is useless now
-	slowRun   atomic.Int32 // requests in a row that took longer than slowReply
+	// undecryptable counts messages from the phone that couldn't be decrypted (see decodeFailures).
+	undecryptable atomic.Int32
+	restoring     atomic.Bool
+	saidOnce      sync.Map
+	lastClaim     atomic.Int64
+	saveLock      sync.Mutex
+	revoked       atomic.Bool  // the phone dropped the pairing: the session file is useless now
+	slowRun       atomic.Int32 // requests in a row that took longer than slowReply
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -120,10 +122,11 @@ func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR fu
 }
 
 // PairWithGoogle links msgprune to the phone through the Google account behind cookies (the
-// way messages.google.com pairs today). account is called with the signed-in address, then
-// showEmoji with the emoji to tap on the phone. It returns once the phone has confirmed.
+// way messages.google.com pairs today). account is called with the signed-in address, showEmoji
+// with the emoji to tap on the phone, and confirmed (if set) as soon as the phone has confirmed;
+// it returns a few seconds later, once the pairing is saved and the phone has stored it.
 func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string,
-	account func(string), showEmoji func(string)) error {
+	account func(string), showEmoji func(string), confirmed func()) error {
 	ctx = log.WithContext(ctx) // libgm logs pairing steps to the context's logger
 	auth := libgm.NewAuthData()
 	auth.SetCookies(cookies)
@@ -163,6 +166,9 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 			return errors.New("the phone wasn't confirmed in time; run `msgprune pair` to try again")
 		}
 		return fmt.Errorf("pairing didn't finish: %w", err)
+	}
+	if confirmed != nil {
+		confirmed()
 	}
 	if err := saveAuth(sessionPath, auth); err != nil {
 		return err
@@ -221,13 +227,22 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 		return nil, err
 	case <-timer.C:
 		c.cli.Disconnect()
-		return nil, ErrNoResponse
+		return nil, c.noAnswer()
 	case <-ctx.Done():
 		c.cli.Disconnect()
 		return nil, ctx.Err()
 	}
 	c.save()
 	return c, nil
+}
+
+// noAnswer is why the phone never accepted this computer: usually it's off or offline, but if
+// what it sent couldn't be decrypted, it's using a different pairing.
+func (c *Client) noAnswer() error {
+	if c.undecryptable.Load() >= 3 {
+		return ErrPairingReplaced
+	}
+	return ErrNoResponse
 }
 
 // Restoring reports whether the phone said Messages is still restoring from a backup.
@@ -242,18 +257,16 @@ func (c *Client) say(key, msg string) {
 	c.notice(msg)
 }
 
-// decodeFailures watches libgm's log for messages from the phone that fail to decrypt. That
-// doesn't happen otherwise, so a few of them mean the phone is encrypting for another pairing:
-// on a real phone, everything failed with "HMAC mismatch" after Messages for Web was paired in a
-// browser, and msgprune could only report that the phone wasn't answering.
-type decodeFailures struct {
-	c *Client
-	n atomic.Int32
-}
+// decodeFailures counts messages from the phone that fail to decrypt. On their own they mean
+// little: right after pairing again, hundreds of old ones meant for the previous pairing arrive.
+// But a phone that also never accepts this computer is using another pairing: on a real phone,
+// everything failed with "HMAC mismatch" after Messages for Web was paired in a browser, and
+// msgprune could only say the phone wasn't answering.
+type decodeFailures struct{ c *Client }
 
 func (h *decodeFailures) Run(e *zerolog.Event, level zerolog.Level, msg string) {
-	if level >= zerolog.ErrorLevel && msg == "Failed to decode incoming RPC message" && h.n.Add(1) == 3 {
-		h.c.fail(ErrPairingReplaced)
+	if level >= zerolog.ErrorLevel && msg == "Failed to decode incoming RPC message" {
+		h.c.undecryptable.Add(1)
 	}
 }
 

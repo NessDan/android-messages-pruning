@@ -75,9 +75,9 @@ one message; msgprune leaves those alone.)
    > open **System Settings › Privacy & Security** and click **Open Anyway**, or run
    > `xattr -d com.apple.quarantine msgprune` in the folder you unpacked it to.
 3. **Follow the four steps on the page:**
-   - **Connect your phone.** You copy one request from your browser (the page shows how, using
-     the browser's developer tools), then tap an emoji on your phone. It's the one fiddly part,
-     and you only do it once.
+   - **Connect your phone.** You copy one request from your browser (see
+     [Copying the sign-in](#copying-the-sign-in); the page shows the same steps), then tap an
+     emoji on your phone. It's the one fiddly part.
    - **Scan.** msgprune reads your conversations and notes the size, type and date of every
      photo, video and file. It never stores what your messages say. A big phone takes a while
      the first time; later scans only read what's new.
@@ -101,6 +101,28 @@ one message; msgprune leaves those alone.)
 - **Don't pair Messages for Web in a browser while you use msgprune.** Your phone keeps one web
   pairing at a time, so that replaces msgprune's (msgprune tells you, and **Connect again** fixes
   it).
+
+### Copying the sign-in
+
+msgprune connects through your Google account, the way Messages for Web does, so it needs a copy of
+your browser's Google sign-in. In Chrome (Edge and Brave are the same):
+
+1. Open [this sign-in page](https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config)
+   and pick the Google account your phone's Messages uses. It ends on a page of plain text.
+2. Right-click anywhere on that page and choose **Inspect**.
+
+   <img src="cmd/msgprune/app/devtools-inspect.png" width="296" alt="The bottom of Chrome's right-click menu: View Page Source, then Inspect, highlighted">
+3. In the panel that opens, click the **Network** tab at the top.
+4. Reload the page: <kbd>Cmd</kbd>+<kbd>R</kbd> on a Mac, <kbd>Ctrl</kbd>+<kbd>R</kbd> on Windows. A list of
+   requests appears in the panel.
+5. Right-click **config?pli=1** at the top of that list, then choose **Copy › Copy all as cURL**.
+
+   <img src="cmd/msgprune/app/devtools-copy.webp" width="560" alt="Chrome's developer tools on the Network tab: config?pli=1 right-clicked, with Copy, then Copy all as cURL, highlighted">
+6. Paste it into msgprune (the app has a box for it; the `pair` command reads your clipboard).
+
+Firefox works the same way, except the last menu is **Copy Value › Copy as cURL**. In Safari, first
+turn on **Settings › Advanced › Show features for web developers**, then use **Inspect Element** and
+**Copy as cURL**.
 
 **Or build it yourself** (needs [Go](https://go.dev/dl/) 1.27+, e.g. `brew install go`):
 
@@ -129,12 +151,10 @@ same files, so you can mix them.
 Google Messages now pairs Messages for Web through your Google account (QR-code pairing is
 gone), and msgprune pairs the same way:
 
-1. msgprune puts a link on your clipboard. Open it in your browser and pick the Google account your
-   phone's Messages uses. It lands on a plain-text page.
-2. Open the developer tools on that page, click **Network** and reload. Right-click the **config**
-   request → **Copy** → **Copy all as cURL**.
-3. Press Enter in the terminal. msgprune reads the copy from your clipboard, then clears it.
-4. Your phone shows a pairing request with a few emoji. Tap the one msgprune shows.
+1. msgprune puts the sign-in page's address on your clipboard. Follow
+   [Copying the sign-in](#copying-the-sign-in) from there.
+2. Press Enter in the terminal. msgprune reads the copy from your clipboard, then clears it.
+3. Your phone shows a pairing request with a few emoji. Tap the one msgprune shows.
 
 msgprune then shows up under **Messages → Device pairing**, like a browser would.
 

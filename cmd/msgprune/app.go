@@ -443,6 +443,9 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 			},
 			func(emoji string) {
 				a.update(func() { j.Emoji, j.Line = emoji, "On your phone, tap this emoji in Google Messages." })
+			},
+			func() {
+				a.update(func() { j.Emoji, j.Line = "", "Your phone confirmed. Finishing up…" })
 			})
 		return map[string]string{"email": account}, err
 	})
