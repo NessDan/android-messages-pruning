@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>msgprune sign-in helper</title>
+<link rel="stylesheet" href="pages.css">
+<script type="module" src="approve.js"></script>
+</head>
+<body>
+<main id="question" hidden>
+  <h1>Share your Google sign-in with msgprune?</h1>
+  <p><b>msgprune</b>, running on this computer at <code id="where"></code>, is asking for this browser's Google
+    sign-in for Messages.</p>
+  <p>msgprune uses it to connect to Google Messages, the way Messages for Web does. It stays on this computer.</p>
+  <p class="hint">Allow this only if you just pressed a button in msgprune. It lasts until you close the browser or
+    quit msgprune. To stop it sooner, open the msgprune sign-in helper from Chrome's Extensions menu (the puzzle
+    piece in the toolbar).</p>
+  <div class="row">
+    <button type="button" id="deny">Don't allow</button>
+    <button type="button" id="allow" class="primary" disabled>Allow</button>
+  </div>
+</main>
+<main id="gone" hidden>
+  <h1>Nothing to answer</h1>
+  <p>This question has been answered already. You can close this window.</p>
+</main>
+</body>
+</html>

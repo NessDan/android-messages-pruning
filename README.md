@@ -23,6 +23,7 @@ It never deletes a message with text in it.
 - 🔍 **See what's there:** photos, videos and files counted by conversation, year and kind, for RCS and MMS alike.
 - 🧹 **Delete media, keep words:** only messages that are *just* a photo, video or file are ever deleted.
 - 📱 **Nothing to set up on the phone:** no cable, no developer options, no root, no app. Pair once with your Google account.
+- 🔑 **One-click sign-in:** with msgprune's small browser extension, connecting is a click and long runs stay signed in by themselves.
 - 🛡️ **Careful by default:** it shows you what it will delete, asks you to type `delete`, and waits for your phone to confirm each deletion before the next.
 - 🎮 **Try it without a phone:** `msgprune --demo` opens the app on a made-up phone.
 
@@ -41,6 +42,7 @@ It never deletes a message with text in it.
 
 - [How it works](#how-it-works)
 - [Get started](#get-started)
+- [The msgprune extension](#the-msgprune-extension)
 - [Using the command line instead](#using-the-command-line-instead)
 - [Prune options](#prune-options)
 - [Good to know](#good-to-know)
@@ -75,9 +77,10 @@ one message; msgprune leaves those alone.)
    > open **System Settings › Privacy & Security** and click **Open Anyway**, or run
    > `xattr -d com.apple.quarantine msgprune` in the folder you unpacked it to.
 3. **Follow the four steps on the page:**
-   - **Connect your phone.** You copy one request from your browser (see
-     [Copying the sign-in](#copying-the-sign-in); the page shows the same steps), then tap an
-     emoji on your phone. It's the one fiddly part.
+   - **Connect your phone.** With [the msgprune extension](#the-msgprune-extension) in your browser
+     it's one click; without it, you copy one request from your browser by hand (see
+     [Copying the sign-in](#copying-the-sign-in)). The page shows the steps for both. Then you tap
+     an emoji on your phone.
    - **Scan.** msgprune reads your conversations and notes the type and date of every photo,
      video and file. It never stores what your messages say. A big phone takes a while
      the first time; later scans only read what's new.
@@ -94,7 +97,9 @@ one message; msgprune leaves those alone.)
 
 - **Keep the phone awake,** on the charger and Wi-Fi, with Google Messages open. An idle phone
   answers much more slowly.
-- **Close the browser you copied the sign-in from** once a long scan or clean-up has started.
+- **Keep msgprune's tab open** if you use [the extension](#the-msgprune-extension): that's what
+  keeps msgprune signed in during a long scan or clean-up.
+- **Copied the sign-in by hand? Close that browser** once a long scan or clean-up has started.
   msgprune keeps going without it. While that browser runs, it refreshes your Google sign-in, and
   msgprune's copy stops working about 20 minutes later. msgprune then asks you for a fresh copy
   (no emoji) and carries on. In testing, a copy outlasted those 20 minutes once the browser was
@@ -103,10 +108,66 @@ one message; msgprune leaves those alone.)
   pairing at a time, so that replaces msgprune's (msgprune tells you, and **Connect again** fixes
   it).
 
-### Copying the sign-in
+**Or build it yourself** (needs [Go](https://go.dev/dl/) 1.27+, e.g. `brew install go`):
+
+```bash
+git clone https://github.com/NessDan/android-messages-pruning.git
+cd android-messages-pruning
+go build -o msgprune ./cmd/msgprune
+./msgprune
+```
+
+**Or try the demo first**, no phone involved: `./msgprune --demo`.
+
+## The msgprune extension
 
 msgprune connects through your Google account, the way Messages for Web does, so it needs a copy of
-your browser's Google sign-in. In Chrome (Edge and Brave are the same):
+your browser's Google sign-in. Copying it by hand works, but your browser keeps moving on to a
+newer sign-in, and Google ends the copy about 20 minutes later. The **msgprune sign-in helper** is
+a small browser extension that takes care of both: it hands msgprune the sign-in when you press
+**Connect**, and passes on each newer one while msgprune's tab is open, so a long scan or clean-up
+doesn't stop to ask.
+
+<p align="center">
+  <img src="docs/images/app-connect.png" width="760" alt="msgprune's Connect step with the extension added: one Connect button, a note that the extension shares this browser's Google sign-in for Messages once you allow it, and 'Or copy the sign-in by hand' folded away">
+</p>
+
+**Adding it** takes about a minute, once, in Chrome, Edge or Brave. msgprune's page shows these
+steps too, with a button that opens the folder:
+
+1. Open `chrome://extensions` in a new tab and turn on **Developer mode** (top right).
+2. Click **Load unpacked** and choose msgprune's `extension` folder. msgprune writes it when it
+   starts: `~/Library/Application Support/msgprune/extension` on a Mac,
+   `~/.config/msgprune/extension` on Linux, `%AppData%\msgprune\extension` on Windows. Choose that
+   folder itself, not a copy: msgprune keeps a key in it that ties the extension to your msgprune.
+3. Back on msgprune's page, press **I've added it**.
+
+It isn't in the Chrome Web Store yet, which is why Chrome wants Developer mode. Leave Developer mode
+on: Chrome only runs extensions added this way while it is.
+
+**What it does, and doesn't:**
+
+<img src="docs/images/extension-question.png" width="380" align="right" alt="The extension's question, in a small window of its own: Share your Google sign-in with msgprune? msgprune, running on this computer at 127.0.0.1, is asking for this browser's Google sign-in for Messages. Buttons: Don't allow, Allow">
+
+- It reads seven Google cookies, the ones in the request you'd copy by hand. That's why Chrome
+  lists google.com and messages.google.com under its site access. It doesn't read or change any
+  page, and it sends nothing anywhere itself.
+- It works only with your msgprune. msgprune puts a key in the extension's folder, and the
+  extension asks its question only for a msgprune that proves it has that key: no other page on
+  your computer can make it appear.
+- It hands the sign-in over only after you press **Allow**, once each time msgprune starts, and
+  locked with that key. msgprune's page carries it to msgprune without being able to read it, and
+  neither can another program that answers at msgprune's address after msgprune has quit.
+- The Allow ends when msgprune quits or the browser closes. To end it sooner, open the helper from
+  the browser's Extensions menu and press **Stop sharing**.
+- msgprune keeps the sign-in where it always has: in `session.json`, on your computer. Like that
+  file, the key is as private as your user account on the computer.
+
+<br clear="right">
+
+### Copying the sign-in
+
+No extension? Copy the sign-in by hand instead. In Chrome (Edge and Brave are the same):
 
 1. Open [this sign-in page](https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config)
    and pick the Google account your phone's Messages uses. It ends on a page of plain text.
@@ -124,17 +185,6 @@ your browser's Google sign-in. In Chrome (Edge and Brave are the same):
 Firefox works the same way, except the last menu is **Copy Value › Copy as cURL**. In Safari, first
 turn on **Settings › Advanced › Show features for web developers**, then use **Inspect Element** and
 **Copy as cURL**.
-
-**Or build it yourself** (needs [Go](https://go.dev/dl/) 1.27+, e.g. `brew install go`):
-
-```bash
-git clone https://github.com/NessDan/android-messages-pruning.git
-cd android-messages-pruning
-go build -o msgprune ./cmd/msgprune
-./msgprune
-```
-
-**Or try the demo first**, no phone involved: `./msgprune --demo`.
 
 ## Using the command line instead
 
@@ -165,7 +215,8 @@ msgprune then shows up under **Messages → Device pairing**, like a browser wou
 > When that happens, msgprune pauses, asks you to copy it again (same steps, no emoji), and
 > carries on. To be asked less, quit that browser once msgprune is running, or copy the sign-in
 > from a private window and close it *without signing out*. Don't want to use developer tools?
-> `msgprune pair --window` opens a temporary browser window to sign in instead.
+> `msgprune pair --window` opens a temporary browser window to sign in instead. The app, with
+> [the extension](#the-msgprune-extension), doesn't ask at all.
 
 ### 2. Scan: see what's on your phone
 
@@ -265,6 +316,8 @@ keeps its files), `--verbose` (debug logs).
     password. `msgprune unpair` removes the pairing and the file.
   - `inventory.json`, the scan: dates, sizes and types only, never message text.
   - `journals/`, a record of every deletion.
+  - `extension/`, the browser extension's files, for you to add to your browser if you want it,
+    with the key (`install.json`) that ties it to this msgprune.
   - `msgprune.log`, debug logs for troubleshooting: requests, timings and errors (an error can name
     a conversation), never message text. Look through it before sharing it.
 
@@ -294,7 +347,15 @@ the same trade-off as other unofficial Messages clients.
 
 **Why does it ask me to copy the sign-in again?** Your browser refreshed its Google sign-in, which
 makes msgprune's copy stale. The pairing with your phone is unaffected, so a fresh copy is all it
-needs (no emoji). Quitting that browser while msgprune runs avoids most of these.
+needs (no emoji). [The msgprune extension](#the-msgprune-extension) passes each fresh sign-in on by
+itself; without it, quitting that browser while msgprune runs avoids most of these.
+
+**Is the extension safe?** It can read your browser's Google sign-in, which is exactly what
+msgprune needs and what you'd otherwise copy by hand, so it deserves the same care. It hands it
+over only after you allow it, locked so that only your own msgprune can read it, and sends
+nothing anywhere itself (see [what it does, and doesn't](#the-msgprune-extension)). It's a few
+hundred lines of plain JavaScript in [`cmd/msgprune/extension`](cmd/msgprune/extension), with its
+rules in `helper.js`, if you'd like to read it first.
 
 **Why doesn't it say how much space it'll free?** Google Messages only tells Messages for Web the
 size of recent attachments, and nothing to work out a video's size from, so any number would be a
@@ -325,11 +386,17 @@ texting apps. Its README explains when it applies.
 ```bash
 go test ./...                                    # unit + end-to-end tests against the fake phone
 go run ./cmd/msgprune --demo                     # the app, on the demo phone
+node cmd/msgprune/testdata/extension/e2e.mjs     # the app and its extension together, in a throwaway Chrome
 python3 docs/screenshots/make_screenshots.py     # regenerate the terminal screenshots (needs Chrome)
 python3 docs/screenshots/make_app_screenshots.py # and the app's
 ```
 
 - `cmd/msgprune`: the commands, and the app (`app.go`, with its page in `cmd/msgprune/app/`).
+- `cmd/msgprune/extension`: the browser extension, and `extension.go`, msgprune's side of it. The
+  extension's rules are in `helper.js`, with tests in `cmd/msgprune/testdata/extension` that
+  `go test` runs too when Node is installed. `e2e.mjs --shots docs/images` also retakes the two
+  pictures of it above. To try it by hand, add it from the folder msgprune writes, not from the
+  source: the source has no key.
 - `internal/gm`: the connection to Google Messages (through libgm), plus the fake/demo phone.
 - `internal/scan`, `internal/prune`, `internal/report`: reading, deleting and reporting.
 

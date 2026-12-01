@@ -78,6 +78,13 @@ img.shot { display: block; max-width: 100%; height: auto; margin: 10px 0 6px; bo
   border-radius: 8px; box-shadow: 0 1px 4px rgb(0 0 0 / 0.1); }
 .shot-link { display: inline-block; max-width: 100%; }
 .error:not([hidden]) { margin-top: 10px; }
+details.way { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin: 12px 0; }
+details.way > summary { cursor: pointer; }
+details.way[open] > summary { margin-bottom: 8px; }
+.path { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+.path code { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; }
+button.small { padding: 2px 10px; font-size: 0.85rem; }
+#connect-again { margin-top: 10px; }
 .emoji { font-size: 4.5rem; line-height: 1.2; text-align: center; margin: 8px 0; }
 .alert { background: var(--warn-bg); color: var(--warn-text); border-radius: var(--radius); padding: 12px 16px; margin: 16px 0 0; }
 .notices { list-style: none; padding: 0; margin: 8px 0 0; color: var(--muted); font-size: 0.88rem; }

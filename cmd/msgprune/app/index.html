@@ -25,16 +25,56 @@
     <h2><span class="step">1</span> Connect your phone</h2>
     <div id="connect-done" hidden>
       <p class="ok">Connected. msgprune shows up on your phone under Messages &rsaquo; Device pairing.</p>
+      <p id="keep-line" class="hint" hidden></p>
+      <div id="keep-row" class="row" hidden>
+        <button type="button" id="keep-go" class="secondary">Keep msgprune signed in</button>
+        <span id="keep-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
+      </div>
       <button type="button" class="link" id="connect-again">Connect again</button>
     </div>
     <div id="connect-demo" hidden>
       <p class="ok">This is the demo phone: made-up conversations, so you can try everything safely.</p>
     </div>
-    <div id="connect-form" hidden>
-      <p id="connect-intro">msgprune connects the way Messages for Web does, through your Google account. You copy one
-        request from your browser, then tap an emoji on your phone.</p>
+    <p id="connect-intro" hidden></p>
+
+    <div id="helper-ready" hidden>
+      <div class="row"><button type="button" id="helper-go" class="primary">Connect</button>
+        <span id="helper-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span></div>
+      <p class="hint">The msgprune extension gives msgprune this browser's Google sign-in for Messages, once you allow
+        it in the small window that opens. It uses the Google account this browser has for Messages: for another one,
+        <a class="login-link" target="_blank" rel="noreferrer">pick it here</a> first.</p>
+    </div>
+
+    <details id="helper-setup" class="way" hidden>
+      <summary><b id="helper-setup-title"></b> (once, about a minute)</summary>
+      <p>With the extension, connecting is one click and msgprune stays signed in by itself. Without it, Google ends
+        msgprune's sign-in about every 20 minutes of a long scan or clean-up, and you copy it again each time.</p>
       <ol class="steps">
-        <li>Open <a id="login-link" target="_blank" rel="noreferrer">this sign-in page</a> in Chrome and pick the Google
+        <li>Open a new tab and go to <code>chrome://extensions</code>
+          <button type="button" class="small" data-copy="chrome://extensions">Copy</button>
+          (pages can't link there, so paste it into the address bar).</li>
+        <li>Turn on <b>Developer mode</b>, at the top right of that page. Chrome needs it because the extension isn't in
+          the Chrome Web Store yet.</li>
+        <li>Click <b>Load unpacked</b> and choose this folder (the folder itself, not a copy: msgprune keeps a key
+          in it that ties the extension to this msgprune):
+          <div class="path"><code id="helper-dir"></code>
+            <button type="button" class="small" id="helper-copy-dir">Copy</button>
+            <button type="button" class="small" id="helper-show-dir">Show the folder</button></div>
+          <span class="hint">On a Mac, press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> in the folder dialog and paste the
+            copied path, or drag the folder in from the Finder window.</span></li>
+        <li>Come back to this tab and press
+          <button type="button" class="small" id="helper-check">I've added it</button></li>
+      </ol>
+      <p id="helper-setup-error" class="error" role="alert" hidden></p>
+      <p class="hint">The extension can read this browser's Google sign-in, the same thing you'd copy by hand, which
+        is why Chrome lists google.com and messages.google.com for it. It hands the sign-in only to this msgprune,
+        locked so that nothing else can read it, and only after you allow it each time msgprune starts.</p>
+    </details>
+
+    <details id="connect-form" class="way" hidden>
+      <summary><b id="manual-title">Copy the sign-in by hand</b></summary>
+      <ol class="steps">
+        <li>Open <a class="login-link" target="_blank" rel="noreferrer">this sign-in page</a> in Chrome and pick the Google
           account your phone's Messages uses. It ends on a page of plain text.</li>
         <li>Right-click anywhere on that page and choose <b>Inspect</b>.
           <img class="shot" src="devtools-inspect.png" width="296" height="58"
@@ -52,7 +92,7 @@
       <details class="tips">
         <summary>Using Edge, Brave, Firefox or Safari?</summary>
         <ul>
-          <li>Edge and Brave work just like Chrome.</li>
+          <li>Edge and Brave work just like Chrome, and the msgprune extension works in them too.</li>
           <li>Firefox: the same steps, but the last menu is <b>Copy Value</b> &rsaquo; <b>Copy as cURL</b>.</li>
           <li>Safari: first turn on <b>Settings</b> &rsaquo; <b>Advanced</b> &rsaquo; <b>Show features for web
             developers</b>. Then right-click &rsaquo; <b>Inspect Element</b>, choose <b>Network</b>, reload, and
@@ -61,11 +101,11 @@
       </details>
       <textarea id="connect-paste" rows="3" spellcheck="false" autocomplete="off"
         placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
-      <p id="connect-error" class="error" role="alert" hidden></p>
       <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
         folder, and is only used to talk to Google Messages.</p>
       <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
-    </div>
+    </details>
+    <p id="connect-error" class="error" role="alert" hidden></p>
     <div id="connect-job" hidden>
       <p id="connect-line" class="line"></p>
       <div id="emoji" class="emoji" hidden></div>
@@ -94,9 +134,12 @@
         <li>A first scan reads every message, which can take a few hours on a busy phone. Stopping is fine: the next
           scan picks up where it left off, and after that only new messages are read.</li>
         <li>Keep the phone on Wi-Fi and the charger, with Google Messages open.</li>
-        <li>Google ends msgprune's sign-in about 20 minutes after you copy it, while the browser you copied it from
-          keeps running. msgprune then asks you here for a fresh copy and carries on. For a long scan, quit that
-          browser after starting it: msgprune keeps going without it, and you can come back to this page later.</li>
+        <li>With the msgprune extension (step 1), msgprune stays signed in by itself for as long as this tab is
+          open, so leave it open during a long scan.</li>
+        <li>Without the extension, Google ends msgprune's sign-in about 20 minutes after you copy it, while the
+          browser you copied it from keeps running. msgprune then asks you here for a fresh copy and carries on. To
+          be asked less, quit that browser after starting the scan: msgprune keeps going without it, and you can
+          come back to this page later.</li>
         <li>Your phone keeps one web connection at a time. Opening or pairing Messages for Web in a browser
           disconnects msgprune.</li>
       </ul>
@@ -179,9 +222,14 @@
 
 <dialog id="signin">
   <form method="dialog">
-    <h2>Copy your sign-in again</h2>
-    <p>Google ended msgprune's sign-in, which happens about 20 minutes after it's copied while that browser keeps running.
-      msgprune is waiting, and will carry on where it stopped.</p>
+    <h2 id="signin-title">Copy your sign-in again</h2>
+    <p id="signin-why"></p>
+    <div id="signin-helper" hidden>
+      <p id="signin-helper-note"></p>
+      <div class="row"><button type="button" id="signin-helper-go" class="primary">Get it from the extension</button>
+        <span id="signin-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span></div>
+      <p class="hint">Or copy it by hand:</p>
+    </div>
     <ol class="steps">
       <li>Open <a href="https://messages.google.com/web/config" target="_blank" rel="noreferrer">messages.google.com/web/config</a>,
         right-click the page and choose <b>Inspect</b>, then click <b>Network</b> (skip this if it's still open).</li>

@@ -72,18 +72,30 @@ let report = null;
 let reportFor = ""; // the scan time the report belongs to
 let lastJob = null;
 
+let misses = 0; // refreshes in a row that this page's msgprune didn't answer
+
+// refresh asks msgprune how things stand and shows it. It reports whether this page's msgprune
+// answered: after it's gone, whatever answers at its address gets nothing more from this page.
 async function refresh() {
+  let next = null;
+  let stranger = false;
   try {
-    state = await api("state");
+    next = await api("state");
+    stranger = !!state && next.instance !== state.instance;
   } catch (e) {
-    if (e.status === 403) {
-      showAlert("This page isn't from the msgprune that's running now. Open the address msgprune printed in its window.");
-    } else {
-      showAlert("msgprune isn't answering. Is its window still open? (Start it again if you closed it.)");
-    }
-    return;
+    stranger = e.status === 403;
   }
+  if (!next || stranger) {
+    showAlert(stranger ? "This page isn't from the msgprune that's running now. Open the address msgprune printed in its window."
+      : "msgprune isn't answering. Is its window still open? (Start it again if you closed it.)");
+    if (++misses === 3) helperForget();
+    return false;
+  }
+  misses = 0;
+  state = next;
+  if (!helper.looked) await findHelper();
   render();
+  return true;
 }
 
 function busy() { return !!(state && state.job && state.job.running); }
@@ -93,7 +105,7 @@ function render() {
   const job = s.job;
   showAlert(actionError || (job && !job.running && job.kind !== "pair" && job.error) || "");
   $("data-dir").textContent = s.dataDir;
-  $("login-link").href = s.loginURL;
+  for (const a of document.querySelectorAll(".login-link")) a.href = s.loginURL;
 
   const pill = $("connection");
   pill.className = "pill";
@@ -106,6 +118,7 @@ function render() {
   notices.replaceChildren(...(s.notices || []).slice(-3).map((n) => el("li", { text: n.msg })));
 
   renderConnect(s);
+  renderKeep(s);
   renderScan(s);
   renderJobResults(s);
   renderSignIn(s);
@@ -119,24 +132,65 @@ function render() {
 }
 
 let connectAgain = false;
+let opened = ""; // which way to connect was last opened for the person; after that, their own choice stays
+let wasForm = false; // whether the ways to connect were showing at the last look
 
 function renderConnect(s) {
   const job = s.job && s.job.kind === "pair" && s.job.running ? s.job : null;
-  const connected = s.connection === "paired" || s.connection === "demo";
-  $("connect-demo").hidden = s.connection !== "demo";
+  const demo = s.connection === "demo";
+  const connected = s.connection === "paired" || demo;
+  const form = !job && !demo && !(connected && !connectAgain); // the ways to connect are showing
+  $("connect-demo").hidden = !demo;
   $("connect-done").hidden = s.connection !== "paired" || !!job || connectAgain;
-  $("connect-form").hidden = !!job || s.connection === "demo" || (connected && !connectAgain);
-  $("connect-intro").textContent = s.connection === "signin-ended"
-    ? "msgprune is still paired with your phone; it just needs a fresh copy of your Google sign-in. No emoji this time."
-    : "msgprune connects the way Messages for Web does, through your Google account. You copy one request from your browser, then tap an emoji on your phone.";
+  const intro = $("connect-intro");
+  intro.hidden = !form;
+  if (s.connection === "signin-ended") {
+    intro.textContent = "msgprune is still paired with your phone; it just needs your Google sign-in again. No emoji this time.";
+  } else if (helper.found) {
+    intro.textContent = "msgprune connects the way Messages for Web does, through your Google account. Press Connect, " +
+      "allow the extension to share this browser's sign-in, then tap an emoji on your phone.";
+  } else {
+    intro.textContent = "msgprune connects the way Messages for Web does, through your Google account. It needs a copy " +
+      "of this browser's Google sign-in, and then you tap an emoji on your phone.";
+  }
+  $("helper-ready").hidden = !form || !helper.found;
+  $("helper-go").disabled = busy() || helper.busy;
+  $("helper-wait").hidden = !helper.asking;
+
+  // Offer the extension where it would work and isn't there yet.
+  const offer = !job && !demo && !helper.found && canHaveHelper && !!(s.extension && s.extension.dir);
+  const setup = $("helper-setup");
+  setup.hidden = !offer;
+  if (offer) {
+    $("helper-setup-title").textContent = helper.there ? "Add the msgprune extension again, from this folder"
+      : form ? "Easiest: add the msgprune extension" : "Stay signed in during long runs: add the msgprune extension";
+    $("helper-dir").textContent = s.extension.dir;
+    say($("helper-setup-error"), setupError);
+  }
+  const manual = $("connect-form");
+  manual.hidden = !form;
+  $("manual-title").textContent = helper.found || offer ? "Or copy the sign-in by hand" : "Copy the sign-in by hand";
+  // Open the recommended way once; after that, what the person opened stays, also through a
+  // pairing that fails (their pasted sign-in is in the hand-copy steps).
+  const want = helper.found ? "helper" : offer ? "offer" : "manual";
+  if (form && want !== opened) {
+    opened = want;
+    manual.open = want === "manual";
+    setup.open = want === "offer" || !!setupError;
+  } else if (!form && wasForm) {
+    setup.open = false; // connected, or connecting: fold the steps away
+  }
+  wasForm = form;
   $("connect-job").hidden = !job;
   $("connect-go").disabled = busy();
-  // A pairing that just failed: say so right here, with the paste kept for another try.
+  // A pairing that just failed: say so right here, with what's needed for another try still there.
   const last = s.job && s.job.kind === "pair" && !s.job.running ? s.job : null;
-  const failed = connectError || (last && last.error && !connected
-    ? `That didn't work: ${last.error.replace(/[.!?]?$/, ".")} Your copied sign-in is still in the box, so press Connect to try again.` : "");
-  $("connect-error").textContent = failed;
-  $("connect-error").hidden = !failed;
+  let failed = connectError;
+  if (!failed && !helper.asking && last && last.error && !connected) {
+    failed = `That didn't work: ${last.error.replace(/[.!?]?$/, ".")} ` + ($("connect-paste").value.trim()
+      ? "Your copied sign-in is still in the box, so press Connect to try again." : "Press Connect to try again.");
+  }
+  say($("connect-error"), form ? failed : null);
   if (job) {
     $("connect-line").textContent = job.line || "Working…";
     $("emoji").hidden = !job.emoji;
@@ -144,6 +198,19 @@ function renderConnect(s) {
     $("emoji-help").hidden = !job.emoji;
   }
   $("scan").classList.toggle("inactive", !connected && !s.scan);
+}
+
+// The line under "Connected": whether the extension is keeping msgprune signed in.
+function renderKeep(s) {
+  const show = s.connection === "paired" && helper.found && helper.allowed !== null;
+  $("keep-line").hidden = !show;
+  $("keep-row").hidden = !show || helper.allowed;
+  $("keep-go").disabled = helper.busy;
+  $("keep-wait").hidden = !helper.asking;
+  if (!show) return;
+  say($("keep-line"), helper.note || (helper.allowed
+    ? "The msgprune extension is keeping msgprune signed in. Leave this tab open during long scans and clean-ups."
+    : "The msgprune extension can keep msgprune signed in, so long scans and clean-ups don't stop to ask you for the sign-in."));
 }
 
 function renderScan(s) {
@@ -180,6 +247,8 @@ function renderJobResults(s) {
     if (job.kind === "pair" && !job.error && !job.stopped) {
       connectAgain = false;
       $("connect-paste").value = ""; // it holds a Google sign-in: keep it only as long as needed
+    } else if (job.kind === "pair") {
+      helper.have = ""; // msgprune didn't keep that sign-in
     }
     if (job.kind === "scan" || job.kind === "delete") { reportFor = ""; schedulePreview(); }
   }
@@ -215,17 +284,264 @@ function renderDelete(job) {
 }
 
 let signInShown = false;
+let waitTried = false; // the extension has been asked on behalf of the run that's waiting
+let waitProblem = null; // why that didn't get msgprune a sign-in
 
 function renderSignIn(s) {
   const d = $("signin");
-  if (s.signIn && !d.open) {
+  if (!s.signIn) {
+    waitTried = false;
+    waitProblem = null;
+    if (d.open && signInShown) d.close("done");
+    return;
+  }
+  // The extension is asked first, without bothering anyone (see keepFresh).
+  if (helper.found && !waitTried) return;
+  $("signin-helper").hidden = !helper.found;
+  $("signin-helper-go").disabled = helper.busy;
+  $("signin-wait").hidden = !helper.asking;
+  if (helper.found) {
+    $("signin-title").textContent = "msgprune needs your Google sign-in again";
+    $("signin-why").textContent = "Google ended the sign-in msgprune was using. msgprune is waiting, and will carry on where it stopped.";
+    say($("signin-helper-note"), waitProblem || "The msgprune extension can hand it over, and then keep msgprune signed in.");
+  } else {
+    $("signin-title").textContent = "Copy your sign-in again";
+    $("signin-why").textContent = "Google ended msgprune's sign-in, which happens about 20 minutes after it's copied while " +
+      "that browser keeps running. msgprune is waiting, and will carry on where it stopped.";
+  }
+  if (!d.open) {
     $("signin-paste").value = "";
     $("signin-error").hidden = true;
     d.showModal();
     signInShown = true;
-  } else if (!s.signIn && d.open && signInShown) {
-    d.close();
   }
+}
+
+// ----- the browser extension ----------------------------------------------------------------------
+// The msgprune extension hands over the browser's Google sign-in for Messages: nobody has to copy
+// it by hand, and msgprune stays signed in during long runs, because this page keeps passing on
+// the newer sign-ins the browser gets. The page only carries them: they're locked with a key that
+// msgprune and its extension share, which the page never sees.
+
+const canHaveHelper = !!window.chrome; // Chrome, Edge, Brave: the browsers the extension runs in
+
+const helper = {
+  id: "", // the extension's ID, once it has answered
+  looked: false, // whether this page has looked for it
+  there: false, // the extension is in this browser
+  found: false, // and it's the one this msgprune set up, so it can be used
+  allowed: null, // whether it shares the sign-in with this run of msgprune (null: not known yet)
+  have: "", // which sign-in msgprune has from it: a fingerprint, not the sign-in
+  checked: 0, // when it was last asked for a newer one
+  refused: { print: "", at: 0 }, // a sign-in msgprune or Google didn't take
+  busy: false,
+  asking: false, // its question may be in front of the person right now
+  note: null, // a problem to show under "Connected"
+};
+let setupError = ""; // why "I've added it" didn't find the extension
+let lastWait = { print: "", at: 0 }; // the sign-in a waiting run was last given
+
+function helperSend(msg) {
+  return new Promise((resolve) => {
+    const runtime = window.chrome && chrome.runtime;
+    if (!helper.id || !runtime || !runtime.sendMessage) { resolve(null); return; }
+    try {
+      runtime.sendMessage(helper.id, msg, (answer) => {
+        void chrome.runtime.lastError; // an extension that isn't there ends up here
+        resolve(answer || null);
+      });
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+async function findHelper() {
+  helper.looked = true;
+  for (const id of (state.extension && state.extension.ids) || []) {
+    helper.id = id;
+    const hello = await helperSend({ type: "hello" });
+    if (hello && hello.ok && hello.helper === "msgprune") {
+      helper.there = true;
+      helper.found = await introduce(hello);
+      break;
+    }
+    helper.id = "";
+  }
+  let checking = false;
+  try {
+    checking = sessionStorage.getItem("msgprune-helper-check") === "1";
+    sessionStorage.removeItem("msgprune-helper-check");
+  } catch (_) { /* private mode */ }
+  if (helper.there && !helper.found) {
+    setupError = "This browser has a msgprune extension, but not the one from this msgprune's folder. On the " +
+      "chrome://extensions page, remove “msgprune sign-in helper”, then add it again from the folder above.";
+  } else if (checking && !helper.found) {
+    setupError = "msgprune doesn't see the extension yet. On the chrome://extensions page, check that " +
+      "“msgprune sign-in helper” is there and switched on, then press the button again.";
+  }
+  if (setupError) $("helper-setup").open = true;
+}
+
+// introduce shows the extension that this page belongs to the msgprune that set it up: the
+// extension sets a challenge, and msgprune answers it with the key it put in the extension's
+// folder. The extension asks nobody anything for a page that can't do this.
+async function introduce(hello) {
+  try {
+    hello = hello || (await helperSend({ type: "hello" }));
+    if (!hello || !hello.nonce) return false;
+    const { proof } = await api("extension/prove", { nonce: hello.nonce });
+    const known = await helperSend({ type: "prove", app: state.instance, proof });
+    return !!(known && known.ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+// helperForget ends the extension's sharing with this run of msgprune.
+function helperForget() {
+  if (state && helper.id) helperSend({ type: "forget", app: state.instance });
+  helper.allowed = null;
+  helper.have = "";
+}
+
+// helperSignIn asks the extension for the sign-in. With ask, the extension puts its question to
+// the person if it hasn't been allowed yet, and this waits for their answer. With have, it only
+// hands over a sign-in that's newer than that one.
+async function helperSignIn(ask, have) {
+  const msg = { type: "signin", app: state.instance, have: have || undefined };
+  let r = await helperSend({ ...msg, ask });
+  if (r && r.reason === "who" && (await introduce())) r = await helperSend({ ...msg, ask }); // the extension was restarted
+  const until = Date.now() + 5 * 60 * 1000;
+  while (r && !r.ok && r.reason === "asking" && Date.now() < until) {
+    await new Promise((done) => setTimeout(done, 500));
+    r = await helperSend(msg);
+  }
+  if (!r) return { ok: false, reason: "gone" };
+  helper.allowed = r.ok || r.reason === "signed-out" || r.reason === "no-access";
+  if (helper.allowed) holdAwake();
+  return r;
+}
+
+// A tab the browser puts to sleep can't pass newer sign-ins on. Browsers leave a tab alone while
+// it holds a lock, so hold one for as long as the page is open.
+let awake = false;
+function holdAwake() {
+  if (awake || !navigator.locks) return;
+  awake = true;
+  navigator.locks.request("msgprune keeps signed in", () => new Promise(() => {})).catch(() => { awake = false; });
+}
+
+function helperProblem(r) {
+  switch (r.reason) {
+    case "signed-out":
+      return { text: "This browser isn't signed in to Google for Messages. Sign in and pick the account your phone uses, then try again.", signIn: true };
+    case "no-access":
+      return { text: "The msgprune extension isn't allowed to read this browser's Google sign-in. On the chrome://extensions " +
+        "page, open its Details and set “Site access” to “On all sites”, then try again." };
+    case "denied":
+      return { text: "You chose Don't allow, so nothing was shared." };
+    case "closed":
+      return { text: "The extension's question was closed without an answer, so nothing was shared." };
+    case "asking":
+      return { text: "The extension's question is still open: look for its small window." };
+    case "not-in-front":
+      return { text: "Keep this tab in front, then try again." };
+    case "gone":
+      return { text: "The msgprune extension isn't answering. On the chrome://extensions page, check that it's switched on." };
+    case "who":
+    case "no-key":
+      return { text: "The msgprune extension in this browser isn't the one from this msgprune's folder. On the " +
+        "chrome://extensions page, remove it and add it again from that folder." };
+  }
+  return { text: "The msgprune extension couldn't share the sign-in." };
+}
+
+// say shows a problem in box: its text and, where signing in to Google is the way out, a link.
+function say(box, problem) {
+  const p = !problem ? null : typeof problem === "string" ? { text: problem } : problem;
+  const sig = p ? p.text + (p.signIn ? "+" : "") : "";
+  if (box.dataset.says !== sig) { // leave a link someone may be clicking alone
+    box.dataset.says = sig;
+    box.replaceChildren(p ? p.text : "");
+    if (p && p.signIn) {
+      box.append(" ", el("a", { href: state.loginURL, target: "_blank", rel: "noreferrer", text: "Open Google's sign-in page" }), ".");
+    }
+  }
+  if (box.classList.contains("error")) box.hidden = !p;
+}
+
+// keepFresh passes msgprune the browser's sign-in whenever it's newer than the one msgprune has,
+// and gives it to a run that's waiting for one. That's what keeps a long scan or clean-up going:
+// the browser refreshes its sign-in every few minutes, and the old one stops working soon after.
+async function keepFresh() {
+  const s = state;
+  if (!s || !helper.found || helper.busy || misses) return;
+  if (s.job && s.job.running && s.job.kind === "pair") return;
+  const waiting = !!s.signIn; // a run has stopped for a sign-in: it gets asked for once, right away
+  if (waiting) {
+    if (waitTried) return;
+  } else if (s.connection !== "paired" || Date.now() - helper.checked < 45000) {
+    return;
+  }
+  helper.busy = true;
+  helper.checked = Date.now();
+  let problem = null;
+  let print = "";
+  try {
+    const r = await helperSignIn(false, waiting ? "" : helper.have);
+    print = r.print || "";
+    if (!r.ok) {
+      if (r.reason !== "not-allowed") problem = helperProblem(r);
+    } else if (r.same) {
+      // msgprune has it already
+    } else if (waiting && print === lastWait.print && Date.now() - lastWait.at < 3 * 60 * 1000) {
+      // The run that's waiting was just given this one, and is asking again.
+      problem = { text: "Google isn't accepting this browser's sign-in for Messages. Sign in again and pick the account your phone uses, then press the button.", signIn: true };
+    } else if (!waiting && print === helper.refused.print && Date.now() - helper.refused.at < 10 * 60 * 1000) {
+      problem = helper.note; // still the one that wasn't taken: don't keep asking Google about it
+    } else {
+      if (waiting) lastWait = { print, at: Date.now() };
+      await api("signin", { sealed: r.sealed });
+      helper.have = print;
+    }
+  } catch (e) {
+    problem = { text: e.message };
+    if (print) helper.refused = { print, at: Date.now() };
+  }
+  if (waiting) {
+    waitTried = true;
+    waitProblem = problem;
+  } else {
+    helper.note = problem;
+  }
+  helper.busy = false;
+  await refresh(); // what msgprune says now, not what it said before it got the sign-in
+}
+
+// withHelper runs one of the page's "use the extension" buttons: the extension asks the person if
+// it has to, and use gets the sign-in. It returns what went wrong, if anything.
+async function withHelper(use) {
+  if (helper.busy) return null;
+  helper.busy = helper.asking = true;
+  render();
+  let problem = null;
+  try {
+    const r = await helperSignIn(true);
+    helper.asking = false;
+    render();
+    if (r.ok) {
+      await use(r);
+      helper.have = r.print;
+      helper.note = null;
+    } else {
+      problem = helperProblem(r);
+    }
+  } catch (e) {
+    problem = { text: e.message };
+  }
+  helper.busy = helper.asking = false;
+  return problem;
 }
 
 // ----- report -------------------------------------------------------------------------------------
@@ -358,10 +674,43 @@ async function act(fn) {
   refresh();
 }
 
-let connectError = ""; // why the Connect button didn't start, shown in the connect card
+let connectError = null; // why a Connect button didn't start, shown in the connect card
+
+$("helper-go").addEventListener("click", async () => {
+  connectError = null;
+  connectError = await withHelper((r) => api("connect", { sealed: r.sealed, again: connectAgain }));
+  refresh();
+});
+$("keep-go").addEventListener("click", async () => {
+  helper.note = await withHelper((r) => api("signin", { sealed: r.sealed }));
+  refresh();
+});
+$("signin-helper-go").addEventListener("click", async () => {
+  waitProblem = await withHelper((r) => {
+    lastWait = { print: r.print, at: Date.now() };
+    return api("signin", { sealed: r.sealed });
+  });
+  refresh();
+});
+$("helper-check").addEventListener("click", () => {
+  // The browser only lets a page reach an extension that was there when the page loaded.
+  try { sessionStorage.setItem("msgprune-helper-check", "1"); } catch (_) { /* private mode */ }
+  location.reload();
+});
+$("helper-show-dir").addEventListener("click", () => act(() => api("extension/show", {})));
+$("helper-copy-dir").addEventListener("click", (e) => copyText(e.currentTarget, state.extension.path));
+for (const b of document.querySelectorAll("[data-copy]")) b.addEventListener("click", () => copyText(b, b.dataset.copy));
+
+async function copyText(button, text) {
+  let done = "Copied";
+  try { await navigator.clipboard.writeText(text); } catch (_) { done = "Couldn't copy"; }
+  if (!button.dataset.label) button.dataset.label = button.textContent;
+  button.textContent = done;
+  setTimeout(() => { button.textContent = button.dataset.label; }, 1500);
+}
 
 $("connect-go").addEventListener("click", async () => {
-  connectError = "";
+  connectError = null;
   const text = $("connect-paste").value.trim();
   try {
     if (!text) throw new Error("Paste the copied request first.");
@@ -418,6 +767,7 @@ $("signin").addEventListener("close", () => {
 $("quit").addEventListener("click", () => act(async () => {
   if (busy() && !confirm("msgprune is still working. Stop it and quit? (A scan or deletion keeps its place.)")) return;
   await api("quit", {});
+  helperForget(); // the extension stops sharing the sign-in with this run
   quitting = true;
   clearTimeout(timer);
   document.body.replaceChildren(el("main", {}, el("section", { class: "card" },
@@ -429,6 +779,10 @@ let timer = 0;
 let quitting = false;
 function loop() {
   if (quitting) return;
-  refresh().finally(() => { if (!quitting) timer = setTimeout(loop, busy() ? 700 : 2500); });
+  refresh().catch(() => false).then((answered) => {
+    if (quitting) return;
+    if (answered) keepFresh();
+    timer = setTimeout(loop, busy() ? 700 : 2500);
+  });
 }
 loop();

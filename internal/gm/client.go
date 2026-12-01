@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -66,6 +67,7 @@ type Client struct {
 	saveLock      sync.Mutex
 	revoked       atomic.Bool  // the phone dropped the pairing: the session file is useless now
 	slowRun       atomic.Int32 // requests in a row that took longer than slowReply
+	closed        atomic.Bool
 }
 
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
@@ -137,7 +139,7 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 	}
 	email := cli.Config.GetDeviceInfo().GetEmail()
 	if email == "" {
-		return errors.New("Google didn't recognise the sign-in (it may have expired); run `msgprune pair` again")
+		return ErrSignInNotRecognised
 	}
 	if account != nil {
 		account(email)
@@ -530,6 +532,7 @@ func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, err
 
 func (c *Client) Close() error {
 	c.cli.Disconnect()
+	c.closed.Store(true)
 	if c.revoked.Load() {
 		retireSession(c.path)
 		return nil
@@ -548,8 +551,8 @@ func (c *Client) credentialError() error {
 	return ErrUnpaired
 }
 
-// RefreshSignIn gives an existing pairing a freshly copied Google sign-in, without pairing again.
-// It returns the account's address. It fails if the sign-in is for a different account.
+// RefreshSignIn gives an existing pairing a fresh copy of the Google sign-in, without pairing
+// again. It returns the account's address. It fails if the sign-in is for a different account.
 func RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
 	ctx = log.WithContext(ctx)
 	path := sessionPath
@@ -561,20 +564,12 @@ func RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, 
 		return "", err
 	}
 	if !auth.IsGoogleAccount() {
-		return "", errors.New("this pairing doesn't use a Google sign-in; pair again with `msgprune pair --force`")
+		return "", errNotGoogleSignIn
 	}
-	auth.SetCookies(cookies)
-	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
-	cli.SetEventHandler(func(evt any) {})
-	if err := cli.FetchConfig(ctx); err != nil {
-		return "", fmt.Errorf("Google didn't accept the copied sign-in: %w", err)
-	}
-	email := cli.Config.GetDeviceInfo().GetEmail()
-	if email == "" {
-		return "", errors.New("Google didn't recognise the copied sign-in; copy the request again")
-	}
-	if want := auth.Mobile.GetSourceID(); want != "" && !strings.EqualFold(want, email) {
-		return email, fmt.Errorf("that sign-in is for %s, but msgprune was paired using %s", email, want)
+	auth.SetCookies(maps.Clone(cookies))
+	email, err := signedInAs(ctx, log, auth, auth.Mobile.GetSourceID())
+	if err != nil {
+		return email, err
 	}
 	if err := saveAuth(sessionPath, auth); err != nil {
 		return "", err
@@ -583,6 +578,88 @@ func RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, 
 		_ = os.Remove(path)
 	}
 	return email, nil
+}
+
+var errNotGoogleSignIn = errors.New("this pairing doesn't use a Google sign-in; pair again with `msgprune pair --force`")
+
+// signedInAs asks Google whose sign-in auth carries. want, if set, is the account it has to be.
+func signedInAs(ctx context.Context, log zerolog.Logger, auth *libgm.AuthData, want string) (string, error) {
+	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli.SetEventHandler(func(evt any) {})
+	if err := cli.FetchConfig(ctx); err != nil {
+		return "", fmt.Errorf("Google didn't accept the sign-in: %w", err)
+	}
+	email := cli.Config.GetDeviceInfo().GetEmail()
+	if email == "" {
+		return "", ErrSignInNotRecognised
+	}
+	if want != "" && !strings.EqualFold(want, email) {
+		return email, fmt.Errorf("that sign-in is for %s, but msgprune was paired using %s", email, want)
+	}
+	return email, nil
+}
+
+// CheckSignIn asks Google whether a copy of the sign-in works for the saved pairing, without
+// changing anything. It returns the account's address, and fails for another account's sign-in.
+func CheckSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
+	ctx = log.WithContext(ctx)
+	saved, err := loadAuth(sessionPath)
+	if errors.Is(err, ErrNotPaired) {
+		saved, err = loadAuth(sessionPath + ".ended")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !saved.IsGoogleAccount() {
+		return "", errNotGoogleSignIn
+	}
+	auth := libgm.NewAuthData()
+	auth.SetCookies(maps.Clone(cookies))
+	return signedInAs(ctx, log, auth, saved.Mobile.GetSourceID())
+}
+
+// StoreSignIn saves a fresher copy of the Google sign-in with the pairing, for the next
+// connection. It doesn't ask Google, so it's for a copy that was just checked. It changes the
+// sign-in and nothing else: whatever pairing is saved at that moment stays as it is.
+func StoreSignIn(sessionPath string, cookies map[string]string) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	auth, err := loadAuth(sessionPath)
+	if err != nil {
+		return err
+	}
+	if !auth.IsGoogleAccount() || !mergeCookies(auth, cookies) {
+		return nil
+	}
+	return writeAuth(sessionPath, auth)
+}
+
+// UseSignIn gives a connection a fresher copy of the Google sign-in for its next requests, and
+// saves it with the pairing. It reports false, and does nothing, once the connection is closed.
+func (c *Client) UseSignIn(cookies map[string]string) bool {
+	if c.closed.Load() || !c.auth.IsGoogleAccount() {
+		return false
+	}
+	if mergeCookies(c.auth, cookies) {
+		c.save()
+	}
+	return true
+}
+
+// mergeCookies puts cookies into auth, keeping the others it has, and reports whether any changed.
+func mergeCookies(auth *libgm.AuthData, cookies map[string]string) (changed bool) {
+	auth.CookiesLock.Lock()
+	defer auth.CookiesLock.Unlock()
+	if auth.Cookies == nil {
+		auth.Cookies = map[string]string{}
+	}
+	for name, value := range cookies {
+		if auth.Cookies[name] != value {
+			auth.Cookies[name] = value
+			changed = true
+		}
+	}
+	return changed
 }
 
 // HasPairing reports whether there's a saved pairing (even one whose sign-in has ended).
@@ -666,7 +743,17 @@ func loadAuth(path string) (*libgm.AuthData, error) {
 	return auth, nil
 }
 
+// saveMu lets one writer at a time save a session: they all go through the same temporary file.
+var saveMu sync.Mutex
+
 func saveAuth(path string, auth *libgm.AuthData) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	return writeAuth(path, auth)
+}
+
+// writeAuth writes a session; the caller holds saveMu.
+func writeAuth(path string, auth *libgm.AuthData) error {
 	data, err := json.Marshal(auth)
 	if err != nil {
 		return err

@@ -55,6 +55,8 @@ type common struct {
 	// go. The commands leave them nil and ask, or print, in the terminal.
 	getSignIn func(ctx context.Context, midRun bool) (map[string]string, error)
 	notify    func(msg string)
+	// signIn passes the newest copy of the Google sign-in on to each connection.
+	signIn keeper
 }
 
 // say passes a notice on to the person.
@@ -123,13 +125,21 @@ func (c *common) open(ctx context.Context, log zerolog.Logger) (gm.Source, bool,
 		src, err := gm.DemoPhone(c.path("demo-state.json"))
 		return src, false, err
 	}
+	session := c.path("session.json")
+	if fresh := c.signIn.latest(); fresh != nil {
+		// A fresher sign-in may have arrived while nothing was connected to take it.
+		if err := gm.StoreSignIn(session, fresh); err != nil && !errors.Is(err, gm.ErrNotPaired) {
+			log.Warn().Err(err).Msg("Couldn't save the fresher sign-in")
+		}
+	}
 	fmt.Fprint(os.Stderr, "Connecting to your phone… ")
-	cli, err := gm.Open(ctx, c.path("session.json"), log, c.say)
+	cli, err := gm.Open(ctx, session, log, c.say)
 	if err != nil {
 		fmt.Fprintln(os.Stderr)
 		return nil, false, err
 	}
 	fmt.Fprintln(os.Stderr, "connected.")
+	c.signIn.attach(cli)
 	return cli, cli.Restoring(), nil
 }
 
@@ -399,6 +409,7 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 	if err != nil {
 		return cookies, err
 	}
+	c.signIn.put(cookies)
 	if c.getSignIn != nil {
 		c.say("Signed in again as " + email + ".")
 	} else {

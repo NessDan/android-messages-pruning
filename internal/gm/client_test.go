@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
 func TestSlowPhoneNotice(t *testing.T) {
@@ -81,5 +83,52 @@ func TestTransientErrors(t *testing.T) {
 		if IsTransient(err) {
 			t.Errorf("%v shouldn't be retried as is", err)
 		}
+	}
+}
+
+// A fresher copy of the sign-in (the browser extension hands them over) goes into the saved
+// pairing and into a live connection, next to the cookies Google has set since.
+func TestAFresherSignInIsKeptWithThePairing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	if err := StoreSignIn(path, map[string]string{"SID": "x"}); !errors.Is(err, ErrNotPaired) {
+		t.Fatalf("with no pairing: %v", err)
+	}
+	auth := libgm.NewAuthData()
+	auth.Browser, auth.TachyonAuthToken = &gmproto.Device{}, []byte("token")
+	auth.DestRegID[0] = 1 // a Google-account pairing
+	auth.SetCookies(map[string]string{"SID": "old", "SIDCC": "set by Google"})
+	if err := saveAuth(path, auth); err != nil {
+		t.Fatal(err)
+	}
+	saved := func() map[string]string {
+		t.Helper()
+		got, err := loadAuth(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Cookies
+	}
+
+	if err := StoreSignIn(path, map[string]string{"SID": "new", "OSID": "osid"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved(); got["SID"] != "new" || got["OSID"] != "osid" || got["SIDCC"] != "set by Google" {
+		t.Fatalf("after StoreSignIn: %v", got)
+	}
+
+	live, err := loadAuth(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{auth: live, path: path, log: zerolog.Nop()}
+	if !c.UseSignIn(map[string]string{"SID": "newer"}) {
+		t.Fatal("a live connection didn't take the sign-in")
+	}
+	if got := saved(); got["SID"] != "newer" || got["SIDCC"] != "set by Google" {
+		t.Fatalf("after UseSignIn: %v", got)
+	}
+	c.closed.Store(true)
+	if c.UseSignIn(map[string]string{"SID": "too late"}) || saved()["SID"] != "newer" {
+		t.Fatal("a closed connection took a sign-in")
 	}
 }

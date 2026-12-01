@@ -130,4 +130,7 @@ var (
 	// a freshly copied sign-in (`msgprune pair` asks for one, no emoji needed).
 	ErrSignInEnded = errors.New("Google ended msgprune's sign-in (the browser it was copied from refreshed it). " +
 		"Run `msgprune pair` and copy the request again; you won't need to tap an emoji")
+	// ErrSignInNotRecognised: Google answered, but not as a signed-in account. The copy has expired,
+	// or the browser it came from isn't signed in for Messages.
+	ErrSignInNotRecognised = errors.New("Google didn't recognise the sign-in (it may have expired)")
 )

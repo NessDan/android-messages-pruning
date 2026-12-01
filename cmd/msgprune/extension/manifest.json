@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "msgprune sign-in helper",
+  "short_name": "msgprune",
+  "version": "1.0.0",
+  "description": "Lets msgprune, running on this computer, use this browser's Google sign-in for Messages, so you don't copy it by hand.",
+  "homepage_url": "https://github.com/NessDan/android-messages-pruning",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA6ssyiHyY2kpbknjWaVkUDUfl7lh1YGPDfrnJOGgWeatj96afY+U8OlHZRDTlj+zLewWpjOQDXWGFbyE5P9bbP25ATWa2dsWzopxHGpjq4ZMORfA8epxMOSxkD068nTBbEyy1VDxGrWN6A5a/xuWgZIDlXV5igoFP7j0hraLWWqLpW8/glmopWckz7SuDxxXxpj1BcofZwjnF7bxrZGyo24QMyQcEse3y6wDosAEhlphDQxRr+9D06KpbJ/VCGD4FZONpg7scbT1U4kndNU0QzH8roNhyek3vs9KIFbTrw+h0I+tSx2mxEj3/53AhXaa6qJ4mENNHAOR87HZ2GoygYQIDAQAB",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "permissions": [
+    "cookies",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://google.com/*",
+    "https://messages.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "msgprune sign-in helper",
+    "default_popup": "popup.html"
+  },
+  "externally_connectable": {
+    "matches": [
+      "http://127.0.0.1/*"
+    ]
+  }
+}

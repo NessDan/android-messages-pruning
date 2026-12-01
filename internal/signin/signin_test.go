@@ -79,3 +79,28 @@ func TestFromPasteCopyAllPicksTheRequestWithCookies(t *testing.T) {
 		t.Fatalf("want only OSID reported missing, got %v", err)
 	}
 }
+
+func TestFromCookiesKeepsOnlyWhatPairingUses(t *testing.T) {
+	all := map[string]string{"SID": "sid1", "HSID": "hsid1", "SSID": "ssid1", "APISID": "api1", "SAPISID": "sapi1/x_y-z",
+		"OSID": "osid1", "__Secure-1PSIDTS": "ts1", "NID": "other"}
+	got, err := FromCookies(all)
+	if err != nil || len(got) != 7 || got["SAPISID"] != "sapi1/x_y-z" || got["__Secure-1PSIDTS"] != "ts1" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	delete(all, "__Secure-1PSIDTS") // not every account has it
+	if got, err = FromCookies(all); err != nil || len(got) != 6 {
+		t.Fatalf("without the optional cookie: %v, %v", got, err)
+	}
+	delete(all, "OSID")
+	if _, err = FromCookies(all); err == nil || !strings.Contains(err.Error(), "OSID") {
+		t.Fatalf("want an error naming OSID, got %v", err)
+	}
+	all["OSID"] = "a; injected=1" // not a cookie value: it would add a cookie of its own
+	if _, err = FromCookies(all); err == nil {
+		t.Fatal("accepted a value that isn't a cookie value")
+	}
+	all["OSID"] = "line\nbreak"
+	if _, err = FromCookies(all); err == nil {
+		t.Fatal("accepted a value with a line break")
+	}
+}

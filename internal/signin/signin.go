@@ -266,6 +266,56 @@ func pick(all []cdpCookie) (map[string]string, []string) {
 	return got, missing
 }
 
+// Names lists the cookies pairing uses: the ones it needs, then the ones it takes if they're
+// there. The browser extension reads the same ones.
+func Names() (needed, extra []string) {
+	for _, spec := range required {
+		needed = append(needed, spec.name)
+	}
+	for _, spec := range optional {
+		extra = append(extra, spec.name)
+	}
+	return needed, extra
+}
+
+// FromCookies takes the cookies pairing uses from a list of names and values, which is what the
+// browser extension sends. Anything else in the list is dropped.
+func FromCookies(all map[string]string) (map[string]string, error) {
+	got := map[string]string{}
+	var missing []string
+	for _, spec := range required {
+		if v := all[spec.name]; cookieValueOK(v) {
+			got[spec.name] = v
+		} else {
+			missing = append(missing, spec.name)
+		}
+	}
+	for _, spec := range optional {
+		if v := all[spec.name]; cookieValueOK(v) {
+			got[spec.name] = v
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("the sign-in is missing the %s cookie(s)", strings.Join(missing, ", "))
+	}
+	return got, nil
+}
+
+// cookieValueOK reports whether v can be a cookie's value (RFC 6265), so it can't smuggle
+// anything else into a request.
+func cookieValueOK(v string) bool {
+	if v == "" || len(v) > 4096 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; {
+		case c <= ' ', c >= 0x7f, c == '"', c == ',', c == ';', c == '\\':
+			return false
+		}
+	}
+	return true
+}
+
 var (
 	curlCookieFlag   = regexp.MustCompile(`(?is)(?:^|\s)(?:-b|--cookie)\s+(?:\$?'([^']*)'|"([^"]*)")`)
 	curlCookieHeader = regexp.MustCompile(`(?is)(?:-H|--header)\s+(?:\$?'cookie:\s*([^']*)'|"cookie:\s*([^"]*)")`)

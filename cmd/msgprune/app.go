@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -107,6 +109,11 @@ type app struct {
 	quit  chan struct{}
 	once  sync.Once
 	jobs  sync.WaitGroup
+	// instance names this run to the browser extension, where an Allow is for one run. Only the
+	// page learns it, so a program serving a page from this address later has to ask again.
+	instance string
+	ext      *extensionInfo
+	keepMu   sync.Mutex // one fresh sign-in is checked at a time
 
 	mu      sync.Mutex
 	job     *job        // the current or last job
@@ -145,11 +152,15 @@ type appNotice struct {
 }
 
 func newApp(ctx context.Context, c *common, log zerolog.Logger) (*app, error) {
-	b := make([]byte, 24)
+	b := make([]byte, 24+16)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
 	}
-	a := &app{ctx: ctx, c: c, log: log, key: hex.EncodeToString(b), quit: make(chan struct{})}
+	a := &app{ctx: ctx, c: c, log: log, key: hex.EncodeToString(b[:24]), instance: hex.EncodeToString(b[24:]),
+		quit: make(chan struct{})}
+	if !c.demo { // the demo phone has no sign-in
+		a.ext = setUpExtension(filepath.Join(c.dir(), "extension"), log)
+	}
 	c.getSignIn = a.waitForSignIn
 	c.notify = a.addNotice
 	return a, nil
@@ -163,6 +174,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/report", a.handleReport)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
 	mux.HandleFunc("POST /api/signin", a.handleSignIn)
+	mux.HandleFunc("POST /api/extension/show", a.handleShowExtension)
+	mux.HandleFunc("POST /api/extension/prove", a.handleProve)
 	mux.HandleFunc("POST /api/scan", a.handleScan)
 	mux.HandleFunc("POST /api/preview", a.handlePreview)
 	mux.HandleFunc("POST /api/delete", a.handleDelete)
@@ -291,7 +304,10 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		connection = "signin-ended"
 	}
 	st := map[string]any{"version": version, "connection": connection, "dataDir": ui.Home(a.c.dir()),
-		"loginURL": signin.LoginURL}
+		"loginURL": signin.LoginURL, "instance": a.instance}
+	if a.ext != nil {
+		st["extension"] = a.ext
+	}
 	if inv, err := a.inventory(); err == nil && !inv.Empty() {
 		st["scan"] = summarize(inv, 0)
 	}
@@ -373,6 +389,9 @@ func friendly(err error) string {
 			"web connection at a time. Connect again (step 1)."
 	case errors.Is(err, gm.ErrSignInEnded):
 		return "Google ended msgprune's sign-in. Copy it again (step 1)."
+	case errors.Is(err, gm.ErrSignInNotRecognised):
+		return "Google didn't recognise that sign-in. It may have expired, or this browser isn't signed in to Google " +
+			"for Messages: open the sign-in page in step 1, pick the account your phone uses, and try again."
 	case errors.Is(err, gm.ErrPairingReplaced):
 		return "Your phone stopped using msgprune's connection, most likely because Messages for Web was paired in a " +
 			"browser since (the phone keeps one web connection at a time). Use \"Connect again\" in step 1."
@@ -395,10 +414,42 @@ func (a *app) handleQuit(w http.ResponseWriter, r *http.Request) {
 
 // ----- connect ------------------------------------------------------------------------------------
 
+// signInReq is a copy of the Google sign-in from the page: the request the person pasted, or what
+// the browser extension handed over, locked so that only this msgprune can read it.
+type signInReq struct {
+	SignIn string        `json:"signin"`
+	Sealed *sealedSignIn `json:"sealed"`
+}
+
+func (a *app) cookiesFrom(q signInReq) (map[string]string, error) {
+	if q.Sealed != nil {
+		if a.ext == nil || a.ext.key == nil {
+			return nil, errors.New("This msgprune has no extension set up.")
+		}
+		all, err := a.ext.open(*q.Sealed, a.origin(), a.instance, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		cookies, err := signin.FromCookies(all)
+		if err != nil {
+			return nil, fmt.Errorf("The extension didn't find this browser's Google sign-in for Messages: %w.", err)
+		}
+		return cookies, nil
+	}
+	cookies, err := signin.FromPaste(q.SignIn)
+	if err != nil {
+		return nil, errors.New("That doesn't look like the copied request: " + err.Error())
+	}
+	return cookies, nil
+}
+
+// origin is the address the page is served from, as a browser names it.
+func (a *app) origin() string { return "http://" + a.hosts[0] }
+
 func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SignIn string `json:"signin"`
-		Again  bool   `json:"again"` // pair again even if paired
+		signInReq
+		Again bool `json:"again"` // pair again even if paired
 	}
 	if err := readJSON(r, &req); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
@@ -409,9 +460,9 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]bool{"ok": true})
 		return
 	}
-	cookies, err := signin.FromPaste(req.SignIn)
+	cookies, err := a.cookiesFrom(req.signInReq)
 	if err != nil {
-		jsonError(w, http.StatusBadRequest, "That doesn't look like the copied request: "+err.Error())
+		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	session := a.c.path("session.json")
@@ -421,6 +472,7 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 			a.update(func() { j.Line = "Checking the sign-in…" })
 			email, err := gm.RefreshSignIn(ctx, session, a.log, cookies)
 			if err == nil {
+				a.c.signIn.put(cookies)
 				a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Checking the connection…" })
 				src, _, err := a.c.open(ctx, a.log)
 				if err == nil {
@@ -447,6 +499,9 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 			func() {
 				a.update(func() { j.Emoji, j.Line = "", "Your phone confirmed. Finishing up…" })
 			})
+		if err == nil {
+			a.c.signIn.put(cookies)
+		}
 		return map[string]string{"email": account}, err
 	})
 	if err != nil {
@@ -456,30 +511,75 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
-// handleSignIn hands a fresh copy of the sign-in to the run that's waiting for one.
+// handleSignIn takes a fresh copy of the sign-in. A run that's waiting for one gets it. With
+// nothing waiting, one from the browser extension keeps the pairing's sign-in fresh.
 func (a *app) handleSignIn(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SignIn string `json:"signin"`
-	}
+	var req signInReq
 	if err := readJSON(r, &req); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cookies, err := signin.FromPaste(req.SignIn)
+	cookies, err := a.cookiesFrom(req)
 	if err != nil {
-		jsonError(w, http.StatusBadRequest, "That doesn't look like the copied request: "+err.Error())
+		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	a.mu.Lock()
 	wait := a.signIn
 	a.signIn = nil
 	a.mu.Unlock()
-	if wait == nil {
+	if wait != nil {
+		wait.reply <- cookies
+		writeJSON(w, map[string]any{"ok": true, "used": "run"})
+		return
+	}
+	if req.Sealed == nil {
 		jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
 		return
 	}
-	wait.reply <- cookies
-	writeJSON(w, map[string]bool{"ok": true})
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	used, err := a.keepSignIn(ctx, cookies)
+	switch {
+	case errors.Is(err, gm.ErrNotPaired):
+		jsonError(w, http.StatusConflict, friendly(err))
+	case err != nil:
+		jsonError(w, http.StatusBadRequest, friendly(err))
+	default:
+		writeJSON(w, map[string]any{"ok": true, "used": used})
+	}
+}
+
+// keepSignIn takes a fresher copy of the sign-in for the pairing msgprune has. It asks Google
+// whether the copy works (and is for the same account), then gives it to the connection that's
+// open, or saves it for the next one. used says which: "same" if msgprune had it already.
+func (a *app) keepSignIn(ctx context.Context, cookies map[string]string) (used string, err error) {
+	if a.c.demo {
+		return "", gm.ErrNotPaired
+	}
+	a.keepMu.Lock()
+	defer a.keepMu.Unlock()
+	if maps.Equal(a.c.signIn.latest(), cookies) {
+		return "same", nil
+	}
+	session := a.c.path("session.json")
+	if _, err := gm.CheckSignIn(ctx, session, a.log, cookies); err != nil {
+		return "", err
+	}
+	if a.c.signIn.put(cookies) {
+		return "live", nil // the open connection has it, and saved it
+	}
+	// No connection is open. If nothing is running either, save it for whatever runs next; a run
+	// that's between connections takes it from the keeper as it opens the next one.
+	a.mu.Lock()
+	defer a.mu.Unlock() // no job starts while this saves
+	if a.job != nil && a.job.Running {
+		return "next", nil
+	}
+	if err := gm.StoreSignIn(session, cookies); err != nil {
+		return "", err
+	}
+	return "saved", nil
 }
 
 // ----- scan ---------------------------------------------------------------------------------------
