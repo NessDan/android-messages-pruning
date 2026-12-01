@@ -23,7 +23,7 @@ jobs:
       - name: Try the demo
         run: |
           go run ./cmd/msgprune --demo --data-dir ./demo-data scan
-          go run ./cmd/msgprune --demo --data-dir ./demo-data prune --min-size 50MB
+          go run ./cmd/msgprune --demo --data-dir ./demo-data prune --types video --older-than 1y
 
   adb-tool:
     strategy:
