@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -12,6 +14,7 @@ import (
 	"github.com/NessDan/android-messages-pruning/internal/gm"
 	"github.com/NessDan/android-messages-pruning/internal/prune"
 	"github.com/NessDan/android-messages-pruning/internal/scan"
+	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
 
 // The scan and delete loops, shared by the commands and the app. When Google ends the sign-in,
@@ -24,10 +27,23 @@ type scanRun struct {
 	OnProgress func(scan.Progress)
 }
 
+// loadInventory and saveInventory serialize access to inventory.json so concurrent HTTP polling
+// (GET /api/state) never collides with atomic Save rewrites on Windows NTFS.
+func (c *common) loadInventory() (*scan.Inventory, error) {
+	c.invMu.Lock()
+	defer c.invMu.Unlock()
+	return scan.Load(c.path("inventory.json"))
+}
+
+func (c *common) saveInventory(inv *scan.Inventory) error {
+	c.invMu.Lock()
+	defer c.invMu.Unlock()
+	return inv.Save(c.path("inventory.json"))
+}
+
 // runScan scans until it's done. A phone that stops answering for a while gets a minute to come
 // back, up to 5 times in a row without progress. A stopped scan returns context.Canceled.
 func (c *common) runScan(ctx context.Context, log zerolog.Logger, inv *scan.Inventory, r scanRun) (restoring bool, err error) {
-	invPath := c.path("inventory.json")
 	firstPass := true
 	failures := 0
 	retryLater := func(err error, progressed bool) bool {
@@ -79,14 +95,14 @@ func (c *common) runScan(ctx context.Context, log zerolog.Logger, inv *scan.Inve
 		}
 		// Only the first pass honours Refresh; after a sign-in refresh, carry on where it stopped.
 		st, err := scan.Run(ctx, src, inv, scan.Options{Refresh: r.Refresh && firstPass, Workers: r.Workers,
-			Save: func() error { return inv.Save(invPath) }, OnProgress: r.OnProgress})
+			Save: func() error { return c.saveInventory(inv) }, OnProgress: r.OnProgress})
 		firstPass = false
 		restoring = restoring || rs || src.Restoring()
 		src.Close()
 		log.Info().Int("conversations", st.Conversations).Int("reread", st.Reread).Int("reused", st.Reused).
 			Int("messages", st.Messages).Dur("took", st.Duration).Int("workers", r.Workers).
 			Int("page_size", r.PageSize).Bool("list_reused", st.ListReused).Err(err).Msg("Scan pass finished")
-		if saveErr := inv.Save(invPath); err == nil {
+		if saveErr := c.saveInventory(inv); err == nil {
 			err = saveErr
 		}
 		if c.canRefresh(err) {
@@ -119,6 +135,7 @@ type pruneRun struct {
 func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inventory, cands []prune.Candidate,
 	r pruneRun) (prune.Result, error) {
 	var res prune.Result
+	deletedKinds := map[string]int{}
 	remaining := cands
 	for {
 		src, _, err := c.open(ctx, log)
@@ -134,7 +151,7 @@ func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inv
 		got, err := prune.Apply(ctx, remaining, prune.Options{
 			Source:     src,
 			Inventory:  inv,
-			SaveInv:    func() error { return inv.Save(c.path("inventory.json")) },
+			SaveInv:    func() error { return c.saveInventory(inv) },
 			JournalDir: c.path("journals"),
 			SaveTo:     r.SaveTo,
 			NoCheck:    r.NoCheck,
@@ -149,6 +166,9 @@ func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inv
 		res.AlreadyGone += got.AlreadyGone
 		res.Confirmed += got.Confirmed
 		res.Unconfirmed += got.Unconfirmed
+		res.Verified = res.Verified || got.Verified
+		addDeletedKinds(deletedKinds, got.DeletedKinds)
+		res.DeletedKinds = formatDeletedKinds(deletedKinds)
 		if got.CheckedBy != "" {
 			res.CheckedBy, res.PerSecond = got.CheckedBy, got.PerSecond
 		}
@@ -163,4 +183,48 @@ func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inv
 		}
 		return res, err
 	}
+}
+
+func addDeletedKinds(totals map[string]int, s string) {
+	if s == "" {
+		return
+	}
+	for _, part := range strings.Split(s, ", ") {
+		numStr, noun, ok := strings.Cut(strings.TrimSpace(part), " ")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.ReplaceAll(numStr, ",", ""))
+		if err != nil || n <= 0 {
+			continue
+		}
+		switch strings.TrimSpace(noun) {
+		case "video", "videos":
+			totals["video"] += n
+		case "photo", "photos":
+			totals["image"] += n
+		case "audio clip", "audio clips":
+			totals["audio"] += n
+		case "file", "files":
+			totals["other"] += n
+		}
+	}
+}
+
+func formatDeletedKinds(totals map[string]int) string {
+	order := []struct {
+		key, one, many string
+	}{
+		{"video", "video", "videos"},
+		{"image", "photo", "photos"},
+		{"audio", "audio clip", "audio clips"},
+		{"other", "file", "files"},
+	}
+	var parts []string
+	for _, o := range order {
+		if n := totals[o.key]; n > 0 {
+			parts = append(parts, ui.Plural(n, o.one, o.many))
+		}
+	}
+	return strings.Join(parts, ", ")
 }

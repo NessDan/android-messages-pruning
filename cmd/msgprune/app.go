@@ -9,14 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/NessDan/android-messages-pruning/internal/adb"
 	"github.com/NessDan/android-messages-pruning/internal/gm"
 	"github.com/NessDan/android-messages-pruning/internal/prune"
 	"github.com/NessDan/android-messages-pruning/internal/report"
@@ -53,6 +53,14 @@ func cmdApp(ctx context.Context, args []string) error {
 	if err := c.initBackend(); err != nil {
 		return err
 	}
+	singleInstance := !*noBrowser && *port == 0
+	if singleInstance {
+		if reused, url := tryReuseRunningInstance(ctx, c.dir(), openBrowser); reused {
+			fmt.Println("msgprune is already running — opened it in your browser.")
+			fmt.Println("  " + url)
+			return nil
+		}
+	}
 	log, closeLog := c.logger()
 	defer closeLog()
 	a, err := newApp(ctx, &c, log)
@@ -68,6 +76,15 @@ func cmdApp(ctx context.Context, args []string) error {
 	url := fmt.Sprintf("http://%s/#k=%s", a.hosts[0], a.key)
 	srv := &http.Server{Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
+	if singleInstance {
+		_ = writeRunningInstance(c.dir(), runningInstance{
+			Port:     p,
+			Key:      a.key,
+			Instance: a.instance,
+			PID:      os.Getpid(),
+		})
+		defer removeRunningInstance(c.dir(), a.instance)
+	}
 
 	fmt.Println("msgprune is running, in your browser. If it didn't open there, go to:")
 	fmt.Println("  " + url)
@@ -90,18 +107,11 @@ func cmdApp(ctx context.Context, args []string) error {
 	return nil
 }
 
-func openBrowser(url string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", url)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	return cmd.Start()
-}
+var (
+	openBrowser = openBrowserNative
+	findBrowser = signin.FindBrowser
+	withBrowser = signin.WithBrowser
+)
 
 type app struct {
 	ctx   context.Context
@@ -114,16 +124,19 @@ type app struct {
 	jobs  sync.WaitGroup
 	// instance names this run to the browser extension, where an Allow is for one run. Only the
 	// page learns it, so a program serving a page from this address later has to ask again.
-	instance string
-	ext      *extensionInfo
-	keepMu   sync.Mutex // one fresh sign-in is checked at a time
+	instance  string
+	ext       *extensionInfo
+	keepMu    sync.Mutex // one fresh sign-in is checked at a time
+	usbClient *adb.Client
 
-	mu        sync.Mutex
-	job       *job        // the current or last job
-	unpairing bool        // true while POST /api/unpair is tearing down the pairing
-	signIn    *signInWait // a run waiting for a fresh copy of the sign-in
-	notices   []appNotice
-	cache     struct {
+	mu         sync.Mutex
+	job        *job        // the current or last job
+	unpairing  bool        // true while POST /api/unpair is tearing down the pairing
+	signIn     *signInWait // a run waiting for a fresh copy of the sign-in
+	notices    []appNotice
+	usbScan    *adb.ScanSummary // latest USB MMS scan summary
+	usbScanMod time.Time
+	cache      struct {
 		mod time.Time
 		inv *scan.Inventory
 	}
@@ -131,18 +144,20 @@ type app struct {
 
 // job is one long task: connecting, scanning or deleting. One runs at a time.
 type job struct {
-	Kind    string    `json:"kind"` // pair, scan, delete
-	Running bool      `json:"running"`
-	Stopped bool      `json:"stopped,omitempty"`
-	Started time.Time `json:"started"`
-	Done    int       `json:"done"`
-	Total   int       `json:"total"`
-	Line    string    `json:"line,omitempty"`
-	Email   string    `json:"email,omitempty"`
-	Emoji   string    `json:"emoji,omitempty"`
-	Error   string    `json:"error,omitempty"`
-	Result  any       `json:"result,omitempty"`
-	cancel  context.CancelFunc
+	Kind      string    `json:"kind"` // pair, scan, delete, usb-scan, usb-prune
+	Running   bool      `json:"running"`
+	Stopped   bool      `json:"stopped,omitempty"`
+	Started   time.Time `json:"started"`
+	Done      int       `json:"done"`
+	Total     int       `json:"total"`
+	Line      string    `json:"line,omitempty"`
+	Email     string    `json:"email,omitempty"`
+	Emoji     string    `json:"emoji,omitempty"`
+	QRSVG     string    `json:"qrSvg,omitempty"`
+	QRAttempt int       `json:"qrAttempt,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Result    any       `json:"result,omitempty"`
+	cancel    context.CancelFunc
 }
 
 type signInAttempt struct {
@@ -183,13 +198,23 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/report", a.handleReport)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
+	mux.HandleFunc("POST /api/connect/qr", a.handleConnectQR)
+	mux.HandleFunc("POST /api/connect/window", a.handleConnectWindow)
 	mux.HandleFunc("POST /api/signin", a.handleSignIn)
+	mux.HandleFunc("POST /api/signin/window", a.handleSignInWindow)
 	mux.HandleFunc("POST /api/unpair", a.handleUnpair)
 	mux.HandleFunc("POST /api/extension/show", a.handleShowExtension)
 	mux.HandleFunc("POST /api/extension/prove", a.handleProve)
+	mux.HandleFunc("POST /api/pick-folder", a.handlePickFolder)
+	mux.HandleFunc("POST /api/open-folder", a.handleOpenFolder)
 	mux.HandleFunc("POST /api/scan", a.handleScan)
 	mux.HandleFunc("POST /api/preview", a.handlePreview)
 	mux.HandleFunc("POST /api/delete", a.handleDelete)
+	mux.HandleFunc("GET /api/usb/status", a.handleUSBStatus)
+	mux.HandleFunc("POST /api/usb/doctor", a.handleUSBDoctor)
+	mux.HandleFunc("POST /api/usb/scan", a.handleUSBScan)
+	mux.HandleFunc("POST /api/usb/preview", a.handleUSBPreview)
+	mux.HandleFunc("POST /api/usb/prune", a.handleUSBPrune)
 	mux.HandleFunc("POST /api/stop", a.handleStop)
 	mux.HandleFunc("POST /api/quit", a.handleQuit)
 	return a.guard(mux)
@@ -238,6 +263,20 @@ func jsonError(w http.ResponseWriter, status int, msg string) {
 
 func readJSON(r *http.Request, v any) error {
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		return fmt.Errorf("couldn't read the request: %w", err)
+	}
+	return nil
+}
+
+func readOptionalJSON(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	err := json.NewDecoder(r.Body).Decode(v)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("couldn't read the request: %w", err)
 	}
 	return nil
@@ -324,6 +363,8 @@ func (a *app) waitForValidatedSignIn(ctx context.Context, midRun bool, validate 
 
 // inventory loads the last scan, reusing it while the file hasn't changed.
 func (a *app) inventory() (*scan.Inventory, error) {
+	a.c.invMu.Lock()
+	defer a.c.invMu.Unlock()
 	path := a.c.path("inventory.json")
 	st, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -353,6 +394,32 @@ func (a *app) inventory() (*scan.Inventory, error) {
 	return inv, nil
 }
 
+func (a *app) hasFakeBackend() bool {
+	if a.c.fakeBackend {
+		return true
+	}
+	_, ok := a.c.gmBackend().(*gm.FakeBackend)
+	return ok
+}
+
+func (a *app) browserInfo() (available bool, name string) {
+	_, name, ok := findBrowser()
+	if ok {
+		return true, name
+	}
+	if a.hasFakeBackend() {
+		return true, "Simulated Browser"
+	}
+	return false, ""
+}
+
+func (a *app) defaultBackupDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, "Pictures", "msgprune-backups")
+	}
+	return filepath.Join(a.c.dir(), "backups")
+}
+
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	connection := "none"
 	b := a.c.gmBackend()
@@ -365,13 +432,25 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	case b.HasPairing(session):
 		connection = "signin-ended"
 	}
-	st := map[string]any{"version": version, "connection": connection, "dataDir": ui.Home(a.c.dir()),
-		"loginURL": signin.LoginURL, "instance": a.instance}
+	browserAvailable, browserName := a.browserInfo()
+	st := map[string]any{
+		"version":          version,
+		"connection":       connection,
+		"dataDir":          ui.Home(a.c.dir()),
+		"loginURL":         signin.LoginURL,
+		"instance":         a.instance,
+		"browserAvailable": browserAvailable,
+		"browserName":      browserName,
+		"defaultBackupDir": a.defaultBackupDir(),
+	}
 	if a.ext != nil {
 		st["extension"] = a.ext
 	}
 	if inv, err := a.inventory(); err == nil && !inv.Empty() {
 		st["scan"] = summarize(inv, 0)
+	}
+	if usbScan := a.currentUSBScan(); usbScan != nil {
+		st["usbScan"] = usbScan
 	}
 	a.mu.Lock()
 	if a.job != nil {
@@ -459,6 +538,9 @@ func friendly(err error) string {
 	case errors.Is(err, gm.ErrNoResponse):
 		return err.Error() + ". If you paired or opened Messages for Web in a browser since, that may have replaced " +
 			"msgprune's connection: use \"Connect again\" in step 1."
+	case errors.Is(err, gm.ErrSwitchedToGoogle):
+		return "Your phone is set to Google Account pairing. Connect with Google Sign-In in step 1, or tap " +
+			"\"Switch to QR pairing\" under Messages > Device pairing on your phone."
 	}
 	return err.Error()
 }
@@ -507,6 +589,62 @@ func (a *app) cookiesFrom(q signInReq) (map[string]string, error) {
 // origin is the address the page is served from, as a browser names it.
 func (a *app) origin() string { return "http://" + a.hosts[0] }
 
+func (a *app) browserSignIn(ctx context.Context) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fb, ok := a.c.gmBackend().(*gm.FakeBackend); ok {
+		return fb.WindowSignInCookies(), nil
+	}
+	browser, _, ok := findBrowser()
+	if !ok {
+		return nil, errors.New("Couldn't find Chrome, Edge, Brave, Chromium or Vivaldi to open a sign-in window. Use QR pairing or copy the sign-in by hand instead.")
+	}
+	return withBrowser(ctx, browser, nil)
+}
+
+func (a *app) pairWithCookies(ctx context.Context, j *job, cookies map[string]string, again bool) (any, error) {
+	b := a.c.gmBackend()
+	session := a.c.path("session.json")
+	if b.HasPairing(session) && !again {
+		// Already paired: a fresh sign-in is enough, if the phone still knows the pairing.
+		a.update(func() { j.Line = "Checking the sign-in…" })
+		email, err := b.RefreshSignIn(ctx, session, a.log, cookies)
+		if err == nil {
+			a.c.signIn.put(cookies)
+			a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Checking the connection…" })
+			src, _, err := a.c.open(ctx, a.log)
+			if err == nil {
+				src.Close()
+				return map[string]string{"email": email}, nil
+			}
+			if !errors.Is(err, gm.ErrUnpaired) && !errors.Is(err, gm.ErrPairingReplaced) {
+				return nil, err
+			}
+		} else {
+			return nil, err
+		}
+		a.update(func() { j.Line = "Your phone no longer has msgprune's connection, so let's pair again." })
+	}
+	var account string
+	err := b.PairWithGoogle(ctx, session, a.log, cookies, gm.PairCallbacks{
+		OnAccount: func(email string) {
+			account = email
+			a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Looking for your phone…" })
+		},
+		OnEmoji: func(emoji string) {
+			a.update(func() { j.Emoji, j.Line = emoji, "On your phone, tap this emoji in Google Messages." })
+		},
+		OnConfirmed: func() {
+			a.update(func() { j.Emoji, j.Line = "", "Your phone confirmed. Finishing up…" })
+		},
+	})
+	if err == nil {
+		a.c.signIn.put(cookies)
+	}
+	return map[string]string{"email": account}, err
+}
+
 func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		signInReq
@@ -526,52 +664,102 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	b := a.c.gmBackend()
-	session := a.c.path("session.json")
 	err = a.start("pair", func(ctx context.Context, j *job) (any, error) {
-		if b.HasPairing(session) && !req.Again {
-			// Already paired: a fresh sign-in is enough, if the phone still knows the pairing.
-			a.update(func() { j.Line = "Checking the sign-in…" })
-			email, err := b.RefreshSignIn(ctx, session, a.log, cookies)
-			if err == nil {
-				a.c.signIn.put(cookies)
-				a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Checking the connection…" })
-				src, _, err := a.c.open(ctx, a.log)
-				if err == nil {
-					src.Close()
-					return map[string]string{"email": email}, nil
-				}
-				if !errors.Is(err, gm.ErrUnpaired) && !errors.Is(err, gm.ErrPairingReplaced) {
-					return nil, err
-				}
-			} else {
-				return nil, err
-			}
-			a.update(func() { j.Line = "Your phone no longer has msgprune's connection, so let's pair again." })
-		}
-		var account string
-		err := b.PairWithGoogle(ctx, session, a.log, cookies, gm.PairCallbacks{
-			OnAccount: func(email string) {
-				account = email
-				a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Looking for your phone…" })
-			},
-			OnEmoji: func(emoji string) {
-				a.update(func() { j.Emoji, j.Line = emoji, "On your phone, tap this emoji in Google Messages." })
-			},
-			OnConfirmed: func() {
-				a.update(func() { j.Emoji, j.Line = "", "Your phone confirmed. Finishing up…" })
-			},
-		})
-		if err == nil {
-			a.c.signIn.put(cookies)
-		}
-		return map[string]string{"email": account}, err
+		return a.pairWithCookies(ctx, j, cookies, req.Again)
 	})
 	if err != nil {
 		jsonError(w, http.StatusConflict, err.Error())
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (a *app) handleConnectQR(w http.ResponseWriter, r *http.Request) {
+	if a.c.demo {
+		a.addNotice("The demo phone doesn't need connecting.")
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
+	b := a.c.gmBackend()
+	session := a.c.path("session.json")
+	err := a.start("pair", func(ctx context.Context, j *job) (any, error) {
+		a.update(func() { j.Line = "Generating QR code…" })
+		defer a.update(func() { j.QRSVG = "" })
+		err := b.PairWithQR(ctx, session, a.log, func(code string, attempt int) {
+			svg := qrToSVG(code)
+			a.update(func() {
+				j.QRSVG = svg
+				j.QRAttempt = attempt
+				j.Line = "Scan this QR code with Google Messages on your phone."
+			})
+		}, 10)
+		if err != nil {
+			return nil, err
+		}
+		a.c.signIn.clear()
+		return map[string]string{"mode": "qr"}, nil
+	})
+	if err != nil {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (a *app) handleConnectWindow(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Again bool `json:"again"`
+	}
+	if err := readOptionalJSON(r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if a.c.demo {
+		a.addNotice("The demo phone doesn't need connecting.")
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
+	err := a.start("pair", func(ctx context.Context, j *job) (any, error) {
+		a.update(func() { j.Line = "Sign in to Google in the window that just opened…" })
+		cookies, err := a.browserSignIn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return a.pairWithCookies(ctx, j, cookies, req.Again)
+	})
+	if err != nil {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (a *app) submitSignInWait(w http.ResponseWriter, r *http.Request, wait *signInWait, cookies map[string]string) {
+	attempt := signInAttempt{cookies: cookies, done: make(chan error, 1)}
+	select {
+	case wait.reply <- attempt:
+	case <-wait.done:
+		jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
+		return
+	case <-r.Context().Done():
+		return
+	case <-a.ctx.Done():
+		jsonError(w, http.StatusConflict, "msgprune is stopping.")
+		return
+	}
+	select {
+	case err := <-attempt.done:
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "used": "run"})
+	case <-wait.done:
+		jsonError(w, http.StatusConflict, "The run stopped waiting for a sign-in.")
+	case <-r.Context().Done():
+	case <-a.ctx.Done():
+		jsonError(w, http.StatusConflict, "msgprune is stopping.")
+	}
 }
 
 // handleSignIn takes a fresh copy of the sign-in. A run that's waiting for one gets it. With
@@ -592,35 +780,8 @@ func (a *app) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	unpairing := a.unpairing
 	a.mu.Unlock()
 	if wait != nil {
-		attempt := signInAttempt{cookies: cookies, done: make(chan error, 1)}
-		select {
-		case wait.reply <- attempt:
-		case <-wait.done:
-			jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
-			return
-		case <-r.Context().Done():
-			return
-		case <-a.ctx.Done():
-			jsonError(w, http.StatusConflict, "msgprune is stopping.")
-			return
-		}
-		select {
-		case err := <-attempt.done:
-			if err != nil {
-				jsonError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			writeJSON(w, map[string]any{"ok": true, "used": "run"})
-			return
-		case <-wait.done:
-			jsonError(w, http.StatusConflict, "The run stopped waiting for a sign-in.")
-			return
-		case <-r.Context().Done():
-			return
-		case <-a.ctx.Done():
-			jsonError(w, http.StatusConflict, "msgprune is stopping.")
-			return
-		}
+		a.submitSignInWait(w, r, wait, cookies)
+		return
 	}
 	if req.Sealed == nil {
 		jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
@@ -641,6 +802,45 @@ func (a *app) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, map[string]any{"ok": true, "used": used})
 	}
+}
+
+func (a *app) handleSignInWindow(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	wait := a.signIn
+	a.mu.Unlock()
+	if wait == nil {
+		jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-wait.done:
+			cancel()
+		case <-a.ctx.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	cookies, err := a.browserSignIn(ctx)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		select {
+		case <-wait.done:
+			jsonError(w, http.StatusConflict, "The run stopped waiting for a sign-in.")
+			return
+		case <-a.ctx.Done():
+			jsonError(w, http.StatusConflict, "msgprune is stopping.")
+			return
+		default:
+		}
+		jsonError(w, http.StatusBadRequest, friendly(err))
+		return
+	}
+	a.submitSignInWait(w, r, wait, cookies)
 }
 
 // keepSignIn takes a fresher copy of the sign-in for the pairing msgprune has. It asks Google
@@ -734,8 +934,7 @@ func (a *app) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := a.start("scan", func(ctx context.Context, j *job) (any, error) {
-		invPath := a.c.path("inventory.json")
-		inv, err := scan.Load(invPath)
+		inv, err := a.c.loadInventory()
 		if err != nil {
 			return nil, err
 		}
@@ -993,6 +1192,7 @@ func (q filterReq) filters() (prune.Filters, string, error) {
 type backupPreview struct {
 	SaveTo       string `json:"saveTo"`
 	Downloadable int    `json:"downloadable"`
+	PhoneUpload  int    `json:"phoneUpload,omitempty"`
 	MissingKey   int    `json:"missingKey"`
 	KnownBytes   int64  `json:"knownBytes"`
 	Warning      string `json:"warning,omitempty"`
@@ -1048,6 +1248,7 @@ func preview(cands []prune.Candidate, f prune.Filters, saveTo string) previewSum
 		b := &backupPreview{
 			SaveTo:       ui.Home(saveTo),
 			Downloadable: bp.Downloadable,
+			PhoneUpload:  bp.PhoneUpload,
 			MissingKey:   bp.MissingKey,
 			KnownBytes:   bp.KnownBytes,
 		}
@@ -1122,7 +1323,7 @@ func (a *app) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = a.start("delete", func(ctx context.Context, j *job) (any, error) {
-		inv, err := scan.Load(a.c.path("inventory.json"))
+		inv, err := a.c.loadInventory()
 		if err != nil {
 			return nil, err
 		}
@@ -1141,9 +1342,13 @@ func (a *app) handleDelete(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			a.update(func() { j.Done = len(cands) })
 		}
+		kinds := res.DeletedKinds
+		if kinds == "" && res.Deleted == len(cands) {
+			kinds = prune.Kinds(cands)
+		}
 		return deleteResult{
 			Deleted:     res.Deleted,
-			Kinds:       prune.Kinds(cands),
+			Kinds:       kinds,
 			Confirmed:   res.Confirmed,
 			Unconfirmed: res.Unconfirmed,
 			Failed:      res.Failed,

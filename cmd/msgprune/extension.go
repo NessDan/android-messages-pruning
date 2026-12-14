@@ -15,10 +15,8 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -220,15 +218,7 @@ func (a *app) handleProve(w http.ResponseWriter, r *http.Request) {
 }
 
 // revealFolder shows dir in the file manager, so it's easy to pick in a browser's folder dialog.
-var revealFolder = func(dir string) error {
-	switch runtime.GOOS {
-	case "darwin":
-		return exec.Command("open", "-R", dir).Start()
-	case "windows":
-		return exec.Command("explorer", "/select,"+dir).Start()
-	}
-	return exec.Command("xdg-open", filepath.Dir(dir)).Start()
-}
+var revealFolder = revealFolderNative
 
 func (a *app) handleShowExtension(w http.ResponseWriter, r *http.Request) {
 	if a.ext == nil || a.ext.Path == "" {

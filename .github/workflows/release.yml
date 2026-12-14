@@ -23,9 +23,11 @@ jobs:
           test -z "$(gofmt -l .)"
           go vet ./...
           go test -race -count=1 ./...
+          sh -n scripts/install.sh
       - name: Build
         run: |
           mkdir -p dist
+          ver="${GITHUB_REF_NAME#v}"
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
             os="${target%/*}"; arch="${target#*/}"
             name="msgprune-${GITHUB_REF_NAME}-${os}-${arch}"
@@ -39,8 +41,48 @@ jobs:
             else
               tar -C build -czf "dist/$name.tar.gz" "$name"
             fi
+            if [ "$os" = darwin ]; then
+              appdir="build/app-${arch}/msgprune.app"
+              mkdir -p "$appdir/Contents/MacOS" "$appdir/Contents/Resources"
+              cp "build/$name/msgprune" "$appdir/Contents/MacOS/msgprune"
+              chmod 0755 "$appdir/Contents/MacOS/msgprune"
+              cat > "$appdir/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>msgprune</string>
+            <key>CFBundleExecutable</key>
+            <string>msgprune</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.nessdan.msgprune</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>msgprune</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${ver}</string>
+            <key>CFBundleVersion</key>
+            <string>${ver}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+              (cd "build/app-${arch}" && zip -qr "../../dist/${name}-app.zip" msgprune.app)
+            fi
           done
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          cp scripts/install.ps1 scripts/install.sh dist/
+          (cd dist && sha256sum *.tar.gz *.zip install.ps1 install.sh > SHA256SUMS.txt)
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

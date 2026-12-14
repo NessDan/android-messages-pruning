@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,6 +63,9 @@ type common struct {
 	notify    func(msg string)
 	// signIn passes the newest copy of the Google sign-in on to each connection.
 	signIn keeper
+	// invMu serializes inventory.json reads and atomic rewrites (critical on Windows, where
+	// os.Rename over an open file fails with Access is denied).
+	invMu sync.Mutex
 }
 
 func (c *common) gmBackend() gm.Backend {

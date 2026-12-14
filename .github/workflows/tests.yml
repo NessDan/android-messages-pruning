@@ -28,6 +28,20 @@ jobs:
       - name: Test
         if: matrix.os == 'windows-latest'
         run: go test -count=1 ./...
+      - name: Check installer scripts
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: sh -n scripts/install.sh
+      - name: Check PowerShell installer syntax
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
       - name: Clean build and demo smoke test
         shell: bash
         run: |
