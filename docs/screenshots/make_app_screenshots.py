@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Regenerate the README screenshots of msgprune's app, from its demo phone.
 
-Builds ./msgprune, starts `msgprune app --demo` under a throwaway home folder (made-up data,
-nothing real), scans and deletes through the app's own API the way its page does, and
-screenshots the page with headless Chrome into docs/images/, in light mode.
+Builds a temporary msgprune binary, starts `msgprune app --demo` under a throwaway
+home folder (made-up data, nothing real), scans and deletes through the app's own API
+the way its page does, and screenshots the page with headless Chrome into docs/images/,
+in light mode.
 
     python3 docs/screenshots/make_app_screenshots.py
 """
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
@@ -22,13 +24,8 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(REPO, "docs", "images")
-CHROME_CANDIDATES = [
-    os.environ.get("CHROME", ""),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    shutil.which("google-chrome") or "", shutil.which("chromium") or "",
-]
-WIDTH, HEIGHT = 980, 3800
+WIDTH, HEIGHT = 980, 4800
+SCALE = 2
 
 
 def _decode_png_rgb(path):
@@ -87,12 +84,15 @@ def _decode_png_rgb(path):
 
 
 def compute_shots(full_png):
-    """Compute crop ranges dynamically from rendered card bounds in full.png."""
+    """Compute CSS-pixel crop ranges dynamically from rendered card bounds in full.png."""
     width, height, bpp, rows = _decode_png_rgb(full_png)
-    # In app.css, main is max-width 860px centered with 16px horizontal padding and 22px card padding.
-    # Scanning x=84 sits cleanly inside every card's left padding (pure white #ffffff on #f6f7f9 bg).
-    probe_x = min(width - 1, max(0, (width - 860) // 2 + 24))
+    scale = width / float(WIDTH)
+    # In app.css, main is max-width 900px centered with 20px horizontal padding and 24px card padding.
+    # Probing inside the card's left padding hits pure white (#ffffff) on the #f4f3ef light background.
+    probe_css_x = (WIDTH - 900) // 2 + 20 + 12
+    probe_x = min(width - 1, max(0, int(round(probe_css_x * scale))))
     bg = tuple(rows[0][0:3])
+    min_card_h = int(round(40 * scale))
     cards = []
     in_card = False
     start = 0
@@ -103,10 +103,10 @@ def compute_shots(full_png):
             start = y
             in_card = True
         elif not is_white and in_card:
-            if y - start >= 40:
+            if y - start >= min_card_h:
                 cards.append((start, y))
             in_card = False
-    if in_card and height - start >= 40:
+    if in_card and height - start >= min_card_h:
         cards.append((start, height))
     if len(cards) < 4:
         raise RuntimeError(f"expected 4 visible cards in {full_png}, found {cards}")
@@ -114,38 +114,118 @@ def compute_shots(full_png):
     scan_bottom = cards[2][1]
     clean_top, clean_bottom = cards[-1]
     footer_bottom = clean_bottom
+    step_x = max(1, int(round(4 * scale)))
     for y in range(clean_bottom, height):
         row = rows[y]
-        for x in range(0, width, 4):
+        for x in range(0, width, step_x):
             if tuple(row[x * bpp:x * bpp + 3]) != bg:
                 footer_bottom = y + 1
                 break
 
-    scan_height = min(height, scan_bottom + 14, clean_top - 2)
-    crop_top = max(0, clean_top - 16)
-    crop_height = min(height - crop_top, footer_bottom + 36 - crop_top)
+    pad_scan = int(round(14 * scale))
+    pad_top = int(round(16 * scale))
+    pad_footer = int(round(32 * scale))
+    gap_guard = int(round(2 * scale))
+
+    scan_height_px = min(height, scan_bottom + pad_scan, clean_top - gap_guard)
+    crop_top_px = max(0, clean_top - pad_top)
+    crop_height_px = min(height - crop_top_px, footer_bottom + pad_footer - crop_top_px)
     return [
-        ("app-scan.png", 0, scan_height),
-        ("app-cleanup.png", crop_top, crop_height),
+        ("app-scan.png", 0, int(round(scan_height_px / scale))),
+        ("app-cleanup.png", int(round(crop_top_px / scale)), int(round(crop_height_px / scale))),
     ]
 
 
-def chrome():
-    for c in CHROME_CANDIDATES:
-        if c and os.path.exists(c):
+def find_chrome():
+    candidates = [
+        os.environ.get("CHROME", ""),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chrome") or "",
+    ]
+    if os.name == "nt":
+        for root in (
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("ProgramW6432"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ):
+            if root:
+                candidates.append(os.path.join(root, "Google", "Chrome", "Application", "chrome.exe"))
+                candidates.append(os.path.join(root, "Chromium", "Application", "chrome.exe"))
+    for c in candidates:
+        if c and os.path.isfile(c):
             return c
     sys.exit("Chrome not found; set CHROME=/path/to/chrome")
 
 
+def find_go():
+    found = shutil.which("go")
+    if found:
+        return found
+    candidates = []
+    if os.name == "nt":
+        profile = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+        sdk_dir = os.path.join(profile, "sdk") if profile else ""
+        if sdk_dir and os.path.isdir(sdk_dir):
+            for entry in sorted(os.listdir(sdk_dir), reverse=True):
+                candidates.append(os.path.join(sdk_dir, entry, "go", "bin", "go.exe"))
+                candidates.append(os.path.join(sdk_dir, entry, "bin", "go.exe"))
+        pf = os.environ.get("PROGRAMFILES") or ""
+        if pf:
+            candidates.append(os.path.join(pf, "Go", "bin", "go.exe"))
+        candidates.append(r"C:\Go\bin\go.exe")
+    else:
+        candidates.extend(["/usr/local/go/bin/go", "/opt/homebrew/bin/go"])
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    sys.exit("Go compiler not found; install Go 1.27+ or add it to PATH")
+
+
+def isolated_env(home):
+    env = dict(os.environ)
+    for k in list(env.keys()):
+        if k.upper() in ("APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE", "XDG_CONFIG_HOME"):
+            del env[k]
+    xdg = os.path.join(home, ".config")
+    appdata = os.path.join(home, "AppData", "Roaming")
+    localappdata = os.path.join(home, "AppData", "Local")
+    os.makedirs(xdg, exist_ok=True)
+    os.makedirs(appdata, exist_ok=True)
+    os.makedirs(localappdata, exist_ok=True)
+    env["HOME"] = home
+    env["USERPROFILE"] = home
+    env["XDG_CONFIG_HOME"] = xdg
+    env["APPDATA"] = appdata
+    env["LOCALAPPDATA"] = localappdata
+    return env
+
+
 def main():
+    chrome_bin = find_chrome()
+    go_bin = find_go()
     data = tempfile.mkdtemp(prefix="msgprune-app-shots-")
     # Build into the temporary folder: never replace a ./msgprune that might be running.
-    binary = os.path.join(data, "bin", "msgprune")
-    subprocess.run(["go", "build", "-o", binary, "./cmd/msgprune"], cwd=REPO, check=True)
-    # A throwaway home, so the page shows msgprune's usual folder (~/Library/...), not a temp path.
-    env = dict(os.environ, HOME=data, XDG_CONFIG_HOME=os.path.join(data, ".config"))
-    proc = subprocess.Popen([binary, "app", "--demo", "--no-browser"], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    exe = "msgprune.exe" if os.name == "nt" else "msgprune"
+    binary = os.path.join(data, "bin", exe)
+    os.makedirs(os.path.dirname(binary), exist_ok=True)
+    subprocess.run([go_bin, "build", "-o", binary, "./cmd/msgprune"], cwd=REPO, check=True)
+    # A throwaway home, so the page shows msgprune's usual folder layout, not a personal path.
+    env = isolated_env(data)
+    proc = subprocess.Popen(
+        [binary, "app", "--demo", "--no-browser"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
     try:
         base = key = None
         for line in proc.stdout:
@@ -159,9 +239,11 @@ def main():
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def api(path, body=None):
-            req = urllib.request.Request(base + "/api/" + path, headers={"X-Msgprune-Key": key,
-                                                                         "Content-Type": "application/json"},
-                                         data=None if body is None else json.dumps(body).encode())
+            req = urllib.request.Request(
+                base + "/api/" + path,
+                headers={"X-Msgprune-Key": key, "Content-Type": "application/json"},
+                data=None if body is None else json.dumps(body).encode(),
+            )
             with opener.open(req) as r:
                 return json.load(r)
 
@@ -179,12 +261,32 @@ def main():
         api("delete", {"kinds": ["video"], "olderThan": "2y", "skip": [], "confirm": "delete"})
         finish()
 
+        shot_idx = 0
+
         def screenshot(url, height, path):
-            subprocess.run([chrome(), "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
-                            "--blink-settings=preferredColorScheme=1",  # light
-                            f"--user-data-dir={os.path.join(data, 'chrome')}", f"--window-size={WIDTH},{height}",
-                            "--virtual-time-budget=6000", f"--screenshot={path}", url],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            nonlocal shot_idx
+            shot_idx += 1
+            profile = os.path.join(data, f"chrome-{shot_idx}")
+            subprocess.run(
+                [
+                    chrome_bin,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--hide-scrollbars",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--force-device-scale-factor={SCALE}",
+                    "--blink-settings=preferredColorScheme=1",  # light
+                    f"--user-data-dir={profile}",
+                    f"--window-size={WIDTH},{height}",
+                    "--virtual-time-budget=6000",
+                    f"--screenshot={path}",
+                    url,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
         os.makedirs(OUT, exist_ok=True)
         full = os.path.join(data, "full.png")
@@ -192,15 +294,22 @@ def main():
         for name, top, keep in compute_shots(full):
             # Crop by showing just that slice of the full screenshot on a page of its own.
             frame = os.path.join(data, "crop.html")
-            with open(frame, "w") as f:
-                f.write(f'<!doctype html><body style="margin:0;overflow:hidden"><img src="{os.path.basename(full)}" '
-                        f'style="display:block;margin-top:-{top}px"></body>')
+            with open(frame, "w", encoding="utf-8") as f:
+                f.write(
+                    '<!doctype html><body style="margin:0;overflow:hidden">'
+                    f'<img src="{os.path.basename(full)}" '
+                    f'style="display:block;width:{WIDTH}px;margin-top:-{top}px"></body>'
+                )
             out = os.path.join(OUT, name)
-            screenshot("file://" + frame, keep, out)
+            screenshot(Path(frame).as_uri(), keep, out)
             print("wrote", os.path.relpath(out, REPO))
     finally:
         proc.terminate()
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
         shutil.rmtree(data, ignore_errors=True)
 
 
