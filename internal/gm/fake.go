@@ -1,29 +1,44 @@
 package gm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/rs/zerolog"
 )
+
+const fakeStateFlushInterval = 500 * time.Millisecond
 
 // Fake is an in-memory phone used by the tests and by `msgprune --demo`. Deletions can be
 // persisted to a small state file so a demo behaves consistently across commands.
 type Fake struct {
-	mu        sync.Mutex
-	convs     []Conversation
-	msgs      map[string][]Message // per conversation, newest first
-	deleted   map[string]bool
-	statePath string
+	mu          sync.Mutex
+	convs       []Conversation
+	msgs        map[string][]Message      // per conversation, newest first
+	index       map[string]map[string]int // convID -> msgID -> index in msgs[convID]
+	deleted     map[string]bool
+	alreadyGone map[string]bool
+	statePath   string
+	dirty       bool
+	lastSave    time.Time
+	closed      atomic.Bool
+	backend     *FakeBackend
+	restoring   bool
 
 	PageSize int
 	// Test knobs.
@@ -33,9 +48,15 @@ type Fake struct {
 	Deletes       int  // successful DeleteMessage calls
 	Pages         int  // pages of messages served
 	StopAfter     int  // if > 0, asking for more pages than this fails with ErrNoResponse
+	// MessagesErr / FailMessagesAfter allow injecting errors (such as ErrSignInEnded) during scan.
+	MessagesErr       error
+	FailMessagesAfter int
 	// FileSizes gives the real size of attachments whose size the phone doesn't report, by media
-	// ID: what DownloadMedia returns for them.
-	FileSizes map[string]int64
+	// ID: what DownloadMedia returns for them. MediaData overrides with exact bytes.
+	FileSizes      map[string]int64
+	MediaData      map[string][]byte
+	DownloadErr    error
+	DownloadErrIDs map[string]error
 	// A busy phone: StillThere fails with ErrNoResponse for the next SilentReads calls, and for
 	// every call once SilentAfter (if > 0) deletions were made. The next SlowReads calls take
 	// ReadDelay to answer.
@@ -54,32 +75,61 @@ type Fake struct {
 	nextNotice   time.Time
 }
 
+func (f *Fake) reindexConvLocked(convID string) {
+	if f.index == nil {
+		f.index = map[string]map[string]int{}
+	}
+	list := f.msgs[convID]
+	idx := make(map[string]int, len(list))
+	for i, m := range list {
+		idx[m.ID] = i
+	}
+	f.index[convID] = idx
+}
+
 // Add puts new messages on the phone, as if they had just been sent or received.
 func (f *Fake) Add(msgs ...Message) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	touched := map[string]bool{}
 	for _, m := range msgs {
-		list := append(f.msgs[m.ConversationID], m)
+		f.msgs[m.ConversationID] = append(f.msgs[m.ConversationID], m)
+		touched[m.ConversationID] = true
+	}
+	for convID := range touched {
+		list := f.msgs[convID]
 		sort.SliceStable(list, func(i, j int) bool { return list[i].Time.After(list[j].Time) })
-		f.msgs[m.ConversationID] = list
+		f.msgs[convID] = list
+		f.reindexConvLocked(convID)
 	}
 }
 
 // NewFake builds a phone from explicit data (messages in any order).
 func NewFake(convs []Conversation, msgs []Message) *Fake {
-	f := &Fake{convs: convs, msgs: map[string][]Message{}, deleted: map[string]bool{}, PageSize: 50,
-		notices: make(chan string, 1<<16)}
+	f := &Fake{
+		convs:       convs,
+		msgs:        map[string][]Message{},
+		index:       map[string]map[string]int{},
+		deleted:     map[string]bool{},
+		alreadyGone: map[string]bool{},
+		PageSize:    50,
+		notices:     make(chan string, 1<<16),
+	}
 	for _, m := range msgs {
 		f.msgs[m.ConversationID] = append(f.msgs[m.ConversationID], m)
 	}
 	for id := range f.msgs {
 		list := f.msgs[id]
 		sort.SliceStable(list, func(i, j int) bool { return list[i].Time.After(list[j].Time) })
+		f.reindexConvLocked(id)
 	}
 	return f
 }
 
 func (f *Fake) Conversations(ctx context.Context) ([]Conversation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]Conversation, 0, len(f.convs))
@@ -97,7 +147,15 @@ func (f *Fake) Conversations(ctx context.Context) ([]Conversation, error) {
 }
 
 func (f *Fake) Messages(ctx context.Context, conv Conversation, from string, page func([]Message, string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
+	if f.MessagesErr != nil && f.FailMessagesAfter == 0 {
+		err := f.MessagesErr
+		f.mu.Unlock()
+		return err
+	}
 	var live []Message
 	for _, m := range f.msgs[conv.ID] {
 		if !f.deleted[m.ID] {
@@ -114,6 +172,14 @@ func (f *Fake) Messages(ctx context.Context, conv Conversation, from string, pag
 			return err
 		}
 		f.mu.Lock()
+		if f.FailMessagesAfter > 0 && f.Pages >= f.FailMessagesAfter {
+			err := f.MessagesErr
+			if err == nil {
+				err = ErrSignInEnded
+			}
+			f.mu.Unlock()
+			return err
+		}
 		if f.StopAfter > 0 && f.Pages >= f.StopAfter {
 			f.mu.Unlock()
 			return ErrNoResponse
@@ -153,6 +219,9 @@ func resumeAt(live []Message, from string) int {
 }
 
 func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.DeleteErr != nil {
@@ -161,13 +230,16 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 	if f.RefuseDeletes || (f.FailAfter > 0 && f.Deletes >= f.FailAfter) {
 		return ErrDeleteRefused
 	}
-	found := false
-	for _, m := range f.msgs[msg.ConversationID] {
-		if m.ID == msg.ID && !f.deleted[m.ID] {
-			found = true
+	if f.alreadyGone[msg.ID] {
+		delete(f.alreadyGone, msg.ID)
+		f.deleted[msg.ID] = true
+		f.dirty = true
+		if f.statePath != "" && (f.lastSave.IsZero() || time.Since(f.lastSave) >= fakeStateFlushInterval) {
+			_ = f.flushStateLocked()
 		}
+		return ErrDeleteRefused
 	}
-	if !found {
+	if _, ok := f.index[msg.ConversationID][msg.ID]; !ok || f.deleted[msg.ID] {
 		return ErrDeleteRefused
 	}
 	f.Deletes++
@@ -175,6 +247,7 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 		return nil
 	}
 	f.deleted[msg.ID] = true
+	f.dirty = true
 	if !f.NoNotices && !f.DropNotices[msg.ID] && (f.NoticesUntil == 0 || f.Deletes <= f.NoticesUntil) {
 		now := time.Now()
 		at := now
@@ -191,27 +264,47 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 			f.notices <- id
 		}
 	}
-	return f.saveState()
+	if f.statePath != "" && (f.lastSave.IsZero() || time.Since(f.lastSave) >= fakeStateFlushInterval) {
+		return f.flushStateLocked()
+	}
+	return nil
 }
 
 func (f *Fake) StillThere(ctx context.Context, msg Message) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.SilentReads > 0 {
 		f.SilentReads--
+		f.mu.Unlock()
 		return false, ErrNoResponse
 	}
 	if f.SilentAfter > 0 && f.Deletes >= f.SilentAfter {
+		f.mu.Unlock()
 		return false, ErrNoResponse
 	}
+	var delay time.Duration
 	if f.SlowReads > 0 {
 		f.SlowReads--
-		time.Sleep(f.ReadDelay)
+		delay = f.ReadDelay
 	}
-	for _, m := range f.msgs[msg.ConversationID] {
-		if m.ID == msg.ID {
-			return !f.deleted[m.ID], nil
+	f.mu.Unlock()
+
+	if delay > 0 {
+		t := time.NewTimer(delay)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return false, ctx.Err()
 		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.index[msg.ConversationID][msg.ID]; ok {
+		return !f.deleted[msg.ID], nil
 	}
 	return false, nil
 }
@@ -226,16 +319,87 @@ func (zeros) Read(p []byte) (int, error) {
 func (f *Fake) DeletedNotices() <-chan string { return f.notices }
 
 func (f *Fake) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(m.Key) == 0 {
+		return nil, errors.New("no download key for this attachment")
+	}
+	f.mu.Lock()
+	dlErr := f.DownloadErr
+	if e, ok := f.DownloadErrIDs[m.ID]; ok {
+		dlErr = e
+	}
+	data, hasData := f.MediaData[m.ID]
+	realSize, hasSize := f.FileSizes[m.ID]
+	f.mu.Unlock()
+	if dlErr != nil {
+		return nil, dlErr
+	}
+	if hasData {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
 	n := m.Size
-	if real, ok := f.FileSizes[m.ID]; ok {
-		n = real
+	if hasSize {
+		n = realSize
 	}
 	return io.NopCloser(io.LimitReader(zeros{}, n)), nil
 }
 
-func (f *Fake) Close() error { return nil }
+func (f *Fake) UseSignIn(cookies map[string]string) bool {
+	if f.closed.Load() {
+		return false
+	}
+	f.mu.Lock()
+	b := f.backend
+	f.mu.Unlock()
+	if b != nil {
+		b.mergeCookies(cookies)
+	}
+	return true
+}
 
-func (f *Fake) saveState() error {
+func (f *Fake) Restoring() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.restoring
+}
+
+func (f *Fake) SetPageSize(n int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.PageSize = int(n)
+}
+
+// SetMessagesFault configures or clears a simulated error after a number of message pages.
+func (f *Fake) SetMessagesFault(after int, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.FailMessagesAfter = after
+	f.MessagesErr = err
+}
+
+// Flush writes any pending deleted-ID state atomically to disk.
+func (f *Fake) Flush() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dirty && f.statePath != "" {
+		return f.flushStateLocked()
+	}
+	return nil
+}
+
+func (f *Fake) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed.Store(true)
+	if f.dirty && f.statePath != "" {
+		return f.flushStateLocked()
+	}
+	return nil
+}
+
+func (f *Fake) flushStateLocked() error {
 	if f.statePath == "" {
 		return nil
 	}
@@ -248,7 +412,747 @@ func (f *Fake) saveState() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(f.statePath, data, 0o600)
+	if err := os.MkdirAll(filepath.Dir(f.statePath), 0o700); err != nil {
+		return err
+	}
+	tmp := f.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, f.statePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	f.lastSave = time.Now()
+	f.dirty = false
+	return nil
+}
+
+// ----- FakeBackend --------------------------------------------------------------------------------
+
+// FakeBackend implements Backend in memory (or persisted under StateDir) for deterministic offline testing.
+type FakeBackend struct {
+	mu         sync.Mutex
+	StateDir   string
+	Phone      *Fake
+	NewPhone   func() *Fake
+	buildPhone func() (*Fake, error)
+
+	Paired          bool
+	ActiveSignIn    bool
+	Account         string
+	Cookies         map[string]string
+	PairingGone     bool
+	PairingReplaced bool
+	SignInEnded     bool
+	QRMode          bool
+
+	Emoji            string
+	QRCode           string
+	ConfirmCh        <-chan struct{}
+	ConfirmDelay     time.Duration
+	PairErr          error
+	WrongEmoji       bool
+	PairingCancelled bool
+	PairingTimeout   bool
+	NoDevicesFound   bool
+	NetworkErr       error
+	RejectSignIn     bool
+	RejectedCookies  map[string]bool
+	AccountByCookie  map[string]string
+	OpenErr          error
+	UnpairErr        error
+	RestoringFlag    bool
+}
+
+type persistedFakeBackend struct {
+	Paired          bool              `json:"paired"`
+	ActiveSignIn    bool              `json:"active_sign_in"`
+	Account         string            `json:"account,omitempty"`
+	Cookies         map[string]string `json:"cookies,omitempty"`
+	PairingGone     bool              `json:"pairing_gone,omitempty"`
+	PairingReplaced bool              `json:"pairing_replaced,omitempty"`
+	SignInEnded     bool              `json:"sign_in_ended,omitempty"`
+	QRMode          bool              `json:"qr_mode,omitempty"`
+}
+
+func (b *FakeBackend) backendStatePath() string {
+	if b.StateDir == "" {
+		return ""
+	}
+	return filepath.Join(b.StateDir, "fake-backend.json")
+}
+
+func (b *FakeBackend) loadBackendLocked() error {
+	path := b.backendStatePath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var st persistedFakeBackend
+	if err := json.Unmarshal(data, &st); err != nil {
+		return fmt.Errorf("fake backend state %s is damaged: %w", path, err)
+	}
+	b.Paired = st.Paired
+	b.ActiveSignIn = st.ActiveSignIn
+	b.Account = st.Account
+	b.Cookies = maps.Clone(st.Cookies)
+	b.PairingGone = st.PairingGone
+	b.PairingReplaced = st.PairingReplaced
+	b.SignInEnded = st.SignInEnded
+	b.QRMode = st.QRMode
+	return nil
+}
+
+func (b *FakeBackend) saveBackendLocked() error {
+	path := b.backendStatePath()
+	if path == "" {
+		return nil
+	}
+	if !b.Paired {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	st := persistedFakeBackend{
+		Paired:          b.Paired,
+		ActiveSignIn:    b.ActiveSignIn,
+		Account:         b.Account,
+		Cookies:         b.Cookies,
+		PairingGone:     b.PairingGone,
+		PairingReplaced: b.PairingReplaced,
+		SignInEnded:     b.SignInEnded,
+		QRMode:          b.QRMode,
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// FakeConfig configures a deterministic FakeBackend + Fake phone from JSON (--fake-config / MSGPRUNE_FAKE_CONFIG).
+type FakeConfig struct {
+	Emoji             string            `json:"emoji"`
+	Account           string            `json:"account"`
+	AccountByCookie   map[string]string `json:"accountByCookie"`
+	RejectedCookies   map[string]bool   `json:"rejectedCookies"`
+	RejectSignIn      bool              `json:"rejectSignIn"`
+	PairingReplaced   bool              `json:"pairingReplaced"`
+	PairingGone       bool              `json:"pairingGone"`
+	SignInEnded       bool              `json:"signInEnded"`
+	FailMessagesAfter int               `json:"failMessagesAfter"`
+	MessagesErr       string            `json:"messagesErr"`
+	RefuseDeletes     bool              `json:"refuseDeletes"`
+	IgnoreDeletes     bool              `json:"ignoreDeletes"`
+	FailAfter         int               `json:"failAfter"`
+	AlreadyGoneMsgIDs []string          `json:"alreadyGoneMsgIds"`
+	FastTimers        bool              `json:"fastTimers"`
+	MissingKeyMsgIDs  []string          `json:"missingKeyMsgIds"`
+	ZeroByteMsgIDs    []string          `json:"zeroByteMsgIds"`
+	DownloadErr       string            `json:"downloadErr"`
+	PinnedConvIDs     []string          `json:"pinnedConvIds"`
+
+	ConfirmDelayMs   int            `json:"confirmDelayMs"`
+	Restoring        bool           `json:"restoring"`
+	SilentReads      int            `json:"silentReads"`
+	SilentAfter      int            `json:"silentAfter"`
+	SlowReads        int            `json:"slowReads"`
+	ReadDelayMs      int            `json:"readDelayMs"`
+	NoNotices        bool           `json:"noNotices"`
+	StopAfter        int            `json:"stopAfter"`
+	WrongEmoji       bool           `json:"wrongEmoji"`
+	PairingCancelled bool           `json:"pairingCancelled"`
+	PairingTimeout   bool           `json:"pairingTimeout"`
+	NoDevicesFound   bool           `json:"noDevicesFound"`
+	NetworkErr       string         `json:"networkErr"`
+	Convs            []Conversation `json:"convs"`
+	Msgs             []Message      `json:"msgs"`
+}
+
+// LoadFakeConfig parses inline JSON or reads a JSON config file.
+func LoadFakeConfig(spec string) (FakeConfig, error) {
+	var cfg FakeConfig
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return cfg, nil
+	}
+	var data []byte
+	if strings.HasPrefix(trimmed, "{") {
+		data = []byte(trimmed)
+	} else {
+		var err error
+		data, err = os.ReadFile(trimmed)
+		if err != nil {
+			return cfg, fmt.Errorf("reading fake config %s: %w", spec, err)
+		}
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("parsing fake config: %w", err)
+	}
+	return cfg, nil
+}
+
+func parseFakeError(s string) error {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return nil
+	case "sign_in_ended":
+		return ErrSignInEnded
+	case "no_response":
+		return ErrNoResponse
+	case "unpaired":
+		return ErrUnpaired
+	case "pairing_replaced":
+		return ErrPairingReplaced
+	case "network":
+		return ErrNetwork
+	default:
+		return errors.New(s)
+	}
+}
+
+func loadDeletedState(f *Fake, statePath string) error {
+	f.statePath = statePath
+	if statePath == "" {
+		return nil
+	}
+	data, err := os.ReadFile(statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return fmt.Errorf("fake state %s is damaged: %w", statePath, err)
+	}
+	for _, id := range ids {
+		f.deleted[id] = true
+	}
+	return nil
+}
+
+// BuildFakePhone constructs a Fake phone configured with cfg and persisted at statePath.
+func BuildFakePhone(statePath string, cfg FakeConfig) (*Fake, error) {
+	var f *Fake
+	var err error
+	if len(cfg.Convs) > 0 || len(cfg.Msgs) > 0 {
+		f = NewFake(cfg.Convs, cfg.Msgs)
+		if err := loadDeletedState(f, statePath); err != nil {
+			return nil, err
+		}
+	} else {
+		f, err = DemoPhone(statePath)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.PinnedConvIDs == nil {
+			for i := range f.convs {
+				if f.convs[i].ID == "c6" {
+					f.convs[i].Pinned = true
+				}
+			}
+		}
+	}
+
+	if cfg.PinnedConvIDs != nil {
+		pinned := make(map[string]bool, len(cfg.PinnedConvIDs))
+		for _, id := range cfg.PinnedConvIDs {
+			pinned[id] = true
+		}
+		for i := range f.convs {
+			f.convs[i].Pinned = pinned[f.convs[i].ID]
+		}
+	}
+
+	missingKey := make(map[string]bool, len(cfg.MissingKeyMsgIDs))
+	for _, id := range cfg.MissingKeyMsgIDs {
+		missingKey[id] = true
+	}
+	zeroByte := make(map[string]bool, len(cfg.ZeroByteMsgIDs))
+	for _, id := range cfg.ZeroByteMsgIDs {
+		zeroByte[id] = true
+	}
+	if len(missingKey) > 0 || len(zeroByte) > 0 {
+		for convID, list := range f.msgs {
+			for i := range list {
+				id := list[i].ID
+				if missingKey[id] {
+					for j := range list[i].Media {
+						list[i].Media[j].Key = nil
+					}
+				}
+				if zeroByte[id] {
+					if f.FileSizes == nil {
+						f.FileSizes = map[string]int64{}
+					}
+					for j := range list[i].Media {
+						med := &list[i].Media[j]
+						med.Size = 0
+						f.FileSizes[med.ID] = 0
+						delete(f.MediaData, med.ID)
+					}
+				}
+			}
+			f.msgs[convID] = list
+		}
+	}
+
+	for _, id := range cfg.AlreadyGoneMsgIDs {
+		if id != "" {
+			f.alreadyGone[id] = true
+		}
+	}
+
+	f.FailMessagesAfter = cfg.FailMessagesAfter
+	f.MessagesErr = parseFakeError(cfg.MessagesErr)
+	if cfg.DownloadErr != "" {
+		f.DownloadErr = parseFakeError(cfg.DownloadErr)
+	}
+	f.RefuseDeletes = cfg.RefuseDeletes
+	f.IgnoreDeletes = cfg.IgnoreDeletes
+	f.FailAfter = cfg.FailAfter
+	f.SilentReads = cfg.SilentReads
+	f.SilentAfter = cfg.SilentAfter
+	f.SlowReads = cfg.SlowReads
+	if cfg.ReadDelayMs > 0 {
+		f.ReadDelay = time.Duration(cfg.ReadDelayMs) * time.Millisecond
+	}
+	f.NoNotices = cfg.NoNotices
+	f.StopAfter = cfg.StopAfter
+	f.restoring = cfg.Restoring
+	return f, nil
+}
+
+// NewFakeBackend builds a disk-backed FakeBackend (persisting fake-backend.json and fake-state.json
+// under stateDir when stateDir != "") configured from cfg.
+func NewFakeBackend(stateDir string, cfg FakeConfig) (*FakeBackend, error) {
+	b := &FakeBackend{StateDir: stateDir}
+	if err := b.loadBackendLocked(); err != nil {
+		return nil, err
+	}
+	if cfg.Emoji != "" {
+		b.Emoji = cfg.Emoji
+	}
+	if cfg.Account != "" {
+		b.Account = cfg.Account
+	}
+	if cfg.AccountByCookie != nil {
+		b.AccountByCookie = maps.Clone(cfg.AccountByCookie)
+	} else {
+		b.AccountByCookie = map[string]string{"other-account-sid": "other@example.com"}
+	}
+	if cfg.RejectedCookies != nil {
+		b.RejectedCookies = maps.Clone(cfg.RejectedCookies)
+	} else {
+		b.RejectedCookies = map[string]bool{"bad": true, "bad-mismatch": true}
+	}
+	if cfg.RejectSignIn {
+		b.RejectSignIn = true
+	}
+	if cfg.PairingReplaced {
+		b.PairingReplaced = true
+	}
+	if cfg.PairingGone {
+		b.PairingGone = true
+	}
+	if cfg.SignInEnded {
+		b.SignInEnded = true
+	}
+	if cfg.ConfirmDelayMs > 0 {
+		b.ConfirmDelay = time.Duration(cfg.ConfirmDelayMs) * time.Millisecond
+	}
+	if cfg.Restoring {
+		b.RestoringFlag = true
+	}
+	if cfg.WrongEmoji {
+		b.WrongEmoji = true
+	}
+	if cfg.PairingCancelled {
+		b.PairingCancelled = true
+	}
+	if cfg.PairingTimeout {
+		b.PairingTimeout = true
+	}
+	if cfg.NoDevicesFound {
+		b.NoDevicesFound = true
+	}
+	if cfg.NetworkErr != "" {
+		b.NetworkErr = errors.New(cfg.NetworkErr)
+	}
+	statePath := ""
+	if stateDir != "" {
+		statePath = filepath.Join(stateDir, "fake-state.json")
+	}
+	b.buildPhone = func() (*Fake, error) {
+		return BuildFakePhone(statePath, cfg)
+	}
+	return b, nil
+}
+
+func (b *FakeBackend) resolveEmailLocked(cookies map[string]string) (string, error) {
+	if b.NetworkErr != nil {
+		return "", fmt.Errorf("%w: %w", ErrNetwork, b.NetworkErr)
+	}
+	if len(cookies) == 0 || b.RejectSignIn || b.RejectedCookies[cookies["SID"]] {
+		return "", ErrSignInRejected
+	}
+	if e, ok := b.AccountByCookie[cookies["SID"]]; ok && e != "" {
+		return e, nil
+	}
+	if b.Account != "" {
+		return b.Account, nil
+	}
+	return "fake@example.com", nil
+}
+
+func (b *FakeBackend) mergeCookies(cookies map[string]string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Cookies == nil {
+		b.Cookies = map[string]string{}
+	}
+	for k, v := range cookies {
+		b.Cookies[k] = v
+	}
+	_ = b.saveBackendLocked()
+}
+
+func (b *FakeBackend) HasPairing(_ string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Paired
+}
+
+func (b *FakeBackend) HasActiveSignIn(_ string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Paired && b.ActiveSignIn && !b.SignInEnded && !b.PairingGone
+}
+
+func (b *FakeBackend) Open(ctx context.Context, _ string, _ zerolog.Logger, _ Notice) (Source, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	if b.NetworkErr != nil {
+		err := fmt.Errorf("%w: %w", ErrNetwork, b.NetworkErr)
+		b.mu.Unlock()
+		return nil, err
+	}
+	if !b.Paired {
+		b.mu.Unlock()
+		return nil, ErrNotPaired
+	}
+	if b.PairingGone {
+		b.mu.Unlock()
+		return nil, ErrUnpaired
+	}
+	if b.PairingReplaced {
+		b.mu.Unlock()
+		return nil, ErrPairingReplaced
+	}
+	if b.SignInEnded || !b.ActiveSignIn {
+		b.mu.Unlock()
+		return nil, ErrSignInEnded
+	}
+	if b.OpenErr != nil {
+		err := b.OpenErr
+		b.mu.Unlock()
+		return nil, err
+	}
+	if b.Phone == nil {
+		switch {
+		case b.buildPhone != nil:
+			phone, err := b.buildPhone()
+			if err != nil {
+				b.mu.Unlock()
+				return nil, err
+			}
+			b.Phone = phone
+		case b.NewPhone != nil:
+			b.Phone = b.NewPhone()
+		default:
+			b.Phone = NewFake(nil, nil)
+		}
+	}
+	phone := b.Phone
+	restoring := b.RestoringFlag
+	b.mu.Unlock()
+
+	phone.closed.Store(false)
+	phone.mu.Lock()
+	phone.backend = b
+	phone.restoring = restoring
+	phone.mu.Unlock()
+	return phone, nil
+}
+
+func (b *FakeBackend) PairWithGoogle(ctx context.Context, _ string, _ zerolog.Logger, cookies map[string]string, cb PairCallbacks) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	email, err := b.resolveEmailLocked(cookies)
+	if err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	noDevices := b.NoDevicesFound
+	emoji := b.Emoji
+	if emoji == "" {
+		emoji = "🥳"
+	}
+	confirmCh := b.ConfirmCh
+	confirmDelay := b.ConfirmDelay
+	wrongEmoji := b.WrongEmoji
+	cancelled := b.PairingCancelled
+	timeout := b.PairingTimeout
+	pairErr := b.PairErr
+	b.mu.Unlock()
+
+	if cb.OnAccount != nil {
+		cb.OnAccount(email)
+	}
+	if noDevices {
+		return fmt.Errorf("no phone is linked to %s in Google Messages", email)
+	}
+	if cb.OnEmoji != nil {
+		cb.OnEmoji(emoji)
+	}
+	if confirmCh != nil {
+		select {
+		case <-confirmCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	} else if confirmDelay > 0 {
+		t := time.NewTimer(confirmDelay)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+	}
+	switch {
+	case pairErr != nil:
+		return pairErr
+	case wrongEmoji:
+		return errors.New("a different emoji was tapped on the phone; run `msgprune pair` to try again")
+	case cancelled:
+		return errors.New("pairing was cancelled on the phone")
+	case timeout:
+		return errors.New("the phone wasn't confirmed in time; run `msgprune pair` to try again")
+	}
+	if cb.OnConfirmed != nil {
+		cb.OnConfirmed()
+	}
+
+	b.mu.Lock()
+	b.Paired = true
+	b.ActiveSignIn = true
+	b.SignInEnded = false
+	b.PairingGone = false
+	b.PairingReplaced = false
+	b.QRMode = false
+	b.Account = email
+	b.Cookies = maps.Clone(cookies)
+	err = b.saveBackendLocked()
+	b.mu.Unlock()
+	return err
+}
+
+func (b *FakeBackend) PairWithQR(ctx context.Context, _ string, _ zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if b.NetworkErr != nil {
+		err := fmt.Errorf("%w: %w", ErrNetwork, b.NetworkErr)
+		b.mu.Unlock()
+		return err
+	}
+	code := b.QRCode
+	if code == "" {
+		code = "https://messages.google.com/web/authentication?fake=1"
+	}
+	confirmCh := b.ConfirmCh
+	confirmDelay := b.ConfirmDelay
+	pairErr := b.PairErr
+	timeout := b.PairingTimeout
+	cancelled := b.PairingCancelled
+	b.mu.Unlock()
+
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	if showQR != nil {
+		showQR(code, 1)
+	}
+	if confirmCh != nil {
+		select {
+		case <-confirmCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	} else if confirmDelay > 0 {
+		t := time.NewTimer(confirmDelay)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+	}
+	switch {
+	case pairErr != nil:
+		return pairErr
+	case cancelled:
+		return errors.New("pairing was cancelled on the phone")
+	case timeout:
+		return errors.New("timed out waiting for the QR code to be scanned; run `msgprune pair` to try again")
+	}
+
+	b.mu.Lock()
+	b.Paired = true
+	b.ActiveSignIn = true
+	b.SignInEnded = false
+	b.PairingGone = false
+	b.PairingReplaced = false
+	b.QRMode = true
+	err := b.saveBackendLocked()
+	b.mu.Unlock()
+	return err
+}
+
+func (b *FakeBackend) CheckSignIn(ctx context.Context, _ string, _ zerolog.Logger, cookies map[string]string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.Paired {
+		return "", ErrNotPaired
+	}
+	if b.QRMode {
+		return "", errNotGoogleSignIn
+	}
+	email, err := b.resolveEmailLocked(cookies)
+	if err != nil {
+		return "", err
+	}
+	if b.Account != "" && !strings.EqualFold(email, b.Account) {
+		return email, fmt.Errorf("%w: that sign-in is for %s, but msgprune was paired using %s", ErrWrongAccount, email, b.Account)
+	}
+	return email, nil
+}
+
+func (b *FakeBackend) RefreshSignIn(ctx context.Context, _ string, _ zerolog.Logger, cookies map[string]string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	if !b.Paired {
+		b.mu.Unlock()
+		return "", ErrNotPaired
+	}
+	if b.QRMode {
+		b.mu.Unlock()
+		return "", errNotGoogleSignIn
+	}
+	email, err := b.resolveEmailLocked(cookies)
+	if err != nil {
+		b.mu.Unlock()
+		return "", err
+	}
+	if b.Account != "" && !strings.EqualFold(email, b.Account) {
+		b.mu.Unlock()
+		return email, fmt.Errorf("%w: that sign-in is for %s, but msgprune was paired using %s", ErrWrongAccount, email, b.Account)
+	}
+	b.SignInEnded = false
+	b.ActiveSignIn = true
+	b.Cookies = maps.Clone(cookies)
+	phone := b.Phone
+	saveErr := b.saveBackendLocked()
+	b.mu.Unlock()
+	if saveErr != nil {
+		return "", saveErr
+	}
+	if phone != nil {
+		phone.mu.Lock()
+		if errors.Is(phone.MessagesErr, ErrSignInEnded) || (phone.MessagesErr == nil && phone.FailMessagesAfter > 0) {
+			phone.FailMessagesAfter = 0
+			phone.MessagesErr = nil
+		}
+		phone.mu.Unlock()
+	}
+	return email, nil
+}
+
+func (b *FakeBackend) StoreSignIn(_ string, cookies map[string]string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.Paired {
+		return ErrNotPaired
+	}
+	if b.QRMode {
+		return nil
+	}
+	if b.Cookies == nil {
+		b.Cookies = map[string]string{}
+	}
+	for k, v := range cookies {
+		b.Cookies[k] = v
+	}
+	return b.saveBackendLocked()
+}
+
+func (b *FakeBackend) Unpair(ctx context.Context, sessionPath string, _ zerolog.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.StateDir != "" && sessionPath != "" {
+		_ = removeSessionFiles(sessionPath)
+	}
+	if !b.Paired {
+		_ = b.saveBackendLocked()
+		return ErrNotPaired
+	}
+	b.Paired = false
+	b.ActiveSignIn = false
+	b.SignInEnded = false
+	b.PairingGone = false
+	b.PairingReplaced = false
+	b.QRMode = false
+	b.Account = ""
+	b.Cookies = nil
+	if err := b.saveBackendLocked(); err != nil && b.UnpairErr == nil {
+		return err
+	}
+	return b.UnpairErr
 }
 
 // ----- the demo phone -----------------------------------------------------------------------------
@@ -280,6 +1184,7 @@ func DemoPhone(statePath string) (*Fake, error) {
 
 	var convs []Conversation
 	var msgs []Message
+	fileSizes := map[string]int64{}
 	n := 0
 	for i, t := range threads {
 		conv := Conversation{ID: fmt.Sprintf("c%d", i+1), Name: joinNames(t.people), IsGroup: len(t.people) > 1,
@@ -321,14 +1226,18 @@ func DemoPhone(statePath string) (*Fake, error) {
 			if len(msg.Media) > 0 && !msg.Outgoing && rng.Float64() < 0.03 {
 				msg.OnPhone = false // never downloaded / expired
 			}
-			if len(msg.Media) > 0 && end.Sub(when) > 30*24*time.Hour {
-				// Like the real thing: Google only reports sizes for recent attachments.
-				msg.Media[0].Size = 0
+			if len(msg.Media) > 0 {
+				fileSizes[msg.Media[0].ID] = msg.Media[0].Size
+				if end.Sub(when) > 30*24*time.Hour {
+					// Like the real thing: Google only reports sizes for recent attachments.
+					msg.Media[0].Size = 0
+				}
 			}
 			msgs = append(msgs, msg)
 		}
 	}
 	f := NewFake(convs, msgs)
+	f.FileSizes = fileSizes
 	f.PageSize = 100
 	f.statePath = statePath
 	if statePath != "" {
@@ -387,7 +1296,7 @@ func demoMedia(rng *rand.Rand, n int, mime string, rcs bool) Media {
 		}
 	}
 	return Media{ID: fmt.Sprintf("media%d", n), Name: fmt.Sprintf("file%d.%s", n, ext), MimeType: mime,
-		Size: int64(size), Key: []byte{1}, Width: w, Height: h}
+		Size: max(int64(size), 1), Key: []byte{1}, Width: w, Height: h}
 }
 
 func joinNames(people []string) string {

@@ -2,8 +2,11 @@ package scan
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -242,9 +245,8 @@ func TestUnfinishedScanCarriesOnWithItsConversationList(t *testing.T) {
 	sameAsFreshScan(t, f, inv)
 }
 
-// An unfinished scan is saved before sizes are estimated; loading it must fill them in, or
-// previews would count only the few attachments Google reported a size for.
-func TestLoadEstimatesSizesOfAnUnfinishedScan(t *testing.T) {
+// Unknown attachment sizes stay 0 on load rather than being filled with fabricated estimates.
+func TestLoadKeepsUnknownSizesZero(t *testing.T) {
 	inv := New()
 	inv.Unfinished = true
 	c := &Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}
@@ -264,10 +266,257 @@ func TestLoadEstimatesSizesOfAnUnfinishedScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := got.Convs["c"].Items
-	if x := items[6].Media[0]; !x.Estimated || x.Size != 13_000_000 {
-		t.Fatalf("unsized video: want this phone's typical 13 MB, marked as an estimate; got %+v", x)
+	if x := items[6].Media[0]; x.Size != 0 {
+		t.Fatalf("unsized video should remain 0, got %+v", x)
 	}
-	if x := items[0].Media[0]; x.Estimated || x.Size != 10_000_000 {
+	if x := items[0].Media[0]; x.Size != 10_000_000 {
 		t.Fatalf("a reported size changed: %+v", x)
 	}
+}
+
+func TestReadNewerEqualTimestampTieBreak(t *testing.T) {
+	ts := time.Date(2025, 4, 1, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c", Name: "C"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c", Time: ts.Add(-time.Minute), HasText: true, OnPhone: true},
+		{ID: "m2", ConversationID: "c", Time: ts, OnPhone: true,
+			Media: []gm.Media{{ID: "p2", MimeType: "image/jpeg", Size: 1000}}},
+		{ID: "m3", ConversationID: "c", Time: ts, OnPhone: true,
+			Media: []gm.Media{{ID: "p3", MimeType: "image/jpeg", Size: 2000}}},
+	}
+	f := gm.NewFake(convs, msgs)
+	inv := New()
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if inv.Convs["c"].Messages != 3 || len(inv.Convs["c"].Items) != 2 {
+		t.Fatalf("initial scan: %+v", inv.Convs["c"])
+	}
+
+	// Add a new message at the exact same timestamp ts, and force a conversation LastTime change
+	// (or plan update) by also testing when LastTime differs vs when it's scanned via update.
+	f.Add(gm.Message{ID: "m4", ConversationID: "c", Time: ts, OnPhone: true,
+		Media: []gm.Media{{ID: "p4", MimeType: "video/mp4", Size: 5000}}})
+	// Simulate conversation LastTime bumped (e.g. a phone clock/last_time bump or earlier newest)
+	inv.Convs["c"].LastTime = ts.Add(-time.Second)
+
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if inv.Convs["c"].Messages != 4 || len(inv.Convs["c"].Items) != 3 {
+		t.Fatalf("after equal-ts add: messages=%d items=%d", inv.Convs["c"].Messages, len(inv.Convs["c"].Items))
+	}
+	seen := map[string]int{}
+	for _, it := range inv.Convs["c"].Items {
+		seen[it.ID]++
+	}
+	if seen["m2"] != 1 || seen["m3"] != 1 || seen["m4"] != 1 {
+		t.Fatalf("unexpected item counts: %v", seen)
+	}
+}
+
+func TestReadNewerDeletedNewestAndAllDeleted(t *testing.T) {
+	t0 := time.Date(2025, 5, 1, 10, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c", Name: "C"}}
+	m1 := gm.Message{ID: "m1", ConversationID: "c", Time: t0, OnPhone: true,
+		Media: []gm.Media{{ID: "p1", MimeType: "image/jpeg", Size: 100}}}
+	m2 := gm.Message{ID: "m2", ConversationID: "c", Time: t0.Add(2 * time.Minute), OnPhone: true,
+		Media: []gm.Media{{ID: "p2", MimeType: "image/jpeg", Size: 200}}}
+	m3 := gm.Message{ID: "m3", ConversationID: "c", Time: t0.Add(4 * time.Minute), OnPhone: true,
+		Media: []gm.Media{{ID: "p3", MimeType: "video/mp4", Size: 300}}}
+	f := gm.NewFake(convs, []gm.Message{m1, m2, m3})
+	inv := New()
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete the newest message (m3) without adding anything newer (len(fresh) == 0).
+	if err := f.DeleteMessage(context.Background(), m3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rec := inv.Convs["c"]
+	if rec.Messages != 2 || len(rec.Items) != 2 || !rec.Newest.Equal(m2.Time) {
+		t.Fatalf("after deleting newest: msgs=%d items=%d newest=%v", rec.Messages, len(rec.Items), rec.Newest)
+	}
+
+	// Now a message arrives between old Newest (t0+4m) and current Newest (t0+2m): it must be picked up.
+	m25 := gm.Message{ID: "m25", ConversationID: "c", Time: t0.Add(3 * time.Minute), OnPhone: true,
+		Media: []gm.Media{{ID: "p25", MimeType: "image/jpeg", Size: 250}}}
+	f.Add(m25)
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rec = inv.Convs["c"]
+	if rec.Messages != 3 || len(rec.Items) != 3 || rec.Items[0].ID != "m25" {
+		t.Fatalf("after adding between old and new newest: msgs=%d items=%+v", rec.Messages, rec.Items)
+	}
+
+	// Delete all remaining messages (!seenAny): inventory should clear Items, Messages, and Newest.
+	for _, m := range []gm.Message{m1, m2, m25} {
+		if err := f.DeleteMessage(context.Background(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rec = inv.Convs["c"]
+	if rec.Messages != 0 || len(rec.Items) != 0 || !rec.Newest.IsZero() || len(rec.NewestIDs) != 0 {
+		t.Fatalf("after deleting all: msgs=%d items=%d newest=%v ids=%v", rec.Messages, len(rec.Items), rec.Newest, rec.NewestIDs)
+	}
+}
+
+func TestLoadBacksUpCorruptInventory(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"malformed", "{not json"},
+		{"empty_object", "{}"},
+		{"null", "null"},
+		{"wrong_version", `{"version":99,"conversations":{}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "inventory.json")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			inv, loadErr := Load(path)
+			if !errors.Is(loadErr, ErrCorruptInventory) || inv != nil {
+				t.Fatalf("Load = (%v, %v); want ErrCorruptInventory", inv, loadErr)
+			}
+			if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("original corrupt file still at %s", path)
+			}
+			backups, _ := filepath.Glob(path + ".corrupt-*")
+			if len(backups) != 1 {
+				t.Fatalf("want 1 backup file, got %v", backups)
+			}
+			gotBytes, err := os.ReadFile(backups[0])
+			if err != nil || string(gotBytes) != tc.body {
+				t.Fatalf("backup contents = %q (%v); want %q", gotBytes, err, tc.body)
+			}
+			if !strings.Contains(loadErr.Error(), filepath.Base(backups[0])) {
+				t.Fatalf("error %v didn't mention backup %s", loadErr, backups[0])
+			}
+			// Loading again with the file moved aside starts clean.
+			clean, err := Load(path)
+			if err != nil || clean == nil || !clean.Empty() {
+				t.Fatalf("subsequent Load = (%v, %v)", clean, err)
+			}
+		})
+	}
+}
+
+func TestInterruptedEqualTimestampResumeDoesNotDoubleCount(t *testing.T) {
+	t0 := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c", Name: "C"}}
+	var msgs []gm.Message
+	for i := 4; i >= 1; i-- {
+		msgs = append(msgs, gm.Message{
+			ID:             fmt.Sprintf("m%d", i),
+			ConversationID: "c",
+			Time:           t0,
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: fmt.Sprintf("p%d", i), MimeType: "image/jpeg", Size: int64(i * 100)}},
+		})
+	}
+	f := gm.NewFake(convs, msgs)
+	f.PageSize = 2
+	f.StopAfter = 1
+
+	inv := New()
+	if _, err := Run(context.Background(), f, inv, Options{Workers: 1}); err == nil {
+		t.Fatal("want first scan to stop after 1 page")
+	}
+	rec := inv.Convs["c"]
+	if rec == nil || rec.Complete || rec.Resume == "" || rec.Messages != 2 || len(rec.Items) != 2 {
+		t.Fatalf("unexpected partial record: %+v", rec)
+	}
+
+	// Add a 5th newer message and expire ListedAt so conv.LastTime updates on resume.
+	f.Add(gm.Message{
+		ID:             "m5",
+		ConversationID: "c",
+		Time:           t0.Add(time.Minute),
+		OnPhone:        true,
+		Media:          []gm.Media{{ID: "p5", MimeType: "video/mp4", Size: 500}},
+	})
+	f.StopAfter = 0
+	inv.ListedAt = time.Now().Add(-2 * listLifetime)
+
+	if _, err := Run(context.Background(), f, inv, Options{Workers: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rec = inv.Convs["c"]
+	if rec.Messages != 5 || len(rec.Items) != 5 {
+		t.Fatalf("got Messages=%d Items=%d, want 5/5", rec.Messages, len(rec.Items))
+	}
+	sameAsFreshScan(t, f, inv)
+}
+
+func TestReadNewerEmptyNewestIDsKeepsEqualTimestampSiblings(t *testing.T) {
+	t0 := time.Date(2025, 6, 2, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c", Name: "C"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c", Time: t0, OnPhone: true,
+			Media: []gm.Media{{ID: "p1", MimeType: "image/jpeg", Size: 100}}},
+		{ID: "m2", ConversationID: "c", Time: t0, OnPhone: true,
+			Media: []gm.Media{{ID: "p2", MimeType: "image/jpeg", Size: 200}}},
+	}
+	f := gm.NewFake(convs, msgs)
+	inv := New()
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-M1 inventory lacking newest_ids.
+	inv.Convs["c"].NewestIDs = nil
+
+	f.Add(gm.Message{
+		ID:             "m3",
+		ConversationID: "c",
+		Time:           t0.Add(time.Minute),
+		OnPhone:        true,
+		Media:          []gm.Media{{ID: "p3", MimeType: "video/mp4", Size: 300}},
+	})
+	if _, err := Run(context.Background(), f, inv, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rec := inv.Convs["c"]
+	if rec.Messages != 3 || len(rec.Items) != 3 {
+		t.Fatalf("got Messages=%d Items=%d, want 3/3", rec.Messages, len(rec.Items))
+	}
+	sameAsFreshScan(t, f, inv)
+
+	// Also verify text-only sibling at rec.Newest with empty NewestIDs is not double-counted.
+	f2 := gm.NewFake(convs, []gm.Message{
+		{ID: "t1", ConversationID: "c", Time: t0, HasText: true, OnPhone: true},
+		{ID: "m2", ConversationID: "c", Time: t0, OnPhone: true,
+			Media: []gm.Media{{ID: "p2", MimeType: "image/jpeg", Size: 200}}},
+	})
+	inv2 := New()
+	if _, err := Run(context.Background(), f2, inv2, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	inv2.Convs["c"].NewestIDs = nil
+	f2.Add(gm.Message{
+		ID:             "m3",
+		ConversationID: "c",
+		Time:           t0.Add(time.Minute),
+		OnPhone:        true,
+		Media:          []gm.Media{{ID: "p3", MimeType: "video/mp4", Size: 300}},
+	})
+	if _, err := Run(context.Background(), f2, inv2, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := inv2.Convs["c"]
+	if rec2.Messages != 3 || len(rec2.Items) != 2 {
+		t.Fatalf("with text sibling: got Messages=%d Items=%d, want 3/2", rec2.Messages, len(rec2.Items))
+	}
+	sameAsFreshScan(t, f2, inv2)
 }

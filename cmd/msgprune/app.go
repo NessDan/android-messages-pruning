@@ -50,6 +50,9 @@ func cmdApp(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
 	log, closeLog := c.logger()
 	defer closeLog()
 	a, err := newApp(ctx, &c, log)
@@ -115,11 +118,12 @@ type app struct {
 	ext      *extensionInfo
 	keepMu   sync.Mutex // one fresh sign-in is checked at a time
 
-	mu      sync.Mutex
-	job     *job        // the current or last job
-	signIn  *signInWait // a run waiting for a fresh copy of the sign-in
-	notices []appNotice
-	cache   struct {
+	mu        sync.Mutex
+	job       *job        // the current or last job
+	unpairing bool        // true while POST /api/unpair is tearing down the pairing
+	signIn    *signInWait // a run waiting for a fresh copy of the sign-in
+	notices   []appNotice
+	cache     struct {
 		mod time.Time
 		inv *scan.Inventory
 	}
@@ -141,9 +145,15 @@ type job struct {
 	cancel  context.CancelFunc
 }
 
+type signInAttempt struct {
+	cookies map[string]string
+	done    chan error
+}
+
 type signInWait struct {
 	MidRun bool `json:"midRun"`
-	reply  chan map[string]string
+	reply  chan signInAttempt
+	done   chan struct{}
 }
 
 type appNotice struct {
@@ -161,7 +171,7 @@ func newApp(ctx context.Context, c *common, log zerolog.Logger) (*app, error) {
 	if !c.demo { // the demo phone has no sign-in
 		a.ext = setUpExtension(filepath.Join(c.dir(), "extension"), log)
 	}
-	c.getSignIn = a.waitForSignIn
+	c.getSignIn = a.waitForValidatedSignIn
 	c.notify = a.addNotice
 	return a, nil
 }
@@ -174,6 +184,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/report", a.handleReport)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
 	mux.HandleFunc("POST /api/signin", a.handleSignIn)
+	mux.HandleFunc("POST /api/unpair", a.handleUnpair)
 	mux.HandleFunc("POST /api/extension/show", a.handleShowExtension)
 	mux.HandleFunc("POST /api/extension/prove", a.handleProve)
 	mux.HandleFunc("POST /api/scan", a.handleScan)
@@ -244,9 +255,29 @@ func (a *app) addNotice(msg string) {
 	}
 }
 
+func (a *app) addNoticeOnce(msg string) {
+	a.mu.Lock()
+	for _, n := range a.notices {
+		if n.Msg == msg {
+			a.mu.Unlock()
+			return
+		}
+	}
+	a.notices = append(a.notices, appNotice{At: time.Now(), Msg: msg})
+	if len(a.notices) > 6 {
+		a.notices = a.notices[len(a.notices)-6:]
+	}
+	a.mu.Unlock()
+	notice(msg)
+}
+
 // waitForSignIn is how a run gets a fresh copy of the sign-in in the app: the page asks for one.
 func (a *app) waitForSignIn(ctx context.Context, midRun bool) (map[string]string, error) {
-	w := &signInWait{MidRun: midRun, reply: make(chan map[string]string, 1)}
+	return a.waitForValidatedSignIn(ctx, midRun, nil)
+}
+
+func (a *app) waitForValidatedSignIn(ctx context.Context, midRun bool, validate func(map[string]string) error) (map[string]string, error) {
+	w := &signInWait{MidRun: midRun, reply: make(chan signInAttempt), done: make(chan struct{})}
 	a.mu.Lock()
 	a.signIn = w
 	a.mu.Unlock()
@@ -256,13 +287,38 @@ func (a *app) waitForSignIn(ctx context.Context, midRun bool) (map[string]string
 			a.signIn = nil
 		}
 		a.mu.Unlock()
+		close(w.done)
 	}()
 	fmt.Fprintln(os.Stderr, "\a\nGoogle ended msgprune's sign-in. The app's page is asking for a fresh copy.")
-	select {
-	case cookies := <-w.reply:
-		return cookies, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		select {
+		case attempt := <-w.reply:
+			if validate == nil {
+				a.mu.Lock()
+				if a.signIn == w {
+					a.signIn = nil
+				}
+				a.mu.Unlock()
+				attempt.done <- nil
+				return attempt.cookies, nil
+			}
+			err := validate(attempt.cookies)
+			if err == nil {
+				a.mu.Lock()
+				if a.signIn == w {
+					a.signIn = nil
+				}
+				a.mu.Unlock()
+				attempt.done <- nil
+				return attempt.cookies, nil
+			}
+			attempt.done <- errors.New(friendly(err))
+			if !isRetryableSignInErr(err) {
+				return nil, err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -285,6 +341,10 @@ func (a *app) inventory() (*scan.Inventory, error) {
 	a.mu.Unlock()
 	inv, err := scan.Load(path)
 	if err != nil {
+		if errors.Is(err, scan.ErrCorruptInventory) {
+			a.addNoticeOnce("The saved scan file (inventory.json) was unreadable and has been backed up; scan again.")
+			a.log.Warn().Err(err).Msg("Corrupt inventory backed up")
+		}
 		return nil, err
 	}
 	a.mu.Lock()
@@ -295,12 +355,14 @@ func (a *app) inventory() (*scan.Inventory, error) {
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	connection := "none"
+	b := a.c.gmBackend()
+	session := a.c.path("session.json")
 	switch {
 	case a.c.demo:
 		connection = "demo"
-	case fileExists(a.c.path("session.json")):
+	case b.HasActiveSignIn(session):
 		connection = "paired"
-	case gm.HasPairing(a.c.path("session.json")):
+	case b.HasPairing(session):
 		connection = "signin-ended"
 	}
 	st := map[string]any{"version": version, "connection": connection, "dataDir": ui.Home(a.c.dir()),
@@ -324,11 +386,6 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, st)
 }
 
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 // ----- jobs ---------------------------------------------------------------------------------------
 
 var errBusy = errors.New("msgprune is busy with something else: wait for it, or stop it first")
@@ -337,7 +394,7 @@ var errBusy = errors.New("msgprune is busy with something else: wait for it, or 
 func (a *app) start(kind string, run func(ctx context.Context, j *job) (any, error)) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.job != nil && a.job.Running {
+	if a.unpairing || (a.job != nil && a.job.Running) {
 		return errBusy
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
@@ -392,6 +449,10 @@ func friendly(err error) string {
 	case errors.Is(err, gm.ErrSignInNotRecognised):
 		return "Google didn't recognise that sign-in. It may have expired, or this browser isn't signed in to Google " +
 			"for Messages: open the sign-in page in step 1, pick the account your phone uses, and try again."
+	case errors.Is(err, gm.ErrWrongAccount):
+		return err.Error()
+	case errors.Is(err, gm.ErrNetwork):
+		return "Couldn't reach Google Messages. Check that this computer is online and try again."
 	case errors.Is(err, gm.ErrPairingReplaced):
 		return "Your phone stopped using msgprune's connection, most likely because Messages for Web was paired in a " +
 			"browser since (the phone keeps one web connection at a time). Use \"Connect again\" in step 1."
@@ -465,12 +526,13 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	b := a.c.gmBackend()
 	session := a.c.path("session.json")
 	err = a.start("pair", func(ctx context.Context, j *job) (any, error) {
-		if gm.HasPairing(session) && !req.Again {
+		if b.HasPairing(session) && !req.Again {
 			// Already paired: a fresh sign-in is enough, if the phone still knows the pairing.
 			a.update(func() { j.Line = "Checking the sign-in…" })
-			email, err := gm.RefreshSignIn(ctx, session, a.log, cookies)
+			email, err := b.RefreshSignIn(ctx, session, a.log, cookies)
 			if err == nil {
 				a.c.signIn.put(cookies)
 				a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Checking the connection…" })
@@ -482,23 +544,24 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 				if !errors.Is(err, gm.ErrUnpaired) && !errors.Is(err, gm.ErrPairingReplaced) {
 					return nil, err
 				}
-			} else if !strings.Contains(err.Error(), "paired using") {
+			} else {
 				return nil, err
 			}
 			a.update(func() { j.Line = "Your phone no longer has msgprune's connection, so let's pair again." })
 		}
 		var account string
-		err := gm.PairWithGoogle(ctx, session, a.log, cookies,
-			func(email string) {
+		err := b.PairWithGoogle(ctx, session, a.log, cookies, gm.PairCallbacks{
+			OnAccount: func(email string) {
 				account = email
 				a.update(func() { j.Email, j.Line = email, "Signed in as "+email+". Looking for your phone…" })
 			},
-			func(emoji string) {
+			OnEmoji: func(emoji string) {
 				a.update(func() { j.Emoji, j.Line = emoji, "On your phone, tap this emoji in Google Messages." })
 			},
-			func() {
+			OnConfirmed: func() {
 				a.update(func() { j.Emoji, j.Line = "", "Your phone confirmed. Finishing up…" })
-			})
+			},
+		})
 		if err == nil {
 			a.c.signIn.put(cookies)
 		}
@@ -526,22 +589,52 @@ func (a *app) handleSignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Lock()
 	wait := a.signIn
-	a.signIn = nil
+	unpairing := a.unpairing
 	a.mu.Unlock()
 	if wait != nil {
-		wait.reply <- cookies
-		writeJSON(w, map[string]any{"ok": true, "used": "run"})
-		return
+		attempt := signInAttempt{cookies: cookies, done: make(chan error, 1)}
+		select {
+		case wait.reply <- attempt:
+		case <-wait.done:
+			jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
+			return
+		case <-r.Context().Done():
+			return
+		case <-a.ctx.Done():
+			jsonError(w, http.StatusConflict, "msgprune is stopping.")
+			return
+		}
+		select {
+		case err := <-attempt.done:
+			if err != nil {
+				jsonError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "used": "run"})
+			return
+		case <-wait.done:
+			jsonError(w, http.StatusConflict, "The run stopped waiting for a sign-in.")
+			return
+		case <-r.Context().Done():
+			return
+		case <-a.ctx.Done():
+			jsonError(w, http.StatusConflict, "msgprune is stopping.")
+			return
+		}
 	}
 	if req.Sealed == nil {
 		jsonError(w, http.StatusConflict, "Nothing is waiting for a sign-in right now.")
+		return
+	}
+	if unpairing {
+		jsonError(w, http.StatusConflict, errBusy.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	used, err := a.keepSignIn(ctx, cookies)
 	switch {
-	case errors.Is(err, gm.ErrNotPaired):
+	case errors.Is(err, gm.ErrNotPaired), errors.Is(err, errBusy):
 		jsonError(w, http.StatusConflict, friendly(err))
 	case err != nil:
 		jsonError(w, http.StatusBadRequest, friendly(err))
@@ -559,27 +652,75 @@ func (a *app) keepSignIn(ctx context.Context, cookies map[string]string) (used s
 	}
 	a.keepMu.Lock()
 	defer a.keepMu.Unlock()
+	a.mu.Lock()
+	unpairing := a.unpairing
+	a.mu.Unlock()
+	if unpairing {
+		return "", errBusy
+	}
 	if maps.Equal(a.c.signIn.latest(), cookies) {
 		return "same", nil
 	}
+	b := a.c.gmBackend()
 	session := a.c.path("session.json")
-	if _, err := gm.CheckSignIn(ctx, session, a.log, cookies); err != nil {
+	if _, err := b.CheckSignIn(ctx, session, a.log, cookies); err != nil {
 		return "", err
+	}
+	// No connection is open or an unpair started while CheckSignIn ran: guard with a.mu.
+	a.mu.Lock()
+	defer a.mu.Unlock() // no job or unpair starts while this saves
+	if a.unpairing {
+		return "", errBusy
 	}
 	if a.c.signIn.put(cookies) {
 		return "live", nil // the open connection has it, and saved it
 	}
-	// No connection is open. If nothing is running either, save it for whatever runs next; a run
-	// that's between connections takes it from the keeper as it opens the next one.
-	a.mu.Lock()
-	defer a.mu.Unlock() // no job starts while this saves
 	if a.job != nil && a.job.Running {
 		return "next", nil
 	}
-	if err := gm.StoreSignIn(session, cookies); err != nil {
+	if err := b.StoreSignIn(session, cookies); err != nil {
 		return "", err
 	}
 	return "saved", nil
+}
+
+func (a *app) handleUnpair(w http.ResponseWriter, r *http.Request) {
+	if a.c.demo {
+		jsonError(w, http.StatusBadRequest, "Demo mode has nothing to unpair.")
+		return
+	}
+	a.mu.Lock()
+	if a.unpairing || (a.job != nil && a.job.Running) {
+		a.mu.Unlock()
+		jsonError(w, http.StatusConflict, errBusy.Error())
+		return
+	}
+	a.unpairing = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.unpairing = false
+		a.mu.Unlock()
+	}()
+
+	a.keepMu.Lock()
+	defer a.keepMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	err := a.c.gmBackend().Unpair(ctx, a.c.path("session.json"), a.log)
+	a.c.signIn.clear()
+	a.mu.Lock()
+	if a.job != nil && a.job.Kind == "pair" && !a.job.Running {
+		a.job = nil
+	}
+	a.mu.Unlock()
+	if err == nil || errors.Is(err, gm.ErrNotPaired) {
+		writeJSON(w, map[string]any{"ok": true})
+		return
+	}
+	a.addNotice("Forgot the pairing on this computer, but couldn't tell the phone; remove it in Messages > Device pairing.")
+	writeJSON(w, map[string]any{"ok": true, "warning": err.Error()})
 }
 
 // ----- scan ---------------------------------------------------------------------------------------
@@ -641,6 +782,7 @@ type convRow struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Group  bool   `json:"group"`
+	Pinned bool   `json:"pinned,omitempty"`
 	Photos int    `json:"photos"`
 	Videos int    `json:"videos"`
 	Other  int    `json:"other"`
@@ -672,7 +814,7 @@ type summary struct {
 	Convs         []convRow `json:"convs,omitempty"`
 }
 
-// summarize sums up an inventory; top > 0 adds the breakdowns, with that many conversations.
+// summarize sums up an inventory; top != 0 adds the breakdowns (top > 0 caps conversations, top < 0 keeps all).
 func summarize(inv *scan.Inventory, top int) summary {
 	s := summary{When: inv.UpdatedAt, Complete: inv.Complete(), Conversations: len(inv.Convs)}
 	kinds := map[string]int{}
@@ -680,7 +822,7 @@ func summarize(inv *scan.Inventory, top int) summary {
 	var convs []convRow
 	for _, c := range inv.Convs {
 		s.Messages += c.Messages
-		cr := convRow{ID: c.ID, Name: c.Name, Group: c.IsGroup}
+		cr := convRow{ID: c.ID, Name: c.Name, Group: c.IsGroup, Pinned: c.Pinned}
 		for _, m := range c.Items {
 			if !m.OnPhone {
 				continue
@@ -695,7 +837,7 @@ func summarize(inv *scan.Inventory, top int) summary {
 			s.Deletable.Count++
 			cr.add(m.Category())
 		}
-		if top > 0 && cr.Count > 0 {
+		if top != 0 && cr.Count > 0 {
 			convs = append(convs, cr)
 		}
 	}
@@ -717,7 +859,11 @@ func summarize(inv *scan.Inventory, top int) summary {
 		}
 		return convs[i].Name < convs[j].Name
 	})
-	s.Convs = convs[:min(top, len(convs))]
+	if top > 0 {
+		s.Convs = convs[:min(top, len(convs))]
+	} else {
+		s.Convs = convs
+	}
 	return s
 }
 
@@ -731,57 +877,141 @@ func (a *app) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{})
 		return
 	}
-	writeJSON(w, summarize(inv, 30))
+	writeJSON(w, summarize(inv, -1))
 }
 
 // ----- clean up -----------------------------------------------------------------------------------
 
 type filterReq struct {
-	Kinds     []string `json:"kinds"`
-	OlderThan string   `json:"olderThan"` // "", or like 3mo, 1y
-	Skip      []string `json:"skip"`      // conversation IDs
+	Kinds      []string `json:"kinds"`
+	OlderThan  string   `json:"olderThan"` // "", 30d, 3mo, 1y, "custom", or YYYY-MM-DD
+	Before     string   `json:"before"`    // custom cutoff when olderThan is "custom" or ""
+	ConvMode   string   `json:"convMode"`  // "", "skip", "only"
+	Only       []string `json:"only"`      // conversation IDs
+	Skip       []string `json:"skip"`      // conversation IDs
+	Limit      int      `json:"limit"`
+	SaveTo     string   `json:"saveTo"`
+	SkipPinned bool     `json:"skipPinned"`
+	GroupMode  string   `json:"groupMode"` // "", "all", "skip", "only"
+	Direction  string   `json:"direction"` // "", "all", "sent", "received"
+	Protocol   string   `json:"protocol"`  // "", "all", "rcs", "mms"
 }
 
-func (q filterReq) filters() (prune.Filters, error) {
+func normalizeSaveTo(raw string) (string, error) {
+	saveTo := strings.TrimSpace(raw)
+	if saveTo == "~" || strings.HasPrefix(saveTo, "~/") || strings.HasPrefix(saveTo, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			if saveTo == "~" {
+				saveTo = home
+			} else {
+				saveTo = filepath.Join(home, saveTo[2:])
+			}
+		}
+	}
+	if saveTo != "" {
+		if st, err := os.Stat(saveTo); err == nil && !st.IsDir() {
+			return "", fmt.Errorf("%s is a file, not a folder", ui.Home(saveTo))
+		}
+	}
+	return saveTo, nil
+}
+
+func (q filterReq) filters() (prune.Filters, string, error) {
 	f := prune.Filters{Types: map[string]bool{}}
 	for _, k := range q.Kinds {
 		switch k {
 		case "image", "video", "audio", "other":
 			f.Types[k] = true
 		default:
-			return f, fmt.Errorf("unknown kind %q", k)
+			return f, "", fmt.Errorf("unknown kind %q", k)
 		}
 	}
 	if len(f.Types) == 0 {
-		return f, errors.New("Pick at least one kind of attachment.")
+		return f, "", errors.New("Pick at least one kind of attachment.")
 	}
-	if q.OlderThan != "" {
+	if q.Limit < 0 {
+		return f, "", errors.New("Limit must be 0 or greater.")
+	}
+	switch strings.ToLower(strings.TrimSpace(q.ConvMode)) {
+	case "", "skip", "only":
+	default:
+		return f, "", fmt.Errorf("unknown conversation mode %q (want skip or only)", q.ConvMode)
+	}
+	cutoff := strings.TrimSpace(q.OlderThan)
+	switch {
+	case cutoff == "custom":
+		custom := strings.TrimSpace(q.Before)
+		if custom == "" {
+			return f, "", errors.New("Enter a custom date or age (for example 2024-01-31 or 90d).")
+		}
 		var err error
-		if f.Before, err = ui.ParseCutoff(q.OlderThan, time.Now()); err != nil {
-			return f, err
+		if f.Before, err = ui.ParseCutoff(custom, time.Now()); err != nil {
+			return f, "", err
+		}
+	case cutoff != "":
+		var err error
+		if f.Before, err = ui.ParseCutoff(cutoff, time.Now()); err != nil {
+			return f, "", err
+		}
+	case strings.TrimSpace(q.Before) != "":
+		var err error
+		if f.Before, err = ui.ParseCutoff(strings.TrimSpace(q.Before), time.Now()); err != nil {
+			return f, "", err
+		}
+	}
+	if len(q.Only) > 0 {
+		f.OnlyIDs = map[string]bool{}
+		for _, id := range q.Only {
+			if id = strings.TrimSpace(id); id != "" {
+				f.OnlyIDs[id] = true
+			}
 		}
 	}
 	if len(q.Skip) > 0 {
 		f.SkipIDs = map[string]bool{}
 		for _, id := range q.Skip {
-			f.SkipIDs[id] = true
+			if id = strings.TrimSpace(id); id != "" {
+				f.SkipIDs[id] = true
+			}
 		}
 	}
-	return f, nil
+	f.Limit = q.Limit
+	f.SkipPinned = q.SkipPinned
+	f.GroupMode = q.GroupMode
+	f.Direction = q.Direction
+	f.Protocol = q.Protocol
+	if err := f.Validate(); err != nil {
+		return f, "", err
+	}
+	saveTo, err := normalizeSaveTo(q.SaveTo)
+	if err != nil {
+		return f, "", err
+	}
+	return f, saveTo, nil
+}
+
+type backupPreview struct {
+	SaveTo       string `json:"saveTo"`
+	Downloadable int    `json:"downloadable"`
+	MissingKey   int    `json:"missingKey"`
+	KnownBytes   int64  `json:"knownBytes"`
+	Warning      string `json:"warning,omitempty"`
 }
 
 type previewSummary struct {
 	tally
-	Kinds  string    `json:"kinds"` // like "408 videos, 12 photos"
-	First  time.Time `json:"first,omitzero"`
-	Last   time.Time `json:"last,omitzero"`
-	ByKind []kindRow `json:"byKind"`
-	Convs  []convRow `json:"convs"`
-	Rules  string    `json:"rules"`
+	Kinds  string         `json:"kinds"` // like "408 videos, 12 photos"
+	First  time.Time      `json:"first,omitzero"`
+	Last   time.Time      `json:"last,omitzero"`
+	ByKind []kindRow      `json:"byKind"`
+	Convs  []convRow      `json:"convs"`
+	Rules  string         `json:"rules"`
+	Limit  int            `json:"limit,omitempty"`
+	Backup *backupPreview `json:"backup,omitempty"`
 }
 
-func preview(cands []prune.Candidate, f prune.Filters) previewSummary {
-	p := previewSummary{Rules: prune.DescribeRules(f), Kinds: prune.Kinds(cands), ByKind: []kindRow{}, Convs: []convRow{}}
+func preview(cands []prune.Candidate, f prune.Filters, saveTo string) previewSummary {
+	p := previewSummary{Rules: prune.DescribeRules(f), Kinds: prune.Kinds(cands), Limit: f.Limit, ByKind: []kindRow{}, Convs: []convRow{}}
 	kinds := map[string]int{}
 	convs := map[*scan.Conv]*convRow{}
 	for _, c := range cands {
@@ -794,7 +1024,7 @@ func preview(cands []prune.Candidate, f prune.Filters) previewSummary {
 		}
 		kinds[c.Msg.Category()]++
 		if convs[c.Conv] == nil {
-			convs[c.Conv] = &convRow{ID: c.Conv.ID, Name: c.Conv.Name, Group: c.Conv.IsGroup}
+			convs[c.Conv] = &convRow{ID: c.Conv.ID, Name: c.Conv.Name, Group: c.Conv.IsGroup, Pinned: c.Conv.Pinned}
 		}
 		convs[c.Conv].add(c.Msg.Category())
 	}
@@ -813,6 +1043,21 @@ func preview(cands []prune.Candidate, f prune.Filters) previewSummary {
 		return p.Convs[i].Name < p.Convs[j].Name
 	})
 	p.Convs = p.Convs[:min(8, len(p.Convs))]
+	if saveTo != "" && len(cands) > 0 {
+		bp := prune.CheckBackup(cands)
+		b := &backupPreview{
+			SaveTo:       ui.Home(saveTo),
+			Downloadable: bp.Downloadable,
+			MissingKey:   bp.MissingKey,
+			KnownBytes:   bp.KnownBytes,
+		}
+		if bp.MissingKey > 0 {
+			b.Warning = fmt.Sprintf("%s missing a download key and cannot be saved (%s downloadable).",
+				ui.Plural(bp.MissingKey, "message is", "messages are"),
+				ui.Plural(bp.Downloadable, "message is", "messages are"))
+		}
+		p.Backup = b
+	}
 	return p
 }
 
@@ -822,9 +1067,14 @@ func (a *app) handlePreview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	f, err := q.filters()
+	f, saveTo, err := q.filters()
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	convMode := strings.ToLower(strings.TrimSpace(q.ConvMode))
+	if (convMode == "only" || len(q.Only) > 0) && len(f.OnlyIDs) == 0 {
+		writeJSON(w, preview(nil, f, saveTo))
 		return
 	}
 	inv, err := a.inventory()
@@ -832,7 +1082,7 @@ func (a *app) handlePreview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, preview(prune.Select(inv, f), f))
+	writeJSON(w, preview(prune.Select(inv, f), f, saveTo))
 }
 
 type deleteResult struct {
@@ -841,6 +1091,8 @@ type deleteResult struct {
 	Confirmed   int     `json:"confirmed"`
 	Unconfirmed int     `json:"unconfirmed"`
 	Failed      int     `json:"failed"`
+	AlreadyGone int     `json:"alreadyGone"`
+	Saved       int     `json:"saved"`
 	CheckedBy   string  `json:"checkedBy"`
 	PerSecond   float64 `json:"perSecond"`
 	Journal     string  `json:"journal"`
@@ -859,9 +1111,14 @@ func (a *app) handleDelete(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "Type delete to confirm.")
 		return
 	}
-	f, err := req.filters()
+	f, saveTo, err := req.filters()
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	convMode := strings.ToLower(strings.TrimSpace(req.ConvMode))
+	if (convMode == "only" || len(req.Only) > 0) && len(f.OnlyIDs) == 0 {
+		jsonError(w, http.StatusBadRequest, "Pick at least one conversation.")
 		return
 	}
 	err = a.start("delete", func(ctx context.Context, j *job) (any, error) {
@@ -874,14 +1131,28 @@ func (a *app) handleDelete(w http.ResponseWriter, r *http.Request) {
 			return nil, errors.New("Nothing matches these choices any more.")
 		}
 		a.update(func() { j.Total, j.Line = len(cands), "Connecting to your phone…" })
-		res, err := a.c.runPrune(ctx, a.log, inv, cands, pruneRun{Rules: prune.DescribeRules(f),
+		res, err := a.c.runPrune(ctx, a.log, inv, cands, pruneRun{
+			SaveTo: saveTo,
+			Rules:  prune.DescribeRules(f),
 			OnProgress: func(p prune.Progress) {
 				a.update(func() { j.Done, j.Total, j.Line = p.Done, p.Total, p.Line })
-			}})
-		a.update(func() { j.Done = len(cands) })
-		return deleteResult{Deleted: res.Deleted, Kinds: prune.Kinds(cands), Confirmed: res.Confirmed,
-			Unconfirmed: res.Unconfirmed, Failed: res.Failed, CheckedBy: res.CheckedBy, PerSecond: res.PerSecond,
-			Journal: ui.Home(res.Journal)}, err
+			},
+		})
+		if err == nil {
+			a.update(func() { j.Done = len(cands) })
+		}
+		return deleteResult{
+			Deleted:     res.Deleted,
+			Kinds:       prune.Kinds(cands),
+			Confirmed:   res.Confirmed,
+			Unconfirmed: res.Unconfirmed,
+			Failed:      res.Failed,
+			AlreadyGone: res.AlreadyGone,
+			Saved:       res.Saved,
+			CheckedBy:   res.CheckedBy,
+			PerSecond:   res.PerSecond,
+			Journal:     ui.Home(res.Journal),
+		}, err
 	})
 	if err != nil {
 		jsonError(w, http.StatusConflict, err.Error())

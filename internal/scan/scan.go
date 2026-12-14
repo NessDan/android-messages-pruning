@@ -2,8 +2,8 @@
 // photos, videos and other attachments. The result (an "inventory") is saved so later scans only
 // re-read conversations that changed, and so `prune` can work without reading everything again.
 //
-// The inventory never contains message text: only dates, sizes, types and whether a message had
-// any text at all.
+// The inventory never contains message text: only dates, reported sizes, types and whether a
+// message had any text at all.
 package scan
 
 import (
@@ -23,6 +23,10 @@ import (
 
 const inventoryVersion = 1
 
+// ErrCorruptInventory is returned when a saved inventory file cannot be decoded or has an
+// unexpected version; the unreadable file is moved aside with a .corrupt- timestamp suffix.
+var ErrCorruptInventory = errors.New("corrupt inventory")
+
 // Conv is one conversation and the attachment-carrying messages found in it.
 type Conv struct {
 	gm.Conversation
@@ -30,9 +34,10 @@ type Conv struct {
 	ScannedAt time.Time    `json:"scanned_at"`
 	Complete  bool         `json:"complete"`
 	Items     []gm.Message `json:"items"` // messages with attachments only, newest first
-	// Newest is the time of the newest message read. When the conversation changes, the next
-	// scan reads only what's newer than this instead of the whole conversation again.
-	Newest time.Time `json:"newest,omitzero"`
+	// Newest is the time of the newest message read, and NewestIDs are all message IDs at that
+	// exact timestamp. When the conversation changes, the next scan reads only what's newer.
+	Newest    time.Time `json:"newest,omitzero"`
+	NewestIDs []string  `json:"newest_ids,omitempty"`
 	// Resume is where to carry on reading a conversation that was only partly read.
 	Resume string `json:"resume,omitempty"`
 }
@@ -70,6 +75,7 @@ func New() *Inventory {
 }
 
 // Load reads a saved inventory; a missing file gives an empty one.
+// If the file is corrupt or has an incompatible version, Load backs it up and returns ErrCorruptInventory.
 func Load(path string) (*Inventory, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -77,17 +83,35 @@ func Load(path string) (*Inventory, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	inv := New()
-	if err := json.Unmarshal(data, inv); err != nil || inv.Version != inventoryVersion {
-		return New(), nil // unreadable or from another version: start over
+	var inv Inventory
+	if err := json.Unmarshal(data, &inv); err != nil || inv.Version != inventoryVersion {
+		reason := fmt.Sprintf("version %d (expected %d)", inv.Version, inventoryVersion)
+		if err != nil {
+			reason = err.Error()
+		}
+		backup := corruptBackupPath(path)
+		if rerr := os.Rename(path, backup); rerr != nil {
+			return nil, fmt.Errorf("%w: %s (%s); also failed to back up: %v", ErrCorruptInventory, path, reason, rerr)
+		}
+		return nil, fmt.Errorf("%w: %s (%s); backed up to %s", ErrCorruptInventory, path, reason, backup)
 	}
 	if inv.Convs == nil {
 		inv.Convs = map[string]*Conv{}
 	}
-	// A scan estimates missing sizes when it finishes. An unfinished one was saved without
-	// them, and its previews would count only the few attachments Google gave a size for.
-	EstimateSizes(inv)
-	return inv, nil
+	return &inv, nil
+}
+
+func corruptBackupPath(path string) string {
+	base := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102-150405"))
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return base
+	}
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand
+		}
+	}
 }
 
 // Save writes the inventory atomically, readable only by you.
@@ -164,8 +188,6 @@ type Stats struct {
 	Reread        int // conversations read (in full, from where an earlier scan stopped, or just the newest messages)
 	Reused        int // conversations unchanged since the last scan
 	Messages      int
-	Exact         int // attachments whose size the phone reported
-	Estimated     int // attachments whose size msgprune estimated
 	Duration      time.Duration
 	ListReused    bool // carried on with an unfinished scan's conversation list
 }
@@ -330,7 +352,6 @@ feed:
 			return st, err
 		}
 	}
-	st.Exact, st.Estimated = EstimateSizes(inv)
 	st.Duration = time.Since(s.started)
 	msgs, media := s.totals()
 	st.Messages = msgs
@@ -344,25 +365,25 @@ func (s *scanner) read(ctx context.Context, conv gm.Conversation, old *Conv, p p
 	rec := &Conv{Conversation: conv}
 	if p == update {
 		rec = old.clone()
-		if !old.LastTime.Equal(conv.LastTime) {
-			if err := s.readNewer(ctx, conv, rec); err != nil {
-				return err // the saved record stays as it was
-			}
-		}
-		rec.Conversation = conv
 	}
 	// From here on progress is visible to Save, so an interruption keeps what was read.
 	s.mu.Lock()
 	s.inv.Convs[conv.ID] = rec
 	s.mu.Unlock()
 	if !rec.Complete {
+		// Resume any unfinished pages before readNewer so equal-timestamp messages past
+		// rec.Resume are read once in order and recorded in NewestIDs (unless old predates NewestIDs).
+		hadNewestIDs := len(rec.NewestIDs) > 0 || rec.Newest.IsZero()
 		err := s.src.Messages(ctx, conv, rec.Resume, func(batch []gm.Message, next string) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if rec.Newest.IsZero() && len(batch) > 0 {
-				rec.Newest = batch[0].Time
-			}
 			for _, m := range batch {
+				if rec.Newest.IsZero() {
+					rec.Newest = m.Time
+					rec.NewestIDs = []string{m.ID}
+				} else if hadNewestIDs && m.Time.Equal(rec.Newest) {
+					rec.NewestIDs = append(rec.NewestIDs, m.ID)
+				}
 				rec.count(m)
 			}
 			rec.Resume = next
@@ -372,28 +393,55 @@ func (s *scanner) read(ctx context.Context, conv gm.Conversation, old *Conv, p p
 		if err != nil {
 			return err
 		}
+		s.mu.Lock()
+		rec.Complete, rec.Resume = true, ""
+		s.mu.Unlock()
+	}
+	if p == update && !old.LastTime.Equal(conv.LastTime) {
+		if err := s.readNewer(ctx, conv, rec); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
-	rec.Complete, rec.Resume, rec.ScannedAt = true, "", time.Now()
+	rec.Conversation = conv
+	rec.ScannedAt = time.Now()
 	s.mu.Unlock()
 	return nil
 }
 
-// readNewer adds the messages that arrived since rec was read, newest first, stopping at the first
-// one already known. Attachments newer than the phone's newest message were deleted meanwhile.
+// readNewer adds the messages that arrived since rec was read, newest first, stopping once it
+// passes rec.Newest (using NewestIDs to tie-break equal timestamps). Attachments newer than the
+// phone's newest surviving message were deleted meanwhile.
 func (s *scanner) readNewer(ctx context.Context, conv gm.Conversation, rec *Conv) error {
+	knownAtNewest := make(map[string]bool, len(rec.NewestIDs))
+	for _, id := range rec.NewestIDs {
+		knownAtNewest[id] = true
+	}
 	var fresh []gm.Message
 	var newest time.Time
+	var newestIDs []string
 	seenAny := false
+	seenIDs := map[string]bool{}
 	err := s.src.Messages(ctx, conv, "", func(batch []gm.Message, _ string) error {
 		for _, m := range batch {
 			if !seenAny {
 				newest, seenAny = m.Time, true
 			}
-			if !m.Time.After(rec.Newest) {
+			if m.Time.Equal(newest) {
+				newestIDs = append(newestIDs, m.ID)
+			}
+			if !m.Time.Before(newest) || !m.Time.Before(rec.Newest) {
+				seenIDs[m.ID] = true
+			}
+			if m.Time.Before(rec.Newest) && m.Time.Before(newest) {
 				return errCaughtUp
 			}
-			fresh = append(fresh, m)
+			if m.Time.Equal(rec.Newest) && (len(knownAtNewest) == 0 || knownAtNewest[m.ID]) {
+				continue
+			}
+			if !m.Time.Before(rec.Newest) {
+				fresh = append(fresh, m)
+			}
 		}
 		return nil
 	})
@@ -402,23 +450,39 @@ func (s *scanner) readNewer(ctx context.Context, conv gm.Conversation, rec *Conv
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !seenAny {
+		rec.Items = nil
+		rec.Messages = 0
+		rec.Newest = time.Time{}
+		rec.NewestIDs = nil
+		rec.ScannedAt = time.Now()
+		return nil
+	}
 	kept := rec.Items[:0]
+	keptIDs := make(map[string]bool, len(rec.Items))
 	for _, m := range rec.Items {
-		if seenAny && m.Time.After(newest) {
-			rec.Messages-- // deleted on the phone since the last scan
+		if m.Time.After(newest) ||
+			(m.Time.Equal(newest) && !seenIDs[m.ID]) ||
+			(!m.Time.Before(rec.Newest) && !seenIDs[m.ID]) {
+			if rec.Messages > 0 {
+				rec.Messages-- // deleted on the phone since the last scan
+			}
 			continue
 		}
 		kept = append(kept, m)
+		keptIDs[m.ID] = true
 	}
 	older := kept
 	rec.Items = nil
 	for _, m := range fresh {
+		if keptIDs[m.ID] {
+			continue
+		}
 		rec.count(m)
 	}
 	rec.Items = append(rec.Items, older...)
-	if len(fresh) > 0 {
-		rec.Newest = fresh[0].Time
-	}
+	rec.Newest = newest
+	rec.NewestIDs = newestIDs
 	rec.ScannedAt = time.Now()
 	return nil
 }
@@ -426,6 +490,7 @@ func (s *scanner) readNewer(ctx context.Context, conv gm.Conversation, rec *Conv
 func (c *Conv) clone() *Conv {
 	cp := *c
 	cp.Items = append([]gm.Message(nil), c.Items...)
+	cp.NewestIDs = append([]string(nil), c.NewestIDs...)
 	return &cp
 }
 
@@ -452,8 +517,7 @@ func (s *scanner) totals() (msgs, media int) {
 }
 
 // show redraws the progress line (call with s.mu held). Conversations differ wildly in size, so
-// a time estimate based on them would mislead; it shows the time so far instead. Sizes are
-// estimated once the scan is done.
+// a time estimate based on them would mislead; it shows the time so far instead.
 func (s *scanner) show() {
 	if time.Since(s.lastShow) < 250*time.Millisecond {
 		return

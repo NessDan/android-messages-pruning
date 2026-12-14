@@ -107,11 +107,20 @@ table { border-collapse: collapse; width: 100%; font-size: 0.92rem; font-variant
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; }
 td.n, th.n { text-align: right; white-space: nowrap; }
-.choices { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; margin: 12px 0; }
-@media (max-width: 640px) { .choices { grid-template-columns: 1fr; } }
+.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 12px 0; }
+.extra-choices { margin-top: 12px; }
 fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin: 0; }
 legend { color: var(--muted); font-size: 0.85rem; padding: 0 4px; }
 label.check { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+label.field { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin: 6px 0; font-size: 0.92rem; }
+label.field select { flex: 0 1 60%; }
+#older-than-custom { width: 100%; margin-top: 8px; }
+#save-to { width: 100%; }
+#limit { width: 120px; }
+.row.tight { margin-top: 4px; }
+.conv-controls { margin-top: 10px; }
+.conv-controls input[type="search"] { flex: 1 1 180px; }
+#unpair-row { margin-top: 8px; }
 .skip-list { max-height: 260px; overflow-y: auto; margin-top: 8px; columns: 2; column-gap: 24px; }
 @media (max-width: 640px) { .skip-list { columns: 1; } }
 .skip-list label { break-inside: avoid; font-size: 0.92rem; }

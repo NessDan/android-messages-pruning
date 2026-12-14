@@ -63,7 +63,9 @@ class PruneOptions:
 
 class Journal:
     def __init__(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.path = path
         self.fh = open(path, "a", encoding="utf-8")
 
@@ -206,22 +208,31 @@ def backup_relpath(inv: Inventory, p: Part) -> str:
 class BackupStore:
     def __init__(self, root: str):
         self.root = root
-        os.makedirs(root, exist_ok=True)
         self.index_path = os.path.join(root, "index.csv")
         self.known: dict = {}
-        if os.path.exists(self.index_path):
-            with open(self.index_path, newline="", encoding="utf-8") as fh:
-                for row in csv.DictReader(fh):
-                    pid = to_int(row.get("part_id"))
-                    if pid is not None:
-                        self.known[pid] = row
+        try:
+            os.makedirs(root, exist_ok=True)
+            if os.path.exists(self.index_path):
+                with open(self.index_path, newline="", encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        pid = to_int(row.get("part_id"))
+                        if pid is not None:
+                            self.known[pid] = row
+        except (OSError, csv.Error, UnicodeDecodeError) as e:
+            raise PruneAborted(f"Cannot prepare backup folder {root}: {e}")
 
     def has_good_copy(self, p: Part) -> bool:
         row = self.known.get(p.id)
         if not row or to_int(row.get("size")) != p.size:
             return False
-        path = os.path.join(self.root, row["file"])
-        return os.path.isfile(path) and os.path.getsize(path) == p.size
+        rel = row.get("file")
+        if not isinstance(rel, str) or not rel.strip():
+            return False
+        path = os.path.join(self.root, rel)
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) == p.size
+        except OSError:
+            return False
 
     def record(self, row: dict) -> None:
         new = not os.path.exists(self.index_path)
@@ -242,18 +253,25 @@ def _fetch_one(dev: Device, inv: Inventory, store: BackupStore, p: Part):
         return p, None, f"expected {p.size} bytes, got {len(data)} (exit {rc}) {err.strip()[:200]}"
     rel = backup_relpath(inv, p)
     path = os.path.join(store.root, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".partial"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return p, None, str(e)
     m = inv.mms[p.mid]
     when = m.when
     if when:
         ts = when.timestamp()
-        os.utime(path, (ts, ts))
+        with contextlib.suppress(OSError):
+            os.utime(path, (ts, ts))
     row = {
         "part_id": p.id, "message_id": p.mid, "conversation": inv.thread_label(m.thread_id),
         "date": when.isoformat(sep=" ") if when else "", "direction": m.direction, "type": p.ct,
@@ -267,7 +285,10 @@ def backup_all(dev: Device, inv: Inventory, parts: list, store: BackupStore, wor
     todo = [p for p in parts if not store.has_good_copy(p)]
     ok = {p.id for p in parts} - {p.id for p in todo}
     need = sum(p.size or 0 for p in todo)
-    free = shutil.disk_usage(store.root).free
+    try:
+        free = shutil.disk_usage(store.root).free
+    except OSError as e:
+        raise PruneAborted(f"Cannot check free space for backup folder {store.root}: {e}")
     if free - need < MIN_FREE_AFTER_BACKUP:
         raise PruneAborted(
             f"Not enough space on this computer for the backup copies: they need {fmt_size(need)}, "
@@ -288,10 +309,15 @@ def backup_all(dev: Device, inv: Inventory, parts: list, store: BackupStore, wor
             for fut in as_completed(futures):
                 p, row, err = fut.result()
                 if row:
-                    ok.add(p.id)
-                    store.record(row)
-                    journal.write("backed_up", part=p.id, mid=p.mid, size=p.size,
-                                  sha256=row["sha256"], file=row["file"])
+                    try:
+                        store.record(row)
+                    except OSError as e:
+                        failed.append((p, str(e)))
+                        journal.write("backup_failed", part=p.id, mid=p.mid, error=str(e))
+                    else:
+                        ok.add(p.id)
+                        journal.write("backed_up", part=p.id, mid=p.mid, size=p.size,
+                                      sha256=row["sha256"], file=row["file"])
                 else:
                     failed.append((p, err))
                     journal.write("backup_failed", part=p.id, mid=p.mid, error=err)
@@ -501,10 +527,14 @@ def run_prune(dev: Device, inv: Inventory, opts: PruneOptions, data_dir: str, in
         return 1
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    journal = Journal(os.path.join(data_dir, "journals", f"{stamp}-prune.jsonl"))
-    journal.write("run_start", device=info, rules=_describe_rules(opts), limit=opts.limit,
-                  placeholder=opts.placeholder, backup_dir=opts.backup_dir if opts.backup else None,
-                  candidates=len(targets), bytes=sum(p.size for p in targets))
+    try:
+        journal = Journal(os.path.join(data_dir, "journals", f"{stamp}-prune.jsonl"))
+        journal.write("run_start", device=info, rules=_describe_rules(opts), limit=opts.limit,
+                      placeholder=opts.placeholder, backup_dir=opts.backup_dir if opts.backup else None,
+                      candidates=len(targets), bytes=sum(p.size for p in targets))
+    except OSError as e:
+        print(f"\nCannot open journal in {show_path(data_dir)}: {e}", file=sys.stderr)
+        return 1
     deleted: list = []
     failed: list = []
     backup_failed: list = []
@@ -553,16 +583,24 @@ def run_prune(dev: Device, inv: Inventory, opts: PruneOptions, data_dir: str, in
     except KeyboardInterrupt:
         print("\nStopped. Everything already removed is listed in the journal; re-run the same "
               "command to carry on.", file=sys.stderr)
-        journal.write("interrupted", deleted=len(deleted))
+        with contextlib.suppress(OSError):
+            journal.write("interrupted", deleted=len(deleted))
         return 130
     except (PruneAborted, AdbError) as e:
-        journal.write("aborted", error=str(e), deleted=len(deleted))
+        with contextlib.suppress(OSError):
+            journal.write("aborted", error=str(e), deleted=len(deleted))
         print(f"\nSTOPPED: {e}", file=sys.stderr)
         return 2
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            journal.write("aborted", error=str(e), deleted=len(deleted))
+        print(f"\nSTOPPED: {e}", file=sys.stderr)
+        return 1
     finally:
-        journal.write("run_end", deleted=len(deleted), bytes=sum(p.size for p in deleted),
-                      failed=len(failed), backup_failed=len(backup_failed))
-        journal.close()
+        with contextlib.suppress(OSError):
+            journal.write("run_end", deleted=len(deleted), bytes=sum(p.size for p in deleted),
+                          failed=len(failed), backup_failed=len(backup_failed))
+            journal.close()
         dev.cleanup_remote()
         if deleted or failed:
             print(f"\nRemoved {plural(len(deleted), 'attachment')} ({fmt_size(sum(p.size for p in deleted))}) "

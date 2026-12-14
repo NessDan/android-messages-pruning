@@ -22,6 +22,7 @@ sys.path.insert(0, SRC)
 sys.path.insert(0, os.path.join(HERE, "fakephone"))
 
 import fixture  # noqa: E402
+from msgprune import __main__ as climod  # noqa: E402
 from msgprune import adb as adbmod  # noqa: E402
 from msgprune import util  # noqa: E402
 from msgprune.inventory import Part, category  # noqa: E402
@@ -88,6 +89,29 @@ class UtilTests(unittest.TestCase):
         many = one + [Part(2, 1, "image/png", None, None, 1_000_000), Part(3, 1, "video/mp4", None, None, 7_000_000)]
         self.assertEqual(placeholder_text(many), "[2 photos and 1 video removed to save space - 10.3 MB]")
         self.assertNotIn(":", placeholder_text(many))  # `content --bind` splits on colons
+
+    def test_default_app_dir_across_platforms(self):
+        with mock.patch.object(climod.sys, "platform", "darwin"):
+            with mock.patch.dict(os.environ, {"HOME": "/Users/tester"}, clear=True):
+                self.assertEqual(
+                    climod.default_app_dir(),
+                    os.path.join("/Users/tester", "Library", "Application Support", "msgprune-adb"),
+                )
+        with mock.patch.object(climod.sys, "platform", "linux"):
+            with mock.patch.dict(os.environ, {"HOME": "/home/tester", "XDG_DATA_HOME": "/xdg/data"}, clear=True):
+                self.assertEqual(climod.default_app_dir(), os.path.join("/xdg/data", "msgprune-adb"))
+            with mock.patch.dict(os.environ, {"HOME": "/home/tester"}, clear=True):
+                self.assertEqual(
+                    climod.default_app_dir(),
+                    os.path.join("/home/tester", ".local", "share", "msgprune-adb"),
+                )
+        with mock.patch.object(climod.sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\Users\t\AppData\Local", "APPDATA": r"C:\Users\t\AppData\Roaming"}, clear=True):
+                self.assertEqual(climod.default_app_dir(), os.path.join(r"C:\Users\t\AppData\Local", "msgprune-adb"))
+            with mock.patch.dict(os.environ, {"APPDATA": r"C:\Users\t\AppData\Roaming"}, clear=True):
+                self.assertEqual(climod.default_app_dir(), os.path.join(r"C:\Users\t\AppData\Roaming", "msgprune-adb"))
+            with mock.patch.dict(os.environ, {"HOME": "/home/winuser"}, clear=True):
+                self.assertEqual(climod.default_app_dir(), os.path.join("/home/winuser", "msgprune-adb"))
 
 
 class FakePhoneCase(unittest.TestCase):
@@ -289,6 +313,29 @@ class EndToEndTests(FakePhoneCase):
         self.assertEqual(set(self.before) - set(after), self.expected_targets(threads={4}))
         self.assertEqual(set(after) - set(self.before), set(), "no placeholder notes expected")
 
+    def test_default_dirs_are_user_scoped_and_never_pollute_cwd_or_repo(self):
+        home = os.path.join(self.tmp, "home")
+        xdg = os.path.join(self.tmp, "xdg-data")
+        cwd = os.path.join(self.tmp, "cwd")
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(cwd, exist_ok=True)
+        env = dict(self.env, HOME=home, XDG_DATA_HOME=xdg)
+        for cmd in (["doctor"], ["scan"], ["prune", "--only", "Mom", "--limit", "1", "--apply", "--yes"]):
+            cp = subprocess.run([sys.executable, "-m", "msgprune", *cmd],
+                                cwd=cwd, env=env, capture_output=True, text=True, timeout=300,
+                                stdin=subprocess.DEVNULL)
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        for root_dir in (PROJECT, cwd):
+            self.assertFalse(os.path.exists(os.path.join(root_dir, "data")), f"stray data/ in {root_dir}")
+            self.assertFalse(os.path.exists(os.path.join(root_dir, "backups")), f"stray backups/ in {root_dir}")
+        app_root = os.path.join(home, "Library", "Application Support", "msgprune-adb") if sys.platform == "darwin" else os.path.join(xdg, "msgprune-adb")
+        found = []
+        for _r, _d, files in os.walk(app_root):
+            found.extend(files)
+        self.assertIn("attachment-sizes.json", found)
+        self.assertIn("index.csv", found)
+        self.assertTrue(any(f.startswith("scan-") and f.endswith(".json") for f in found))
+
 
 class BackupSpaceTests(FakePhoneCase):
     def test_refuses_when_mac_is_nearly_full(self):
@@ -305,6 +352,274 @@ class BackupSpaceTests(FakePhoneCase):
                 prune.backup_all(dev, inv, parts, store, 2, journal)
         self.assertIn("Not enough space", str(ctx.exception))
         journal.close()
+
+    def test_fetch_one_handles_oserror_and_cleans_partial(self):
+        os.environ["FAKEPHONE_ROOT"] = self.root
+        from msgprune import inventory, prune
+        dev = adbmod.Device(FAKE_ADB, "FAKE11PRO", "Pixel 11 Pro")
+        inv = inventory.gather(dev, self.data, quiet=True)
+        part = next(p for p in inv.parts() if p.category != "text" and p.size)
+        store = prune.BackupStore(self.backups)
+        target = os.path.join(store.root, prune.backup_relpath(inv, part))
+        partial = target + ".partial"
+        with mock.patch("msgprune.prune.os.replace", side_effect=OSError("read-only filesystem")):
+            got_p, row, err = prune._fetch_one(dev, inv, store, part)
+        self.assertEqual(got_p.id, part.id)
+        self.assertIsNone(row)
+        self.assertIn("read-only filesystem", err)
+        self.assertFalse(os.path.exists(partial), "stale .partial must be removed on OSError")
+
+    def test_unwritable_backup_dir_exits_cleanly_without_traceback(self):
+        os.makedirs(self.backups, exist_ok=True)
+        os.chmod(self.backups, 0o500)
+        try:
+            rc, out, err = self.cli(
+                "prune", "--only", "Mom", "--limit", "1",
+                "--apply", "--yes", "--backup-dir", self.backups,
+            )
+        finally:
+            os.chmod(self.backups, 0o700)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            self.assertEqual(rc, 1, out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertIn("couldn't be copied", out)
+
+    def test_truncated_index_csv_does_not_crash_has_good_copy(self):
+        os.makedirs(self.backups, exist_ok=True)
+        index_path = os.path.join(self.backups, "index.csv")
+        # Row 1 missing file & sha256 columns (DictReader gives file=None); Row 2 has blank file.
+        with open(index_path, "w", newline="", encoding="utf-8") as fh:
+            fh.write("part_id,message_id,conversation,date,direction,type,size,sha256,file\n")
+            fh.write("2,1,Mom,2016-03-01 12:00:00,received,image/jpeg,250000\n")
+            fh.write("3,2,Mom,2016-03-02 12:00:00,received,image/jpeg,300000,,   \n")
+        from msgprune import prune
+        store = prune.BackupStore(self.backups)
+        self.assertFalse(store.has_good_copy(Part(2, 1, "image/jpeg", None, None, 250000)))
+        self.assertFalse(store.has_good_copy(Part(3, 2, "image/jpeg", None, None, 300000)))
+        rc, out, err = self.cli(
+            "prune", "--only", "Mom", "--limit", "1",
+            "--apply", "--yes", "--backup-dir", self.backups,
+        )
+        self.assertEqual(rc, 0, out + err)
+
+    def test_negative_top_and_limit_rejected_and_top_zero_omits_table(self):
+        rc_top, out_top, err_top = self.cli("scan", "--top", "-1")
+        self.assertEqual(rc_top, 2, out_top + err_top)
+        self.assertIn("must be 0 or greater", err_top)
+
+        rc_lim, out_lim, err_lim = self.cli("prune", "--limit", "-1")
+        self.assertEqual(rc_lim, 2, out_lim + err_lim)
+        self.assertIn("must be 0 or greater", err_lim)
+
+        rc_zero, out_zero, err_zero = self.cli("scan", "--top", "0")
+        self.assertEqual(rc_zero, 0, out_zero + err_zero)
+        self.assertNotIn("Biggest conversations by MMS attachments", out_zero)
+
+    def test_backup_dir_unwritable_parent_raises_and_exits_cleanly(self):
+        from msgprune import prune
+        with mock.patch("msgprune.prune.os.makedirs", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(prune.PruneAborted) as ctx:
+                prune.BackupStore(os.path.join(self.tmp, "nope", "sub"))
+        self.assertIn("Cannot prepare backup folder", str(ctx.exception))
+
+        parent = os.path.join(self.tmp, "b_parent")
+        os.makedirs(parent, exist_ok=True)
+        os.chmod(parent, 0o500)
+        try:
+            rc, out, err = self.cli(
+                "prune", "--only", "Mom", "--limit", "1",
+                "--apply", "--yes", "--backup-dir", os.path.join(parent, "sub"),
+            )
+        finally:
+            os.chmod(parent, 0o700)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            self.assertEqual(rc, 2, out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertIn("Cannot prepare backup folder", err)
+            self.assertEqual(self.snapshot(), self.before)
+
+    def test_backup_dir_regular_file_exits_cleanly_without_traceback(self):
+        reg_file = os.path.join(self.tmp, "backup-as-file")
+        with open(reg_file, "w", encoding="utf-8") as fh:
+            fh.write("not a directory")
+        rc, out, err = self.cli(
+            "prune", "--only", "Mom", "--limit", "1",
+            "--apply", "--yes", "--backup-dir", reg_file,
+        )
+        self.assertEqual(rc, 2, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("Cannot prepare backup folder", err)
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_corrupt_nul_index_csv_exits_cleanly_without_traceback(self):
+        os.makedirs(self.backups, exist_ok=True)
+        with open(os.path.join(self.backups, "index.csv"), "wb") as fh:
+            fh.write(b"part_id,file\n1,\x00bad\n")
+        from msgprune import prune
+        with self.assertRaises(prune.PruneAborted) as ctx:
+            prune.BackupStore(self.backups)
+        self.assertIn("Cannot prepare backup folder", str(ctx.exception))
+
+        rc, out, err = self.cli(
+            "prune", "--only", "Mom", "--limit", "1",
+            "--apply", "--yes", "--backup-dir", self.backups,
+        )
+        self.assertEqual(rc, 2, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("Cannot prepare backup folder", err)
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_readonly_index_csv_records_backup_failed_and_keeps_phone_attachment(self):
+        os.environ["FAKEPHONE_ROOT"] = self.root
+        from msgprune import inventory, prune
+        dev = adbmod.Device(FAKE_ADB, "FAKE11PRO", "Pixel 11 Pro")
+        inv = inventory.gather(dev, self.data, quiet=True)
+        parts = [p for p in inv.parts() if p.category != "text" and p.size][:1]
+        store = prune.BackupStore(self.backups)
+        journal = prune.Journal(os.path.join(self.data, "j_ro.jsonl"))
+        with mock.patch.object(store, "record", side_effect=PermissionError(13, "Permission denied")):
+            ok, failed = prune.backup_all(dev, inv, parts, store, 1, journal)
+        journal.close()
+        self.assertEqual(ok, set())
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0][0].id, parts[0].id)
+
+        with mock.patch("msgprune.prune.shutil.disk_usage", side_effect=OSError("statvfs failed")):
+            j2 = prune.Journal(os.path.join(self.data, "j_du.jsonl"))
+            try:
+                with self.assertRaises(prune.PruneAborted) as ctx:
+                    prune.backup_all(dev, inv, parts, store, 1, j2)
+                self.assertIn("Cannot check free space", str(ctx.exception))
+            finally:
+                j2.close()
+
+        index_path = os.path.join(self.backups, "index.csv")
+        with open(index_path, "w", newline="", encoding="utf-8") as fh:
+            fh.write(",".join(prune.INDEX_FIELDS) + "\n")
+        os.chmod(index_path, 0o400)
+        try:
+            rc, out, err = self.cli(
+                "prune", "--only", "Mom", "--limit", "1",
+                "--apply", "--yes", "--backup-dir", self.backups,
+            )
+        finally:
+            os.chmod(index_path, 0o600)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            self.assertEqual(rc, 1, out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertIn("couldn't be copied", out)
+            self.assertEqual(self.snapshot(), self.before, "attachment must stay on the phone")
+
+    def test_unwritable_data_dir_scan_and_prune_exit_cleanly_without_traceback(self):
+        parent = os.path.join(self.tmp, "d_parent")
+        os.makedirs(parent, exist_ok=True)
+        bad_data_dir = os.path.join(parent, "sub")
+        os.chmod(parent, 0o500)
+        try:
+            for cmd in (["scan"], ["prune", "--only", "Mom", "--limit", "1"]):
+                cp = subprocess.run(
+                    [sys.executable, "-m", "msgprune", "--data-dir", bad_data_dir, *cmd],
+                    env=self.env, capture_output=True, text=True, timeout=300,
+                    stdin=subprocess.DEVNULL,
+                )
+                if hasattr(os, "geteuid") and os.geteuid() != 0:
+                    self.assertEqual(cp.returncode, 1, cp.stdout + cp.stderr)
+                    self.assertNotIn("Traceback", cp.stderr)
+                    self.assertIn("Cannot write to data directory", cp.stderr)
+        finally:
+            os.chmod(parent, 0o700)
+
+        reg_file = os.path.join(self.tmp, "data-as-file")
+        with open(reg_file, "w", encoding="utf-8") as fh:
+            fh.write("not a dir")
+        cp_file = subprocess.run(
+            [sys.executable, "-m", "msgprune", "--data-dir", reg_file, "scan"],
+            env=self.env, capture_output=True, text=True, timeout=300,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(cp_file.returncode, 1, cp_file.stdout + cp_file.stderr)
+        self.assertNotIn("Traceback", cp_file.stderr)
+        self.assertIn("Cannot write to data directory", cp_file.stderr)
+
+    def test_load_size_cache_rejects_non_dict_and_invalid_utf8(self):
+        from msgprune import inventory
+        os.makedirs(self.data, exist_ok=True)
+        cache_path = os.path.join(self.data, "attachment-sizes.json")
+        for raw in (b"[]", b"123", b'"str"', b"null", b"\xff\xfe{bad-utf8"):
+            with open(cache_path, "wb") as fh:
+                fh.write(raw)
+            self.assertEqual(inventory.load_size_cache(self.data), {})
+
+    def test_malformed_size_cache_scan_and_prune_recover_cleanly(self):
+        os.makedirs(self.data, exist_ok=True)
+        cache_path = os.path.join(self.data, "attachment-sizes.json")
+        sample_pid = next(
+            pid for pid, p in self.before.items()
+            if p["mid"] == 1 and p["ct"] == "image/jpeg"
+        )
+        sample = self.before[sample_pid]
+        sample_mid, sample_ct, sample_size = sample["mid"], sample["ct"], sample["size"]
+        expected_total = sum(p["size"] or 0 for p in self.before.values() if p["ct"] not in TEXT_TYPES)
+        expected_100k = self.expected_targets(100_000)
+        expected_100k_bytes = sum(self.before[p]["size"] for p in expected_100k)
+
+        malformed_cases = [
+            ("top_level_list", []),
+            ("int_entry", {str(sample_pid): 123}),
+            ("short_list_entry", {str(sample_pid): [sample_mid]}),
+            ("dict_entry", {str(sample_pid): {"0": sample_mid}}),
+            ("str_size_entry", {str(sample_pid): [sample_mid, sample_ct, "bad"]}),
+            ("bool_size_entry", {str(sample_pid): [sample_mid, sample_ct, True]}),
+            ("bool_mid_entry", {str(sample_pid): [True, sample_ct, 123]}),
+            ("negative_size_entry", {str(sample_pid): [sample_mid, sample_ct, -5]}),
+        ]
+
+        for label, payload in malformed_cases:
+            with self.subTest(case=label, cmd="scan"):
+                for f in os.listdir(self.data):
+                    if f.startswith("scan-"):
+                        os.unlink(os.path.join(self.data, f))
+                with open(cache_path, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                rc, out, err = self.cli("scan")
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertIn(util.fmt_size(expected_total), out)
+                scans = [f for f in os.listdir(self.data) if f.startswith("scan-") and f.endswith(".json")]
+                self.assertEqual(len(scans), 1)
+                with open(os.path.join(self.data, scans[0]), encoding="utf-8") as fh:
+                    scan_data = json.load(fh)
+                self.assertEqual(sum(v["bytes"] for v in scan_data["by_type"].values()), expected_total)
+                est = {e["min_size"]: e for e in scan_data["prune_estimates"]}
+                self.assertEqual(est[100_000]["bytes"], expected_100k_bytes)
+                with open(cache_path, encoding="utf-8") as fh:
+                    repaired = json.load(fh)
+                self.assertIsInstance(repaired, dict)
+                self.assertEqual(repaired.get(str(sample_pid)), [sample_mid, sample_ct, sample_size])
+
+            with self.subTest(case=label, cmd="prune_preview"):
+                with open(cache_path, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                rc, out, err = self.cli("prune", "--only", "Mom", "--limit", "1")
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("Traceback", out + err)
+                self.assertIn("PRUNE PREVIEW", out)
+                self.assertIn(util.fmt_size(sample_size), out)
+                with open(cache_path, encoding="utf-8") as fh:
+                    repaired = json.load(fh)
+                self.assertIsInstance(repaired, dict)
+                self.assertEqual(repaired.get(str(sample_pid)), [sample_mid, sample_ct, sample_size])
+
+        with open(cache_path, "w", encoding="utf-8") as fh:
+            json.dump({str(sample_pid): [sample_mid, sample_ct, True]}, fh)
+        rc, out, err = self.cli("prune", "--only", "Mom", "--limit", "1", "--apply", "--yes", "--no-backup")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("Traceback", out + err)
+        after = self.snapshot()
+        self.assertNotIn(sample_pid, after)
+        placeholders = [p for pid, p in after.items() if pid not in self.before and p["mid"] == sample_mid]
+        self.assertEqual(len(placeholders), 1)
+        self.assertIn(util.fmt_size(sample_size), placeholders[0]["text"])
 
 
 if __name__ == "__main__":

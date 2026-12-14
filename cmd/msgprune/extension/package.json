@@ -1,4 +1,8 @@
 {
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "test": "node --check background.js && node --check helper.js && node --check approve.js && node --check popup.js && node --check ../app/app.js && node --check ../testdata/extension/fake-chrome.mjs && node --check ../testdata/extension/handover.mjs && node --check ../testdata/extension/helper.test.mjs && node --check ../testdata/extension/e2e.mjs && node --test ../testdata/extension/helper.test.mjs",
+    "e2e": "node ../testdata/extension/e2e.mjs"
+  }
 }

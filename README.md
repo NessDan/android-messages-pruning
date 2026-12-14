@@ -9,7 +9,7 @@
 [![AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 <p align="center">
-  <img src="docs/images/app-scan.png" width="760" alt="The msgprune app in a browser: step 1 connect your phone, step 2 scan your messages, step 3 what's on your phone: 29,400 messages with photos, videos or files, 26,581 of them just a photo, video or file that can go, 2,819 that also have text and are always kept, counted by kind and year">
+  <img src="docs/images/app-scan.png" width="760" alt="The msgprune app in a browser: step 1 connect your phone, step 2 scan your messages, step 3 what's on your phone: messages with photos, videos or files counted into deletable media-only messages vs messages with text that are always kept, broken down by kind and year">
 </p>
 
 Years of photos and videos can quietly grow Google Messages past 100 GB. Android has no
@@ -71,8 +71,10 @@ one message; msgprune leaves those alone.)
 
 1. **Download** the latest build for your computer from the
    [Releases page](https://github.com/NessDan/android-messages-pruning/releases/latest) and unpack it.
-2. **Open `msgprune`** by double-clicking it. It opens in your browser, on a page only your own
-   computer can reach. Keep the little window it starts in open while you use it.
+2. **Open `msgprune`** by double-clicking it. It opens in your browser at `http://127.0.0.1:<port>/#k=…`, on a page only your own
+   computer can reach (visiting `localhost` automatically redirects to `127.0.0.1` so the browser
+   extension works). Keep the little window it starts in open while you use it, or click **Quit msgprune**
+   at the bottom of the page when done.
    > On a Mac, a downloaded program is blocked the first time. If macOS says it can't check it,
    > open **System Settings › Privacy & Security** and click **Open Anyway**, or run
    > `xattr -d com.apple.quarantine msgprune` in the folder you unpacked it to.
@@ -80,17 +82,20 @@ one message; msgprune leaves those alone.)
    - **Connect your phone.** With [the msgprune extension](#the-msgprune-extension) in your browser
      it's one click; without it, you copy one request from your browser by hand (see
      [Copying the sign-in](#copying-the-sign-in)). The page shows the steps for both. Then you tap
-     an emoji on your phone.
+     an emoji on your phone. Once paired, **Unpair from this phone** is available right below.
    - **Scan.** msgprune reads your conversations and notes the type and date of every photo,
      video and file. It never stores what your messages say. A big phone takes a while
      the first time; later scans only read what's new.
    - **See what's on your phone:** how many photos, videos and files, by kind, year and conversation.
-   - **Clean up.** Pick what goes (videos, photos, how old, which conversations to leave alone)
-     and watch the preview update. Then press **Delete** and type `delete`. To see the space it
-     freed, compare **Settings › Apps › Messages › Storage** on your phone before and after.
+   - **Clean up.** Pick what goes: media kinds, age or custom date cutoff, pinned/group/direction/protocol
+     filters, a searchable **Skip** / **Only** conversation picker, an optional **Safety limit**
+     (with a one-click **Try 5 oldest** button), and an optional **Save copies first** backup
+     folder (with upfront availability check). Watch the live preview update, then press **Delete**
+     and type `delete`. To see the space it freed, compare **Settings › Apps › Messages › Storage**
+     on your phone before and after.
 
 <p align="center">
-  <img src="docs/images/app-cleanup.png" width="760" alt="The Clean up step: videos of any age chosen, a preview of 1,048 videos and where most of them are, a red Delete 1,048 messages button, and the result of an earlier run: deleted 3,937 videos, the phone confirmed every deletion">
+  <img src="docs/images/app-cleanup.png" width="760" alt="The Clean up step: media kinds, age cutoff, Which messages filters (skip pinned, groups, direction, protocol), conversation filter, safety limit, backup folder input, live preview of 1,037 videos, a red Delete 1,037 messages button, and the result of an earlier run confirming 3,948 deleted videos with no text touched">
 </p>
 
 **Tips for a smooth run:**
@@ -101,12 +106,13 @@ one message; msgprune leaves those alone.)
   keeps msgprune signed in during a long scan or clean-up.
 - **Copied the sign-in by hand? Close that browser** once a long scan or clean-up has started.
   msgprune keeps going without it. While that browser runs, it refreshes your Google sign-in, and
-  msgprune's copy stops working about 20 minutes later. msgprune then asks you for a fresh copy
-  (no emoji) and carries on. In testing, a copy outlasted those 20 minutes once the browser was
-  closed.
+  msgprune's copy stops working about 20 minutes later. msgprune then prompts you for a fresh copy
+  (no emoji) and lets you retry inside the prompt if a pasted cookie is stale or for the wrong
+  account, without losing your scan or clean-up progress. In testing, a copy outlasted those
+  20 minutes once the browser was closed.
 - **Don't pair Messages for Web in a browser while you use msgprune.** Your phone keeps one web
   pairing at a time, so that replaces msgprune's (msgprune tells you, and **Connect again** fixes
-  it).
+  it or shows a clear error if something goes wrong).
 
 **Or build it yourself** (needs [Go](https://go.dev/dl/) 1.27+, e.g. `brew install go`):
 
@@ -199,8 +205,9 @@ same files, so you can mix them.
 
 <img src="docs/images/pair.png" width="760" alt="msgprune pair: step 1, copy a Google sign-in from your browser (open a link, copy the config request as cURL, press Enter); step 2, tap the emoji msgprune shows on your phone's pairing request">
 
-Google Messages now pairs Messages for Web through your Google account (QR-code pairing is
-gone), and msgprune pairs the same way:
+Google Messages pairs Messages for Web through your Google account by default, and msgprune pairs
+the same way (if your phone still shows **"QR code scanner"**, `msgprune pair --qr` — optionally with
+`--png qr.png` — remains available as a legacy fallback):
 
 1. msgprune puts the sign-in page's address on your clipboard. Follow
    [Copying the sign-in](#copying-the-sign-in) from there.
@@ -283,18 +290,29 @@ Or remove it on the phone under **Device pairing**.
 
 | Option | What it does |
 |---|---|
-| `--types video` | Which kinds: `image`, `video`, `audio`, `other` (comma-separated). Default `image,video`. |
+| `--types video` | Which kinds: `image`, `video`, `audio`, `other` (comma-separated). CLI default `image,video` (Web UI pre-checks `video`). |
 | `--older-than 1y` | Only messages older than this: `90d`, `12w`, `6mo`, `2y`, or a date like `2024-01-31`. |
 | `--skip "Mom"` | Leave conversations matching a name or number alone. Can be repeated. |
 | `--only "555-0101"` | Only conversations matching a name or number. Can be repeated. |
+| `--skip-pinned` | Skip pinned conversations. |
+| `--skip-groups` / `--only-groups` | Shorthand to exclude or include only group chats. |
+| `--groups all\|skip\|only` | Filter group chats (`all`, `skip`, or `only`). |
+| `--direction all\|sent\|received` | Filter by message direction (`all`, `sent`, or `received`). |
+| `--protocol all\|rcs\|mms` | Filter by transport protocol (`all`, `rcs`, or `mms`). |
 | `--limit 5` | Only the oldest this many messages. |
-| `--save-to ~/Messages-media` | Download a copy of each attachment before deleting it. |
-| `--no-check` | For a phone that sends no deletion notices and is too slow to read back: trust its answer to each deletion and delete one per second. |
+| `--save-to ~/Messages-media` | Download a copy of each attachment into this folder before deleting it (writes `index.csv` with SHA-256 checksums). |
+| `--no-check` | CLI only: for a phone that sends no deletion notices and is too slow to read back, trust its answer to each deletion and delete one per second. |
 | `--apply` | Actually delete. Without it, `prune` only previews. |
-| `--yes` | Don't ask for confirmation. |
+| `--yes` | CLI only: don't ask for confirmation. |
 
-Options for every command: `--demo` (use the made-up phone), `--data-dir DIR` (where msgprune
-keeps its files), `--verbose` (debug logs).
+The Web UI exposes every filter above plus `--limit`, `--save-to`, searchable **Skip** / **Only** conversation selection, and **Unpair** (`--no-check` and `--yes` are CLI-only).
+
+Other subcommand options:
+- `msgprune app` (default): `--port N`, `--no-browser`.
+- `msgprune pair`: `--force` (re-pair), `--window` (sign in using a temporary browser window), `--paste` (read cURL from stdin instead of clipboard), `--qr` (legacy QR pairing fallback), `--png FILE` (save QR code PNG).
+- `msgprune scan`: `--refresh` (re-read all messages), `--top N` (default `15`), `--workers N` (default `4`), `--page-size N` (`1–100`, default `100`).
+
+Options for every command: `--demo` (use the made-up demo phone), `--data-dir DIR` (where msgprune keeps its files), `--verbose` (debug logs), `--fake-backend` and `--fake-config SPEC` / `MSGPRUNE_FAKE_CONFIG` (offline simulated phone backend for testing).
 
 ## Good to know
 
@@ -311,32 +329,47 @@ keeps its files), `--verbose` (debug logs).
   takes, including its database and caches, so check it before and after a clean-up. msgprune
   counts messages rather than sizing them.
 - **What msgprune keeps on your computer** (in `~/Library/Application Support/msgprune` on a Mac,
-  `~/.config/msgprune` on Linux, `%AppData%\msgprune` on Windows):
+  `~/.config/msgprune` on Linux, `%AppData%\msgprune` on Windows; directory `0700`, data files `0600`):
   - `session.json`, the pairing, including a copy of your Google sign-in. Treat it like a
-    password. `msgprune unpair` removes the pairing and the file.
-  - `inventory.json`, the scan: dates, sizes and types only, never message text.
-  - `journals/`, a record of every deletion.
+    password. `msgprune unpair` ends the pairing and deletes both `session.json` and
+    `session.json.ended`; if the phone revokes the pairing instead, msgprune retires
+    `session.json` to `session.json.ended`.
+  - `inventory.json`, the scan: dates, sizes and types only, never message text. If a file is
+    corrupt or unreadable, msgprune backs it up to `inventory.json.corrupt-<timestamp>` and errors
+    rather than silently overwriting it.
+  - `last-scan.txt`, the formatted summary of your most recent scan (`0600`).
+  - `journals/`, a JSON-lines record of every deletion run.
   - `extension/`, the browser extension's files, for you to add to your browser if you want it,
-    with the key (`install.json`) that ties it to this msgprune.
-  - `msgprune.log`, debug logs for troubleshooting: requests, timings and errors (an error can name
-    a conversation), never message text. Look through it before sharing it.
+    with the key (`install.json`, `0600`) that ties it to this msgprune.
+  - `msgprune.log`, debug logs for troubleshooting: raw `"data"` and `"evt"` protocol payloads are
+    automatically redacted (`redactWriter`), and message text is never logged (conversation names or
+    errors can still appear, so look through it before sharing).
+  - `demo/`, an isolated subfolder used when running with `--demo`.
 
 ## Safety
 
-- **Text is never deleted.** Only messages made entirely of attachments are candidates. Anything
-  with text, a subject line or a location stays, and so does media that was never downloaded.
+- **Text, drafts, failed, and undownloaded messages are never deleted.** Only messages made entirely
+  of attachments with an on-phone status allowlist (not text, subject lines, locations, drafts,
+  scheduled, sending, failed, canceled, deleted, or undownloaded media) are ever candidates.
 - **You see it first.** `prune` previews unless you add `--apply`, then asks you to type `delete`.
 - **It checks itself, at your phone's pace.** After each deletion, your phone sends Messages for
   Web a notice once it has actually done it, usually within a quarter of a second. msgprune waits
-  up to a second for that notice before the next deletion, so it goes about as fast as your phone
-  keeps up. If more than 25 deletions are ever waiting for notices, it pauses until the phone
-  catches up (deleting faster than the phone keeps up can jam Messages for Web for hours), and it
-  stops if the phone confirms nothing for 5 minutes. A phone that sends no notices gets its
-  deletions read back instead, and if one is still there, msgprune stops. It also stops after
-  five failed deletions in a row, or 25 refusals (a refusal is usually a message that's already
-  gone).
-- **Copies on request.** With `--save-to`, each file is downloaded and its size checked *before*
-  its message is deleted. If a download fails, that message is left alone.
+  up to 1 second (`noticeWait`) for that notice before the next deletion, so it goes about as fast
+  as your phone keeps up. If more than 25 deletions (`maxBehind`) are waiting for notices, it pauses
+  until pending drops below 5 (`resumeBelow`), and it stops if the phone confirms nothing for 5
+  minutes (`silenceStop`, with a 10-minute `lostAfter` window). A phone that sends no notices gets
+  its deletions read back instead (before deleting until a message is found on the phone, then
+  every 25 deletions, `verifyEvery`), stopping immediately on the first verified item that still
+  remains on the phone after 1 minute (`stillThereGrace`); if read-back fails to find any of the
+  first 5 (`maxUnseen`) messages beforehand, it logs `verify_unavailable` and stops read-back
+  checks. It also stops after 5 failed deletions in a row,
+  or 25 refusals (for a refusal, msgprune checks whether the message is still there before removing
+  it from `inventory.json`, reporting any already-deleted items separately).
+- **Hardened backups on request.** With `--save-to`, `prune` checks up front whether older
+  attachments lack a media key (showing the count in preview), enforces at least 5 GB free disk
+  space before writing, downloads to `.partial` files before atomic rename, rejects 0-byte cached
+  files, records every saved attachment with its SHA-256 digest in `index.csv`, and stops after 5
+  consecutive backup failures without deleting anything whose backup failed.
 - **Everything is logged** to a journal as it happens.
 
 ## FAQ
@@ -384,24 +417,36 @@ texting apps. Its README explains when it applies.
 ## Development
 
 ```bash
-go test ./...                                    # unit + end-to-end tests against the fake phone
-go run ./cmd/msgprune --demo                     # the app, on the demo phone
-node cmd/msgprune/testdata/extension/e2e.mjs     # the app and its extension together, in a throwaway Chrome
-python3 docs/screenshots/make_screenshots.py     # regenerate the terminal screenshots (needs Chrome)
-python3 docs/screenshots/make_app_screenshots.py # and the app's
+test -z "$(gofmt -l .)"                          # check Go formatting
+go vet ./...                                     # static analysis
+go test -race -count=1 ./...                     # Go unit + integration tests (fake phone)
+npm --prefix cmd/msgprune/extension test         # browser extension JS syntax & unit tests
+node cmd/msgprune/testdata/extension/e2e.mjs     # offline Web App + extension E2E in Chrome
+node e2e/run.mjs --tier all --strict             # full 4-tier opaque-box E2E suite (CLI, Web, Ext, ADB)
+go run ./cmd/msgprune --demo                     # launch the Web App on the demo phone
+python3 docs/screenshots/make_screenshots.py     # regenerate terminal screenshots (needs Chrome)
+python3 docs/screenshots/make_app_screenshots.py # regenerate Web App screenshots (needs Chrome)
 ```
 
-- `cmd/msgprune`: the commands, and the app (`app.go`, with its page in `cmd/msgprune/app/`).
-- `cmd/msgprune/extension`: the browser extension, and `extension.go`, msgprune's side of it. The
-  extension's rules are in `helper.js`, with tests in `cmd/msgprune/testdata/extension` that
-  `go test` runs too when Node is installed. `e2e.mjs --shots docs/images` also retakes the two
-  pictures of it above. To try it by hand, add it from the folder msgprune writes, not from the
-  source: the source has no key.
-- `internal/gm`: the connection to Google Messages (through libgm), plus the fake/demo phone.
-- `internal/scan`, `internal/prune`, `internal/report`: reading, deleting and reporting.
+- `cmd/msgprune`: CLI subcommands (`main.go`, `run.go`, `keeper.go`), local HTTP server (`app.go`),
+  embedded Web UI (`cmd/msgprune/app/`), and log redaction (`logredact.go`).
+- `cmd/msgprune/extension`: the MV3 browser extension (`helper.js`), and `extension.go`, msgprune's
+  side of it. Tests in `cmd/msgprune/testdata/extension` run via `npm --prefix cmd/msgprune/extension test`
+  (and offline in headless Chrome via `e2e.mjs` using `--fake-backend` + `--demo`; `e2e.mjs --shots docs/images`
+  retakes the two extension screenshots). To try the extension by hand, load it from the folder
+  msgprune writes, not from source (source has no `install.json` key).
+- `internal/gm`: `Backend` and `Source` interfaces, `LiveBackend` (`libgm`), and deterministic offline
+  `FakeBackend` (`fake.go`) + `--demo` dataset.
+- `internal/scan`, `internal/prune`, `internal/report`, `internal/signin`, `internal/ui`: incremental
+  scanning, rule matching & paced deletion/backup, summary reports, sign-in parsing, and terminal UI.
+- `adb/`: standalone Python `msgprune-adb` companion tool (`cd adb && python3 -m unittest discover -s tests -v`).
 
 For bug reports, `msgprune inspect` prints anonymized details about the attachments in your most
 recent conversations (types, sizes, dimensions; no names, numbers or text).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and the full test checklist,
+[SECURITY.md](SECURITY.md) for the security model and vulnerability reporting, and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, assumption audit, and safety invariants.
 
 Pushing a tag like `v0.2.0` builds release binaries for macOS, Linux and Windows
 (`.github/workflows/release.yml`). Issues and pull requests are welcome. Reports from real phones

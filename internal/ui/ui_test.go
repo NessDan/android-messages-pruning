@@ -1,23 +1,25 @@
 package ui
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestSizes(t *testing.T) {
-	for in, want := range map[string]int64{"5MB": 5e6, "1.5 GB": 1.5e9, "500kb": 5e5, "2MiB": 2 << 20, "123": 123} {
-		got, err := ParseSize(in)
-		if err != nil || got != want {
-			t.Errorf("ParseSize(%q) = %d, %v; want %d", in, got, err, want)
-		}
-	}
-	if _, err := ParseSize("lots"); err == nil {
-		t.Error("ParseSize accepted nonsense")
-	}
 	for n, want := range map[int64]string{999: "999 B", 2_340_000: "2.3 MB", 5_000_000: "5 MB", 216e9: "216 GB"} {
 		if got := Size(n); got != want {
 			t.Errorf("Size(%d) = %q, want %q", n, got, want)
+		}
+	}
+	for n, want := range map[uint64]string{0: "0 B", 999: "999 B", 5_000_000: "5 MB", math.MaxInt64 + 1: "9223372 TB", math.MaxUint64: "18446744 TB"} {
+		got := SizeUint64(n)
+		if got != want {
+			t.Errorf("SizeUint64(%d) = %q, want %q", n, got, want)
+		}
+		if strings.HasPrefix(got, "-") {
+			t.Errorf("SizeUint64(%d) wrapped negative: %q", n, got)
 		}
 	}
 	if got := Count(1234567); got != "1,234,567" {

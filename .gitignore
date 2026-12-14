@@ -1,6 +1,8 @@
 # Built binaries
 /msgprune
 /dist/
+/build/
+*.exe
 
 # The adb tool's local data: your messages metadata and attachment backups. Never commit these.
 data/

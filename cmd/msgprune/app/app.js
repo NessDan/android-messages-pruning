@@ -1,12 +1,21 @@
 "use strict";
 
+if (location.hostname === "localhost") {
+  const u = new URL(location.href);
+  u.hostname = "127.0.0.1";
+  location.replace(u.href);
+} else {
+  startApp();
+}
+
+function startApp() {
 // The key that lets this page talk to msgprune. It arrives in the address msgprune opened
 // (#k=...), is kept for this tab only, and is taken out of the address bar.
 const key = (() => {
   const m = location.hash.match(/k=([0-9a-f]+)/);
   if (m) {
     try { sessionStorage.setItem("msgprune-key", m[1]); } catch (_) { /* private mode: keep it in memory */ }
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", location.pathname + location.search);
     return m[1];
   }
   try { return sessionStorage.getItem("msgprune-key") || ""; } catch (_) { return ""; }
@@ -77,12 +86,15 @@ let misses = 0; // refreshes in a row that this page's msgprune didn't answer
 // refresh asks msgprune how things stand and shows it. It reports whether this page's msgprune
 // answered: after it's gone, whatever answers at its address gets nothing more from this page.
 async function refresh() {
+  if (quitting) return false;
   let next = null;
   let stranger = false;
   try {
     next = await api("state");
+    if (quitting) return false;
     stranger = !!state && next.instance !== state.instance;
   } catch (e) {
+    if (quitting) return false;
     stranger = e.status === 403;
   }
   if (!next || stranger) {
@@ -94,6 +106,7 @@ async function refresh() {
   misses = 0;
   state = next;
   if (!helper.looked) await findHelper();
+  if (quitting) return false;
   render();
   return true;
 }
@@ -101,6 +114,7 @@ async function refresh() {
 function busy() { return !!(state && state.job && state.job.running); }
 
 function render() {
+  if (quitting) return;
   const s = state;
   const job = s.job;
   showAlert(actionError || (job && !job.running && job.kind !== "pair" && job.error) || "");
@@ -142,6 +156,7 @@ function renderConnect(s) {
   const form = !job && !demo && !(connected && !connectAgain); // the ways to connect are showing
   $("connect-demo").hidden = !demo;
   $("connect-done").hidden = s.connection !== "paired" || !!job || connectAgain;
+  $("unpair-row").hidden = !((s.connection === "paired" || s.connection === "signin-ended") && !demo && !job);
   const intro = $("connect-intro");
   intro.hidden = !form;
   if (s.connection === "signin-ended") {
@@ -186,7 +201,7 @@ function renderConnect(s) {
   // A pairing that just failed: say so right here, with what's needed for another try still there.
   const last = s.job && s.job.kind === "pair" && !s.job.running ? s.job : null;
   let failed = connectError;
-  if (!failed && !helper.asking && last && last.error && !connected) {
+  if (!failed && !helper.asking && last && last.error && (!connected || connectAgain)) {
     failed = `That didn't work: ${last.error.replace(/[.!?]?$/, ".")} ` + ($("connect-paste").value.trim()
       ? "Your copied sign-in is still in the box, so press Connect to try again." : "Press Connect to try again.");
   }
@@ -277,6 +292,12 @@ function renderDelete(job) {
     lines.push(r.unconfirmed ? `The phone confirmed ${count(r.confirmed)}; ${count(r.unconfirmed)} weren't confirmed yet.`
       : "The phone confirmed every deletion.");
   }
+  if (r.alreadyGone) {
+    lines.push(`${plural(r.alreadyGone, "message was", "messages were")} already gone, most likely deleted by an earlier run that stopped before confirming it.`);
+  }
+  if (r.saved) {
+    lines.push(`Copies saved: ${plural(r.saved, "file", "files")}.`);
+  }
   if (r.failed) lines.push(`${plural(r.failed, "message", "messages")} couldn't be deleted, most likely because they were already gone.`);
   if (job.stopped) lines.push("Stopped early: delete again to carry on.");
   if (r.journal) lines.push("A record of what was deleted is in " + r.journal + ".");
@@ -284,6 +305,7 @@ function renderDelete(job) {
 }
 
 let signInShown = false;
+let signInSubmitting = false;
 let waitTried = false; // the extension has been asked on behalf of the run that's waiting
 let waitProblem = null; // why that didn't get msgprune a sign-in
 
@@ -292,14 +314,16 @@ function renderSignIn(s) {
   if (!s.signIn) {
     waitTried = false;
     waitProblem = null;
+    signInSubmitting = false;
     if (d.open && signInShown) d.close("done");
     return;
   }
   // The extension is asked first, without bothering anyone (see keepFresh).
   if (helper.found && !waitTried) return;
   $("signin-helper").hidden = !helper.found;
-  $("signin-helper-go").disabled = helper.busy;
+  $("signin-helper-go").disabled = helper.busy || signInSubmitting;
   $("signin-wait").hidden = !helper.asking;
+  $("signin-go").disabled = signInSubmitting;
   if (helper.found) {
     $("signin-title").textContent = "msgprune needs your Google sign-in again";
     $("signin-why").textContent = "Google ended the sign-in msgprune was using. msgprune is waiting, and will carry on where it stopped.";
@@ -311,6 +335,7 @@ function renderSignIn(s) {
   }
   if (!d.open) {
     $("signin-paste").value = "";
+    $("signin-error").textContent = "";
     $("signin-error").hidden = true;
     d.showModal();
     signInShown = true;
@@ -361,6 +386,7 @@ async function findHelper() {
   for (const id of (state.extension && state.extension.ids) || []) {
     helper.id = id;
     const hello = await helperSend({ type: "hello" });
+    if (quitting) return;
     if (hello && hello.ok && hello.helper === "msgprune") {
       helper.there = true;
       helper.found = await introduce(hello);
@@ -368,6 +394,7 @@ async function findHelper() {
     }
     helper.id = "";
   }
+  if (quitting) return;
   let checking = false;
   try {
     checking = sessionStorage.getItem("msgprune-helper-check") === "1";
@@ -476,7 +503,7 @@ function say(box, problem) {
 // the browser refreshes its sign-in every few minutes, and the old one stops working soon after.
 async function keepFresh() {
   const s = state;
-  if (!s || !helper.found || helper.busy || misses) return;
+  if (quitting || !s || !helper.found || helper.busy || misses) return;
   if (s.job && s.job.running && s.job.kind === "pair") return;
   const waiting = !!s.signIn; // a run has stopped for a sign-in: it gets asked for once, right away
   if (waiting) {
@@ -490,6 +517,7 @@ async function keepFresh() {
   let print = "";
   try {
     const r = await helperSignIn(false, waiting ? "" : helper.have);
+    if (quitting) { helper.busy = false; return; }
     print = r.print || "";
     if (!r.ok) {
       if (r.reason !== "not-allowed") problem = helperProblem(r);
@@ -503,9 +531,11 @@ async function keepFresh() {
     } else {
       if (waiting) lastWait = { print, at: Date.now() };
       await api("signin", { sealed: r.sealed });
+      if (quitting) { helper.busy = false; return; }
       helper.have = print;
     }
   } catch (e) {
+    if (quitting) { helper.busy = false; return; }
     problem = { text: e.message };
     if (print) helper.refused = { print, at: Date.now() };
   }
@@ -516,28 +546,32 @@ async function keepFresh() {
     helper.note = problem;
   }
   helper.busy = false;
+  if (quitting) return;
   await refresh(); // what msgprune says now, not what it said before it got the sign-in
 }
 
 // withHelper runs one of the page's "use the extension" buttons: the extension asks the person if
 // it has to, and use gets the sign-in. It returns what went wrong, if anything.
 async function withHelper(use) {
-  if (helper.busy) return null;
+  if (quitting || helper.busy) return null;
   helper.busy = helper.asking = true;
   render();
   let problem = null;
   try {
     const r = await helperSignIn(true);
     helper.asking = false;
+    if (quitting) { helper.busy = false; return null; }
     render();
     if (r.ok) {
       await use(r);
+      if (quitting) { helper.busy = false; return null; }
       helper.have = r.print;
       helper.note = null;
     } else {
       problem = helperProblem(r);
     }
   } catch (e) {
+    if (quitting) { helper.busy = false; return null; }
     problem = { text: e.message };
   }
   helper.busy = helper.asking = false;
@@ -547,10 +581,13 @@ async function withHelper(use) {
 // ----- report -------------------------------------------------------------------------------------
 
 async function loadReport() {
+  if (quitting) return;
   reportFor = state.scan.when;
   try {
     report = await api("report");
+    if (quitting) return;
   } catch (e) {
+    if (quitting) return;
     showAlert(e.message);
     return;
   }
@@ -560,6 +597,7 @@ async function loadReport() {
 }
 
 function bars(box, rows, label) {
+  rows = rows || [];
   const max = Math.max(1, ...rows.map((r) => r.count));
   box.replaceChildren(...rows.map((r) => {
     const fill = el("div", { class: "fill" });
@@ -582,34 +620,65 @@ function renderReport() {
   const t = $("space-convs");
   t.replaceChildren(el("tr", {}, el("th", { text: "Conversation" }), el("th", { class: "n", text: "Photos" }),
     el("th", { class: "n", text: "Videos" }), el("th", { class: "n", text: "Other" })),
-    ...r.convs.slice(0, 15).map((c) => el("tr", {}, el("td", { text: c.name + (c.group ? " (group)" : "") }),
+    ...(r.convs || []).slice(0, 15).map((c) => el("tr", {}, el("td", { text: c.name + (c.group ? " (group)" : "") }),
       el("td", { class: "n", text: count(c.photos) }), el("td", { class: "n", text: count(c.videos) }),
       el("td", { class: "n", text: count(c.other) }))));
 }
 
 // ----- clean up -----------------------------------------------------------------------------------
 
-const skipped = new Set();
+const selectedConvs = new Set();
+
+function updateConvSummary() {
+  const mode = $("conv-mode").value;
+  $("conv-summary").textContent = mode === "only" ? "Only clean these conversations" : "Leave some conversations alone";
+  $("skip-count").textContent = selectedConvs.size ? `(${selectedConvs.size})` : "";
+}
 
 function renderSkipList() {
   const box = $("skip-list");
-  box.replaceChildren(...(report.convs || []).map((c) => {
+  const q = $("conv-search").value.trim().toLowerCase();
+  const list = (report && report.convs) || [];
+  const filtered = q ? list.filter((c) => c.name.toLowerCase().includes(q)) : list;
+  updateConvSummary();
+  if (!filtered.length) {
+    box.replaceChildren(el("p", { class: "hint", text: list.length ? "No matching conversations." : "No conversations with deletable media." }));
+    return;
+  }
+  box.replaceChildren(...filtered.map((c) => {
     const cb = el("input", { type: "checkbox", value: c.id });
-    cb.checked = skipped.has(c.id);
+    cb.checked = selectedConvs.has(c.id);
     cb.addEventListener("change", () => {
-      if (cb.checked) skipped.add(c.id); else skipped.delete(c.id);
-      $("skip-count").textContent = skipped.size ? `(${skipped.size})` : "";
+      if (cb.checked) selectedConvs.add(c.id); else selectedConvs.delete(c.id);
+      updateConvSummary();
       schedulePreview();
     });
-    return el("label", { class: "check" }, cb, el("span", { text: `${c.name} · ${count(c.count)}` }));
+    const tags = [];
+    if (c.group) tags.push("group");
+    if (c.pinned) tags.push("pinned");
+    const tagText = tags.length ? ` (${tags.join(", ")})` : "";
+    return el("label", { class: "check" }, cb, el("span", { text: `${c.name}${tagText} · ${count(c.count)}` }));
   }));
 }
 
 function filters() {
+  const convMode = $("conv-mode").value;
+  const olderThan = $("older-than").value;
+  const rawLimit = $("limit").value.trim();
+  const parsedLimit = rawLimit === "" ? 0 : (/^\d+$/.test(rawLimit) ? parseInt(rawLimit, 10) : -1);
   return {
     kinds: [...document.querySelectorAll("input[name=kind]:checked")].map((i) => i.value),
-    olderThan: $("older-than").value,
-    skip: [...skipped],
+    olderThan,
+    before: olderThan === "custom" ? $("older-than-custom").value.trim() : "",
+    convMode,
+    only: convMode === "only" ? [...selectedConvs] : [],
+    skip: convMode === "skip" ? [...selectedConvs] : [],
+    limit: parsedLimit,
+    saveTo: $("save-to").value.trim(),
+    skipPinned: $("skip-pinned").checked,
+    groupMode: $("group-mode").value,
+    direction: $("direction").value,
+    protocol: $("protocol").value,
   };
 }
 
@@ -623,26 +692,46 @@ function schedulePreview() {
 }
 
 async function updatePreview() {
-  if (!state || !state.scan) return;
+  if (quitting || !state || !state.scan) return;
   const seq = ++previewSeq;
   const box = $("preview");
+  const go = $("delete-go");
   const f = filters();
-  if (!f.kinds.length) {
+  const fail = (msg) => {
     previewCount = 0;
-    box.replaceChildren(el("p", { text: "Pick at least one kind of attachment." }));
-    $("delete-go").disabled = true;
+    box.replaceChildren(el("p", { text: msg }));
+    go.disabled = true;
+    go.textContent = "Delete";
+  };
+  if (!f.kinds.length) {
+    fail("Pick at least one kind of attachment.");
+    return;
+  }
+  if (f.convMode === "only" && !f.only.length) {
+    fail("Pick at least one conversation.");
+    return;
+  }
+  if (f.olderThan === "custom" && !f.before) {
+    fail("Enter a custom date or age (for example 2024-01-31 or 90d).");
+    return;
+  }
+  if (f.limit < 0) {
+    fail("Safety limit must be a whole number 0 or greater.");
     return;
   }
   let p;
   try {
     p = await api("preview", f);
   } catch (e) {
+    if (quitting || seq !== previewSeq) return;
+    previewCount = 0;
+    go.disabled = true;
+    go.textContent = "Delete";
     box.replaceChildren(el("p", { class: "error", text: e.message }));
     return;
   }
-  if (seq !== previewSeq) return;
+  if (quitting || seq !== previewSeq) return;
   previewCount = p.count;
-  const go = $("delete-go");
   go.disabled = busy() || !p.count;
   if (!p.count) {
     go.textContent = "Delete";
@@ -655,9 +744,18 @@ async function updatePreview() {
     el("p", { class: "big", text: p.kinds }),
     el("p", { text: `From ${day(p.first)} to ${day(p.last)}.` }),
   ];
+  if (p.limit) {
+    parts.push(el("p", { class: "hint", text: `Limited to the oldest ${plural(p.limit, "message", "messages")}.` }));
+  }
   if (p.convs.length) {
     parts.push(el("p", { class: "hint", text: "Most from: " +
       p.convs.slice(0, 5).map((c) => `${c.name} (${count(c.count)})`).join(", ") + "." }));
+  }
+  if (p.backup) {
+    parts.push(el("p", { class: "hint", text: `Copies of ${plural(p.backup.downloadable, "message", "messages")} will be saved to ${p.backup.saveTo} first.` }));
+    if (p.backup.warning) {
+      parts.push(el("p", { class: "error", text: p.backup.warning }));
+    }
   }
   box.replaceChildren(...parts);
 }
@@ -669,8 +767,10 @@ async function act(fn) {
   try {
     await fn();
   } catch (e) {
+    if (quitting) return;
     actionError = e.message;
   }
+  if (quitting) return;
   refresh();
 }
 
@@ -679,17 +779,25 @@ let connectError = null; // why a Connect button didn't start, shown in the conn
 $("helper-go").addEventListener("click", async () => {
   connectError = null;
   connectError = await withHelper((r) => api("connect", { sealed: r.sealed, again: connectAgain }));
+  if (quitting) return;
   refresh();
 });
 $("keep-go").addEventListener("click", async () => {
   helper.note = await withHelper((r) => api("signin", { sealed: r.sealed }));
+  if (quitting) return;
   refresh();
 });
 $("signin-helper-go").addEventListener("click", async () => {
+  waitTried = true;
   waitProblem = await withHelper((r) => {
     lastWait = { print: r.print, at: Date.now() };
     return api("signin", { sealed: r.sealed });
   });
+  if (quitting) return;
+  if (!waitProblem) {
+    signInShown = false;
+    if ($("signin").open) $("signin").close("done");
+  }
   refresh();
 });
 $("helper-check").addEventListener("click", () => {
@@ -704,9 +812,10 @@ for (const b of document.querySelectorAll("[data-copy]")) b.addEventListener("cl
 async function copyText(button, text) {
   let done = "Copied";
   try { await navigator.clipboard.writeText(text); } catch (_) { done = "Couldn't copy"; }
+  if (quitting) return;
   if (!button.dataset.label) button.dataset.label = button.textContent;
   button.textContent = done;
-  setTimeout(() => { button.textContent = button.dataset.label; }, 1500);
+  setTimeout(() => { if (!quitting) button.textContent = button.dataset.label; }, 1500);
 }
 
 $("connect-go").addEventListener("click", async () => {
@@ -716,17 +825,57 @@ $("connect-go").addEventListener("click", async () => {
     if (!text) throw new Error("Paste the copied request first.");
     await api("connect", { signin: text, again: connectAgain });
   } catch (e) {
+    if (quitting) return;
     connectError = e.message;
   }
+  if (quitting) return;
   refresh();
 });
 $("connect-again").addEventListener("click", () => { connectAgain = true; render(); });
+$("unpair").addEventListener("click", () => { $("unpair-dialog").showModal(); });
+$("unpair-dialog").addEventListener("close", () => {
+  if ($("unpair-dialog").returnValue !== "ok") return;
+  act(async () => {
+    await api("unpair", {});
+    helperForget();
+    connectAgain = false;
+    connectError = null;
+    helper.note = null;
+  });
+});
 
 $("scan-go").addEventListener("click", () => act(() => api("scan", { refresh: $("scan-refresh").checked })));
 
 for (const b of document.querySelectorAll("[data-stop]")) b.addEventListener("click", () => act(() => api("stop", {})));
 
-for (const i of document.querySelectorAll("input[name=kind], #older-than")) i.addEventListener("change", schedulePreview);
+for (const i of document.querySelectorAll("input[name=kind], #skip-pinned, #group-mode, #direction, #protocol")) {
+  i.addEventListener("change", schedulePreview);
+}
+$("older-than").addEventListener("change", () => {
+  $("older-than-custom").hidden = $("older-than").value !== "custom";
+  schedulePreview();
+});
+for (const ev of ["input", "change"]) {
+  $("older-than-custom").addEventListener(ev, schedulePreview);
+  $("limit").addEventListener(ev, schedulePreview);
+  $("save-to").addEventListener(ev, schedulePreview);
+}
+$("limit-5").addEventListener("click", () => {
+  $("limit").value = "5";
+  schedulePreview();
+});
+$("conv-mode").addEventListener("change", () => {
+  updateConvSummary();
+  schedulePreview();
+});
+for (const ev of ["input", "search"]) {
+  $("conv-search").addEventListener(ev, renderSkipList);
+}
+$("conv-clear").addEventListener("click", () => {
+  selectedConvs.clear();
+  renderSkipList();
+  schedulePreview();
+});
 
 $("delete-go").addEventListener("click", () => {
   $("confirm-what").textContent = plural(previewCount, "message", "messages");
@@ -744,35 +893,63 @@ $("confirm").addEventListener("close", () => {
   act(() => api("delete", { ...filters(), confirm: word }));
 });
 
+$("signin-go").addEventListener("click", async () => {
+  if (signInSubmitting || quitting) return;
+  const paste = $("signin-paste").value.trim();
+  if (!paste) {
+    $("signin-error").textContent = "Paste the copied request first.";
+    $("signin-error").hidden = false;
+    return;
+  }
+  signInSubmitting = true;
+  $("signin-go").disabled = true;
+  $("signin-error").hidden = true;
+  try {
+    await api("signin", { signin: paste });
+    if (quitting) return;
+    $("signin-paste").value = "";
+    $("signin-error").textContent = "";
+    $("signin-error").hidden = true;
+    signInShown = false;
+    if ($("signin").open) $("signin").close("done");
+  } catch (e) {
+    if (quitting) return;
+    $("signin-error").textContent = e.message;
+    $("signin-error").hidden = false;
+  } finally {
+    signInSubmitting = false;
+    if (!quitting && $("signin-go")) $("signin-go").disabled = false;
+  }
+  if (!quitting) refresh();
+});
+
 $("signin").addEventListener("close", () => {
   const d = $("signin");
   signInShown = false;
-  if (d.returnValue === "ok") {
-    act(async () => {
-      try {
-        await api("signin", { signin: $("signin-paste").value.trim() });
-      } catch (e) {
-        // Ask again, with the reason.
-        d.showModal();
-        signInShown = true;
-        $("signin-error").textContent = e.message;
-        $("signin-error").hidden = false;
-      }
-    });
-  } else if (d.returnValue === "stop") {
+  if (d.returnValue === "stop") {
     act(() => api("stop", {}));
   }
 });
 
-$("quit").addEventListener("click", () => act(async () => {
+$("quit").addEventListener("click", async () => {
+  if (quitting) return;
   if (busy() && !confirm("msgprune is still working. Stop it and quit? (A scan or deletion keeps its place.)")) return;
-  await api("quit", {});
-  helperForget(); // the extension stops sharing the sign-in with this run
+  actionError = "";
+  try {
+    await api("quit", {});
+  } catch (e) {
+    if (quitting) return;
+    actionError = e.message;
+    refresh();
+    return;
+  }
   quitting = true;
   clearTimeout(timer);
+  clearTimeout(previewTimer);
+  helperForget(); // the extension stops sharing the sign-in with this run
   document.body.replaceChildren(el("main", {}, el("section", { class: "card" },
     el("h2", { text: "msgprune has stopped" }), el("p", { text: "You can close this tab. Run msgprune again whenever you like." }))));
-}));
+});
 
 // Poll quickly while something runs, slowly otherwise.
 let timer = 0;
@@ -786,3 +963,4 @@ function loop() {
   });
 }
 loop();
+}

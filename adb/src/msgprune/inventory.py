@@ -11,6 +11,7 @@ Where the data lives on Android
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -208,7 +209,8 @@ def _cache_path(data_dir: str) -> str:
 def load_size_cache(data_dir: str) -> dict:
     try:
         with open(_cache_path(data_dir), encoding="utf-8") as fh:
-            return json.load(fh)
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -216,9 +218,15 @@ def load_size_cache(data_dir: str) -> dict:
 def save_size_cache(data_dir: str, cache: dict) -> None:
     os.makedirs(data_dir, exist_ok=True)
     tmp = _cache_path(data_dir) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cache, fh)
-    os.replace(tmp, _cache_path(data_dir))
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        os.replace(tmp, _cache_path(data_dir))
+    except OSError:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        raise
 
 
 def measure_sizes(dev: Device, parts: list, data_dir: str, workers: int = 6) -> None:
@@ -227,7 +235,17 @@ def measure_sizes(dev: Device, parts: list, data_dir: str, workers: int = 6) -> 
     todo = []
     for p in parts:
         hit = cache.get(str(p.id))
-        if hit and hit[0] == p.mid and hit[1] == p.ct:
+        if (
+            isinstance(hit, list)
+            and len(hit) >= 3
+            and isinstance(hit[0], int)
+            and not isinstance(hit[0], bool)
+            and hit[0] == p.mid
+            and hit[1] == p.ct
+            and isinstance(hit[2], int)
+            and not isinstance(hit[2], bool)
+            and hit[2] >= 0
+        ):
             p.size = hit[2]
         else:
             todo.append(p)
@@ -262,12 +280,20 @@ def measure_sizes(dev: Device, parts: list, data_dir: str, workers: int = 6) -> 
                 if measured % 2000 == 0:
                     save_size_cache(data_dir, cache)
 
+    exc_in_flight = False
     try:
         dev.run_parallel(scripts, on_line, tag="sizes")
+    except BaseException:
+        exc_in_flight = True
+        raise
     finally:
         progress.finish()
-        save_size_cache(data_dir, cache)
         dev.shell("rm -f /data/local/tmp/msgprune/sizes_ids_*", check=False)
+        if exc_in_flight:
+            with contextlib.suppress(OSError):
+                save_size_cache(data_dir, cache)
+        else:
+            save_size_cache(data_dir, cache)
 
 
 def gather(dev: Device, data_dir: str, *, measure: bool = True, workers: int = 6,

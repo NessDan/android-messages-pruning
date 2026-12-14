@@ -11,11 +11,13 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -26,14 +28,106 @@ CHROME_CANDIDATES = [
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     shutil.which("google-chrome") or "", shutil.which("chromium") or "",
 ]
-WIDTH, HEIGHT = 980, 2700
+WIDTH, HEIGHT = 980, 3800
 
-# (file, top, height): parts of the page to keep. With the demo phone the page is laid out the same
-# way every time (at this width, "Clean up" starts at 1735 and the page ends at 2622).
-SHOTS = [
-    ("app-scan.png", 0, 1000),
-    ("app-cleanup.png", 1720, 902),
-]
+
+def _decode_png_rgb(path):
+    """Minimal pure-stdlib PNG reader returning (width, height, bpp, rows) for 8-bit RGB/RGBA PNGs."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat = 8, []
+    width = height = ctype = 0
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, ctype, *_ = struct.unpack(">IIBBBBB", chunk)
+            if depth != 8 or ctype not in (2, 6):
+                raise ValueError(f"unsupported PNG format depth={depth} ctype={ctype}")
+        elif kind == b"IDAT":
+            idat.append(chunk)
+        elif kind == b"IEND":
+            break
+    bpp = 3 if ctype == 2 else 4
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat))
+    rows = []
+    prev = bytearray(stride)
+    idx = 0
+    for _ in range(height):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        rows.append(row)
+        prev = row
+    return width, height, bpp, rows
+
+
+def compute_shots(full_png):
+    """Compute crop ranges dynamically from rendered card bounds in full.png."""
+    width, height, bpp, rows = _decode_png_rgb(full_png)
+    # In app.css, main is max-width 860px centered with 16px horizontal padding and 22px card padding.
+    # Scanning x=84 sits cleanly inside every card's left padding (pure white #ffffff on #f6f7f9 bg).
+    probe_x = min(width - 1, max(0, (width - 860) // 2 + 24))
+    bg = tuple(rows[0][0:3])
+    cards = []
+    in_card = False
+    start = 0
+    for y, row in enumerate(rows):
+        px = tuple(row[probe_x * bpp:probe_x * bpp + 3])
+        is_white = px == (255, 255, 255)
+        if is_white and not in_card:
+            start = y
+            in_card = True
+        elif not is_white and in_card:
+            if y - start >= 40:
+                cards.append((start, y))
+            in_card = False
+    if in_card and height - start >= 40:
+        cards.append((start, height))
+    if len(cards) < 4:
+        raise RuntimeError(f"expected 4 visible cards in {full_png}, found {cards}")
+
+    scan_bottom = cards[2][1]
+    clean_top, clean_bottom = cards[-1]
+    footer_bottom = clean_bottom
+    for y in range(clean_bottom, height):
+        row = rows[y]
+        for x in range(0, width, 4):
+            if tuple(row[x * bpp:x * bpp + 3]) != bg:
+                footer_bottom = y + 1
+                break
+
+    scan_height = min(height, scan_bottom + 14, clean_top - 2)
+    crop_top = max(0, clean_top - 16)
+    crop_height = min(height - crop_top, footer_bottom + 36 - crop_top)
+    return [
+        ("app-scan.png", 0, scan_height),
+        ("app-cleanup.png", crop_top, crop_height),
+    ]
 
 
 def chrome():
@@ -62,11 +156,13 @@ def main():
         if not key:
             sys.exit("the app didn't print its address")
 
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
         def api(path, body=None):
             req = urllib.request.Request(base + "/api/" + path, headers={"X-Msgprune-Key": key,
                                                                          "Content-Type": "application/json"},
                                          data=None if body is None else json.dumps(body).encode())
-            with urllib.request.urlopen(req) as r:
+            with opener.open(req) as r:
                 return json.load(r)
 
         def finish():
@@ -93,7 +189,7 @@ def main():
         os.makedirs(OUT, exist_ok=True)
         full = os.path.join(data, "full.png")
         screenshot(f"{base}/#k={key}", HEIGHT, full)
-        for name, top, keep in SHOTS:
+        for name, top, keep in compute_shots(full):
             # Crop by showing just that slice of the full screenshot on a page of its own.
             frame = os.path.join(data, "crop.html")
             with open(frame, "w") as f:

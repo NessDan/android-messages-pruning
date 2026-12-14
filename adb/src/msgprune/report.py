@@ -123,7 +123,7 @@ def scan_report(inv: Inventory, info: dict, survey: dict, top: int = 15) -> tupl
         per_thread[t][0] += 1
         per_thread[t][1] += p.size or 0
     ranked = sorted(per_thread.items(), key=lambda kv: -kv[1][1])
-    if ranked:
+    if top > 0 and ranked:
         add(f"  Biggest conversations by MMS attachments (top {min(top, len(ranked))} of {len(ranked):,})")
         for tid, (n, b) in ranked[:top]:
             t = inv.threads.get(tid)
@@ -154,7 +154,7 @@ def scan_report(inv: Inventory, info: dict, survey: dict, top: int = 15) -> tupl
     if gm and gm["data"] > 2 * max(total_media, 1):
         add(f"  Most of the space ({fmt_size(gm['data'])}) is inside Google Messages itself: RCS chat")
         add("  photos and videos. msgprune can't reach those (no app can, without rooting the phone).")
-        add("  See README.md, section \"RCS media\", for how to clear them.")
+        add("  See README.md, section \"Clearing RCS photos and videos\", for how to clear them.")
     elif gm:
         add("  A good share of the space is MMS attachments, which msgprune can remove.")
         add(f"  Google Messages' own storage ({fmt_size(gm['data'])}) is RCS media + its database.")

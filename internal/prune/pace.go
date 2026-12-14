@@ -16,12 +16,66 @@ var (
 	noticeWait  = time.Second      // wait this long for each deletion's notice, then go on
 	maxBehind   = 25               // more unconfirmed deletions than this: pause until the phone catches up
 	resumeBelow = 5                // ... to this many
-	lostAfter   = 2 * time.Minute  // a notice that hasn't come by then won't: that deletion stays unconfirmed
+	lostAfter   = 10 * time.Minute // a notice that hasn't come by then won't: that deletion stays unconfirmed
 	silenceStop = 5 * time.Minute  // no notice at all for this long, with deletions unconfirmed: stop
 	firstNotice = 30 * time.Second // no notice for the first deletion by then: the phone doesn't send them
 	finishWait  = 30 * time.Second // at the end, how long to wait for notices still on their way
 	noticeTick  = time.Second      // how often the status line updates while waiting
 )
+
+type pacing struct {
+	noticeWait      time.Duration
+	maxBehind       int
+	resumeBelow     int
+	lostAfter       time.Duration
+	silenceStop     time.Duration
+	firstNotice     time.Duration
+	finishWait      time.Duration
+	noticeTick      time.Duration
+	checkedPace     time.Duration
+	slowReadBack    time.Duration
+	cooldown        time.Duration
+	pollInterval    time.Duration
+	phoneWait       time.Duration
+	stillThereGrace time.Duration
+}
+
+func defaultPacing(fast bool) pacing {
+	if fast {
+		return pacing{
+			noticeWait:      50 * time.Millisecond,
+			maxBehind:       5,
+			resumeBelow:     1,
+			lostAfter:       time.Second,
+			silenceStop:     300 * time.Millisecond,
+			firstNotice:     50 * time.Millisecond,
+			finishWait:      100 * time.Millisecond,
+			noticeTick:      5 * time.Millisecond,
+			checkedPace:     time.Millisecond,
+			slowReadBack:    20 * time.Millisecond,
+			cooldown:        time.Millisecond,
+			pollInterval:    time.Millisecond,
+			phoneWait:       200 * time.Millisecond,
+			stillThereGrace: 50 * time.Millisecond,
+		}
+	}
+	return pacing{
+		noticeWait:      noticeWait,
+		maxBehind:       maxBehind,
+		resumeBelow:     resumeBelow,
+		lostAfter:       lostAfter,
+		silenceStop:     silenceStop,
+		firstNotice:     firstNotice,
+		finishWait:      finishWait,
+		noticeTick:      noticeTick,
+		checkedPace:     checkedPace,
+		slowReadBack:    slowReadBack,
+		cooldown:        cooldown,
+		pollInterval:    pollInterval,
+		phoneWait:       phoneWait,
+		stillThereGrace: stillThereGrace,
+	}
+}
 
 // pending is a deletion the phone accepted but hasn't confirmed yet.
 type pending struct {
@@ -31,13 +85,14 @@ type pending struct {
 
 type pacer struct {
 	notices     <-chan string
+	cfg         pacing
 	outstanding map[string]pending
 	lastConfirm time.Time // when a notice last confirmed one of this run's deletions
 	lost        int       // deletions whose notice never came (see lostAfter)
 }
 
-func newPacer(notices <-chan string) *pacer {
-	return &pacer{notices: notices, outstanding: map[string]pending{}}
+func newPacer(notices <-chan string, cfg pacing) *pacer {
+	return &pacer{notices: notices, cfg: cfg, outstanding: map[string]pending{}}
 }
 
 func (p *pacer) sent(id string, d pending) { p.outstanding[id] = d }
@@ -57,7 +112,7 @@ func (p *pacer) got(id string) bool {
 func (p *pacer) expire() []pending {
 	var gone []pending
 	for id, d := range p.outstanding {
-		if time.Since(d.sent) >= lostAfter {
+		if time.Since(d.sent) >= p.cfg.lostAfter {
 			delete(p.outstanding, id)
 			gone = append(gone, d)
 			p.lost++
@@ -69,7 +124,7 @@ func (p *pacer) expire() []pending {
 // silent reports whether the phone has stopped confirming: deletions are waiting, and no notice
 // has come for silenceStop.
 func (p *pacer) silent() bool {
-	return len(p.outstanding) > 0 && time.Since(p.lastConfirm) >= silenceStop
+	return len(p.outstanding) > 0 && time.Since(p.lastConfirm) >= p.cfg.silenceStop
 }
 
 // take handles the notices that have arrived and returns how many deletions they confirm.
@@ -91,7 +146,7 @@ func (p *pacer) take() int {
 // returns how many deletions the notices it got confirm (id's among them, if it came).
 func (p *pacer) waitFor(ctx context.Context, id string, within time.Duration, waiting func(time.Duration)) (int, bool) {
 	began := time.Now()
-	tick := time.NewTicker(noticeTick)
+	tick := time.NewTicker(p.cfg.noticeTick)
 	defer tick.Stop()
 	n := 0
 	for {

@@ -6,7 +6,7 @@
 //   - Attachments that were never downloaded or have expired aren't candidates (deleting them
 //     wouldn't free anything).
 //   - The first deletion is checked by reading the conversation back; if the phone says it
-//     deleted a message that is still there, the run stops. Every 50th deletion is re-checked.
+//     deleted a message that is still there, the run stops. Every 25th deletion is re-checked.
 //   - With --save-to, each attachment is downloaded and its size checked before its message is
 //     deleted; a message whose copy failed is left alone.
 //   - Everything done is written to a journal (JSON lines) as it happens.
@@ -14,15 +14,20 @@ package prune
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,8 +42,42 @@ type Filters struct {
 	Types      map[string]bool // image, video, audio, other
 	Before     time.Time       // only messages older than this; zero means any age
 	Only, Skip []string        // conversation names or numbers
+	OnlyIDs    map[string]bool // only these conversations, by ID
 	SkipIDs    map[string]bool // conversations to leave alone, by ID
+	SkipPinned bool
+	GroupMode  string // "", "all", "skip", "only"
+	Direction  string // "", "all", "sent", "received"
+	Protocol   string // "", "all", "rcs", "mms"
 	Limit      int
+}
+
+func normEnum(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// Validate checks that enum-style filter fields and media types contain supported values.
+func (f Filters) Validate() error {
+	for k := range f.Types {
+		if _, ok := typeNames[k]; !ok {
+			return fmt.Errorf("unknown media type %q (want image, video, audio, or other)", k)
+		}
+	}
+	switch normEnum(f.GroupMode) {
+	case "", "all", "skip", "only":
+	default:
+		return fmt.Errorf("unknown group mode %q (want all, skip, or only)", f.GroupMode)
+	}
+	switch normEnum(f.Direction) {
+	case "", "all", "sent", "received":
+	default:
+		return fmt.Errorf("unknown direction %q (want all, sent, or received)", f.Direction)
+	}
+	switch normEnum(f.Protocol) {
+	case "", "all", "rcs", "mms":
+	default:
+		return fmt.Errorf("unknown protocol %q (want all, rcs, or mms)", f.Protocol)
+	}
+	return nil
 }
 
 // DefaultFilters: photos and videos, any age, any conversation.
@@ -55,12 +94,31 @@ type Candidate struct {
 
 // Select returns the messages matching f, oldest first.
 func Select(inv *scan.Inventory, f Filters) []Candidate {
+	groupMode := normEnum(f.GroupMode)
+	direction := normEnum(f.Direction)
+	protocol := normEnum(f.Protocol)
 	var out []Candidate
 	for _, c := range inv.Convs {
+		if f.SkipPinned && c.Pinned {
+			continue
+		}
+		switch groupMode {
+		case "skip":
+			if c.IsGroup {
+				continue
+			}
+		case "only":
+			if !c.IsGroup {
+				continue
+			}
+		}
 		if len(f.Only) > 0 && !Matches(c.Conversation, f.Only) {
 			continue
 		}
 		if len(f.Skip) > 0 && Matches(c.Conversation, f.Skip) {
+			continue
+		}
+		if len(f.OnlyIDs) > 0 && !f.OnlyIDs[c.ID] {
 			continue
 		}
 		if f.SkipIDs[c.ID] {
@@ -69,6 +127,26 @@ func Select(inv *scan.Inventory, f Filters) []Candidate {
 		for _, m := range c.Items {
 			if m.HasText || !m.OnPhone || len(m.Media) == 0 {
 				continue
+			}
+			switch direction {
+			case "sent":
+				if !m.Outgoing {
+					continue
+				}
+			case "received":
+				if m.Outgoing {
+					continue
+				}
+			}
+			switch protocol {
+			case "rcs":
+				if m.Kind != "rcs" {
+					continue
+				}
+			case "mms":
+				if m.Kind != "mms" {
+					continue
+				}
 			}
 			size := m.MediaSize()
 			if len(f.Types) > 0 && !f.Types[m.Category()] {
@@ -160,6 +238,9 @@ func DescribeRules(f Filters) string {
 			kinds = append(kinds, typeNames[k][1])
 		}
 	}
+	if len(kinds) == 0 {
+		kinds = []string{"no media types"}
+	}
 	parts := []string{fmt.Sprintf("%s, in messages with no text", strings.Join(kinds, ", "))}
 	if f.Before.IsZero() {
 		parts = append(parts, "any age")
@@ -172,8 +253,32 @@ func DescribeRules(f Filters) string {
 	if len(f.Skip) > 0 {
 		parts = append(parts, "skipping conversations matching "+quoteList(f.Skip))
 	}
+	if len(f.OnlyIDs) > 0 {
+		parts = append(parts, "only "+ui.Plural(len(f.OnlyIDs), "conversation", "conversations"))
+	}
 	if len(f.SkipIDs) > 0 {
 		parts = append(parts, "skipping "+ui.Plural(len(f.SkipIDs), "conversation", "conversations"))
+	}
+	if f.SkipPinned {
+		parts = append(parts, "skipping pinned conversations")
+	}
+	switch normEnum(f.GroupMode) {
+	case "skip":
+		parts = append(parts, "skipping group chats")
+	case "only":
+		parts = append(parts, "group chats only")
+	}
+	switch normEnum(f.Direction) {
+	case "sent":
+		parts = append(parts, "sent only")
+	case "received":
+		parts = append(parts, "received only")
+	}
+	switch normEnum(f.Protocol) {
+	case "rcs":
+		parts = append(parts, "RCS only")
+	case "mms":
+		parts = append(parts, "MMS only")
 	}
 	return strings.Join(parts, "; ")
 }
@@ -199,6 +304,38 @@ func Kinds(cands []Candidate) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// BackupPlan summarizes how many candidates can be downloaded by --save-to.
+type BackupPlan struct {
+	Downloadable int
+	MissingKey   int
+	KnownBytes   int64
+}
+
+// CheckBackup inspects candidates for --save-to: attachments need a non-empty ID and decryption key.
+func CheckBackup(cands []Candidate) BackupPlan {
+	var bp BackupPlan
+	for _, c := range cands {
+		if len(c.Msg.Media) == 0 {
+			continue
+		}
+		ok := true
+		for _, m := range c.Msg.Media {
+			if m.ID == "" || len(m.Key) == 0 {
+				ok = false
+			}
+			if m.Size > 0 {
+				bp.KnownBytes += m.Size
+			}
+		}
+		if ok {
+			bp.Downloadable++
+		} else {
+			bp.MissingKey++
+		}
+	}
+	return bp
 }
 
 // PrintPlan shows what a prune would do.
@@ -257,6 +394,12 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 	fmt.Fprintln(w, "  For the space this frees, compare Settings > Apps > Messages > Storage before and after.")
 	if saveTo != "" {
 		fmt.Fprintf(w, "  A copy of each is downloaded to %s first.\n", ui.Home(saveTo))
+		bp := CheckBackup(cands)
+		if bp.MissingKey > 0 {
+			fmt.Fprintf(w, "  Warning: %s missing a download key and cannot be saved (%s downloadable).\n",
+				ui.Plural(bp.MissingKey, "message is", "messages are"),
+				ui.Plural(bp.Downloadable, "message is", "messages are"))
+		}
 	}
 }
 
@@ -276,10 +419,11 @@ type Options struct {
 	JournalDir string
 	SaveTo     string // optional folder for copies
 	Rules      string
-	Out        io.Writer
 	// NoCheck: for a phone that sends no deletion notices, don't read deletions back either (it's
 	// too slow to answer); trust its answer to each deletion and make one every checkedPace.
 	NoCheck bool
+	// FastTimers uses millisecond pacing timers locally without mutating package globals (for fake-backend tests).
+	FastTimers bool
 	// OnProgress, if set, hears how far the run is, with the status line.
 	OnProgress func(Progress)
 }
@@ -330,16 +474,16 @@ var (
 var errStillThere = errors.New("still listed")
 
 // readBack asks the phone whether msg is still there, asking again while it doesn't answer.
-func readBack(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) (bool, error) {
+func readBack(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration), cfg pacing) (bool, error) {
 	began := time.Now()
 	for {
 		present, err := src.StillThere(ctx, msg)
-		if err == nil || !gm.IsTransient(err) || time.Since(began) >= phoneWait {
+		if err == nil || !gm.IsTransient(err) || time.Since(began) >= cfg.phoneWait {
 			return present, err
 		}
 		waiting(time.Since(began))
 		select {
-		case <-time.After(pollInterval):
+		case <-time.After(cfg.pollInterval):
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
@@ -348,10 +492,10 @@ func readBack(ctx context.Context, src gm.Source, msg gm.Message, waiting func(t
 
 // confirmGone reads a just-deleted message back until the phone no longer lists it, giving a
 // busy phone stillThereGrace to apply a deletion it accepted.
-func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) error {
+func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration), cfg pacing) error {
 	var listed time.Time
 	for {
-		still, err := readBack(ctx, src, msg, waiting)
+		still, err := readBack(ctx, src, msg, waiting, cfg)
 		if err != nil {
 			return err
 		}
@@ -360,11 +504,11 @@ func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting fun
 		}
 		if listed.IsZero() {
 			listed = time.Now()
-		} else if time.Since(listed) >= stillThereGrace {
+		} else if time.Since(listed) >= cfg.stillThereGrace {
 			return errStillThere
 		}
 		select {
-		case <-time.After(stillThereGrace / 10):
+		case <-time.After(max(cfg.stillThereGrace/10, time.Millisecond)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -374,23 +518,23 @@ func confirmGone(ctx context.Context, src gm.Source, msg gm.Message, waiting fun
 // catchUp pauses until the phone reads msg back quickly again, so deletions don't pile up faster
 // than it works through them. A phone that answers, however slowly, after phoneWait gets the next
 // deletions anyway; one that stopped answering ends the run.
-func catchUp(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration)) error {
+func catchUp(ctx context.Context, src gm.Source, msg gm.Message, waiting func(time.Duration), cfg pacing) error {
 	began := time.Now()
 	for {
 		waiting(time.Since(began))
 		select {
-		case <-time.After(cooldown):
+		case <-time.After(cfg.cooldown):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		asked := time.Now()
 		_, err := src.StillThere(ctx, msg)
 		switch {
-		case err == nil && time.Since(asked) <= slowReadBack:
+		case err == nil && time.Since(asked) <= cfg.slowReadBack:
 			return nil
 		case err != nil && !gm.IsTransient(err):
 			return err
-		case time.Since(began) >= phoneWait:
+		case time.Since(began) >= cfg.phoneWait:
 			return err // nil if it answered, slowly
 		}
 	}
@@ -417,10 +561,56 @@ const (
 	maxRefusedInARow = 25
 )
 
+var (
+	minFreeAfterBackup uint64 = 5_000_000_000
+	diskFree                  = freeDiskBytes
+)
+
 // Apply deletes the candidates, in order.
 func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err error) {
 	if err := os.MkdirAll(o.JournalDir, 0o700); err != nil {
 		return res, err
+	}
+	var store *backupStore
+	if o.SaveTo != "" {
+		if err := os.MkdirAll(o.SaveTo, 0o700); err != nil {
+			return res, err
+		}
+		store, err = newBackupStore(o.SaveTo)
+		if err != nil {
+			return res, err
+		}
+		var need uint64
+		for _, c := range cands {
+			for n, m := range c.Msg.Media {
+				if m.Size <= 0 {
+					continue
+				}
+				if _, ok := validCachedBackup(backupTargetPath(o.SaveTo, c, n, m), m); ok {
+					continue
+				}
+				sz := uint64(m.Size)
+				if sz > math.MaxUint64-need {
+					need = math.MaxUint64
+				} else {
+					need += sz
+				}
+			}
+		}
+		free, derr := diskFree(o.SaveTo)
+		if derr != nil && !errors.Is(derr, errors.ErrUnsupported) {
+			return res, derr
+		}
+		if derr == nil {
+			needed := minFreeAfterBackup + need
+			if need > math.MaxUint64-minFreeAfterBackup {
+				needed = math.MaxUint64
+			}
+			if free < needed {
+				return res, fmt.Errorf("%w: not enough free disk space in %s (have %s, need %s plus %s spare)",
+					ErrStopped, ui.Home(o.SaveTo), ui.SizeUint64(free), ui.SizeUint64(need), ui.SizeUint64(minFreeAfterBackup))
+			}
+		}
 	}
 	res.Journal = filepath.Join(o.JournalDir, time.Now().Format("20060102-150405")+"-prune.jsonl")
 	jf, err := os.OpenFile(res.Journal, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -439,7 +629,8 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 	journal("run_start", map[string]any{"rules": o.Rules, "messages": len(cands), "save_to": o.SaveTo,
 		"no_check": o.NoCheck})
 
-	p := newPacer(o.Source.DeletedNotices())
+	cfg := defaultPacing(o.FastTimers)
+	p := newPacer(o.Source.DeletedNotices(), cfg)
 	mode := learning
 	var pacedSince time.Time // when deletions started waiting for notices
 	pacedCount := 0
@@ -468,16 +659,18 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 		}
 	}
 	start := time.Now()
-	refused, failed := 0, 0 // in a row
-	canVerify := false      // byReadBack: the read-back has found a message, so it can confirm deletions
-	unseen := 0             // byReadBack: messages it didn't find before that
+	lastInvSave := time.Now()
+	refused, failed, saveFailed := 0, 0, 0 // in a row
+	canVerify := false                     // byReadBack: the read-back has found a message, so it can confirm deletions
+	unseen := 0                            // byReadBack: messages it didn't find before that
 
 	accept := func(c Candidate, info map[string]any) {
 		res.Deleted++
 		c.Conv.RemoveItem(c.Msg.ID)
 		journal("deleted", info)
-		if o.SaveInv != nil && res.Deleted%25 == 0 {
+		if o.SaveInv != nil && res.Deleted%25 == 0 && time.Since(lastInvSave) >= 5*time.Second {
 			_ = o.SaveInv()
+			lastInvSave = time.Now()
 		}
 	}
 	confirmed := func(n int) {
@@ -529,21 +722,43 @@ loop:
 			show(i, fmt.Sprintf("%s · letting the phone catch up on deletions (%s)", status, ui.Duration(waited)))
 		}
 		info := map[string]any{"message": c.Msg.ID, "conversation": c.Conv.Name,
-			"time": c.Msg.Time.Format(time.RFC3339), "size": c.Size, "type": c.Msg.Category()}
+			"time": c.Msg.Time.Format(time.RFC3339), "type": c.Msg.Category()}
+		if c.Size > 0 {
+			info["size"] = c.Size
+		}
 
 		if o.SaveTo != "" {
-			files, err := saveCopies(ctx, o.Source, c, o.SaveTo)
+			if free, derr := diskFree(o.SaveTo); derr == nil && free < minFreeAfterBackup {
+				progress.Done("")
+				journal("save_failed", merge(info, map[string]any{"error": "not enough free disk space"}))
+				return res, fmt.Errorf("%w: free disk space in %s dropped below %s",
+					ErrStopped, ui.Home(o.SaveTo), ui.SizeUint64(minFreeAfterBackup))
+			}
+			files, err := saveCopies(ctx, o.Source, c, o.SaveTo, store)
+			if len(files) > 0 {
+				res.Saved += len(files)
+				journal("saved", merge(info, map[string]any{"files": files}))
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					res.Interrupted = true
 					break
 				}
+				if signedOut(err) {
+					progress.Done("")
+					journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
+					return res, err
+				}
 				res.Failed++
 				journal("save_failed", merge(info, map[string]any{"error": err.Error()}))
+				if saveFailed++; saveFailed >= maxFailedInARow {
+					progress.Done("")
+					return res, fmt.Errorf("%w: %d backups in a row failed (last: %v); run the same command again later",
+						ErrStopped, saveFailed, err)
+				}
 				continue
 			}
-			res.Saved += len(files)
-			journal("saved", merge(info, map[string]any{"files": files}))
+			saveFailed = 0
 		}
 
 		// Pace. Without notices, read the message back before deleting it: every message until
@@ -552,17 +767,22 @@ loop:
 		gone := false
 		switch {
 		case mode == byNotices:
+			if p.silent() {
+				progress.Done("")
+				return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
+					"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+			}
 			for _, d := range p.expire() {
 				journal("unconfirmed", d.info)
 			}
-			if len(p.outstanding) > maxBehind {
+			if len(p.outstanding) > cfg.maxBehind {
 				journal("paused", map[string]any{"unconfirmed": len(p.outstanding)})
 			}
-			for len(p.outstanding) > maxBehind || (p.silent() && len(p.outstanding) > resumeBelow) {
+			for len(p.outstanding) > cfg.maxBehind || p.silent() {
 				if p.silent() {
 					progress.Done("")
 					return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
-						"Run the same command again later to carry on", ErrStopped, ui.Duration(silenceStop))
+						"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
 				}
 				show(i, fmt.Sprintf("%s · letting the phone catch up (%d unconfirmed)", head, len(p.outstanding)))
 				select {
@@ -570,7 +790,12 @@ loop:
 					if p.got(id) {
 						confirmed(1)
 					}
-				case <-time.After(noticeTick):
+				case <-time.After(cfg.noticeTick):
+					if p.silent() {
+						progress.Done("")
+						return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
+							"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+					}
 					for _, d := range p.expire() {
 						journal("unconfirmed", d.info)
 					}
@@ -578,24 +803,24 @@ loop:
 					res.Interrupted = true
 					break loop
 				}
-				if len(p.outstanding) <= resumeBelow {
+				if len(p.outstanding) <= cfg.resumeBelow {
 					break
 				}
 			}
 		case mode == unchecked:
 			select {
-			case <-time.After(checkedPace):
+			case <-time.After(cfg.checkedPace):
 			case <-ctx.Done():
 				res.Interrupted = true
 				break loop
 			}
 		case check:
 			asked := time.Now()
-			present, err := readBack(ctx, o.Source, c.Msg, waiting)
+			present, err := readBack(ctx, o.Source, c.Msg, waiting, cfg)
 			if err == nil {
-				if took := time.Since(asked); took > slowReadBack {
+				if took := time.Since(asked); took > cfg.slowReadBack {
 					journal("phone_slow", merge(info, map[string]any{"read_back_seconds": int(took.Seconds())}))
-					err = catchUp(ctx, o.Source, c.Msg, catchingUp)
+					err = catchUp(ctx, o.Source, c.Msg, catchingUp, cfg)
 				}
 			}
 			if err != nil {
@@ -635,27 +860,43 @@ loop:
 				journal("connection_lost", merge(info, map[string]any{"error": err.Error()}))
 				return res, err
 			}
-			if gone && errors.Is(err, gm.ErrDeleteRefused) {
-				// Most likely deleted by an earlier run that stopped before it could confirm it.
-				res.AlreadyGone++
-				c.Conv.RemoveItem(c.Msg.ID)
-				journal("already_gone", info)
-				continue
-			}
-			res.Failed++
-			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
-			// A refusal is most likely a message that's already gone (deleted by a run that was cut
-			// off before it could confirm or save that), so it leaves the inventory, where it would
-			// fail again every run; a scan brings it back if it's still there. It takes many in a
-			// row to stop the run.
 			if errors.Is(err, gm.ErrDeleteRefused) {
-				c.Conv.RemoveItem(c.Msg.ID)
+				if !gone && !o.NoCheck {
+					present, checkErr := o.Source.StillThere(ctx, c.Msg)
+					if ctx.Err() != nil {
+						res.Interrupted = true
+						break
+					}
+					if checkErr != nil {
+						if signedOut(checkErr) {
+							progress.Done("")
+							journal("connection_lost", merge(info, map[string]any{"error": checkErr.Error()}))
+							return res, checkErr
+						}
+					} else if !present {
+						gone = true
+					}
+				}
+				if gone {
+					// Confirmed missing on the phone (most likely deleted by an earlier cut-off run).
+					res.AlreadyGone++
+					c.Conv.RemoveItem(c.Msg.ID)
+					journal("already_gone", info)
+					refused = 0
+					continue
+				}
+				res.Failed++
+				journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
 				if refused++; refused >= maxRefusedInARow {
 					progress.Done("")
 					return res, fmt.Errorf("%w: the phone refused %d deletions in a row (last: %v); run the same command again later",
 						ErrStopped, refused, err)
 				}
-			} else if failed++; failed >= maxFailedInARow {
+				continue
+			}
+			res.Failed++
+			journal("delete_failed", merge(info, map[string]any{"error": err.Error()}))
+			if failed++; failed >= maxFailedInARow {
 				progress.Done("")
 				return res, fmt.Errorf("%w: %d deletions in a row failed (last: %v); run the same command again later",
 					ErrStopped, failed, err)
@@ -668,7 +909,7 @@ loop:
 		case learning:
 			// Does this phone confirm deletions with notices? The first one tells.
 			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
-			n, ok := p.waitFor(ctx, c.Msg.ID, firstNotice, confirming)
+			n, ok := p.waitFor(ctx, c.Msg.ID, cfg.firstNotice, confirming)
 			confirmed(n)
 			if ok {
 				mode = byNotices
@@ -688,7 +929,7 @@ loop:
 				journal("checking", map[string]any{"by": "nothing"})
 				continue
 			}
-			if err := confirmGone(ctx, o.Source, c.Msg, waiting); err != nil {
+			if err := confirmGone(ctx, o.Source, c.Msg, waiting, cfg); err != nil {
 				if ctx.Err() != nil {
 					res.Interrupted = true
 					break loop
@@ -704,7 +945,7 @@ loop:
 			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
 			accept(c, info)
 			pacedCount++
-			n, _ := p.waitFor(ctx, c.Msg.ID, noticeWait, confirming)
+			n, _ := p.waitFor(ctx, c.Msg.ID, cfg.noticeWait, confirming)
 			confirmed(n)
 			if ctx.Err() != nil {
 				res.Interrupted = true
@@ -712,7 +953,7 @@ loop:
 			}
 		case byReadBack:
 			if check && canVerify && !gone {
-				if err := confirmGone(ctx, o.Source, c.Msg, waiting); err != nil {
+				if err := confirmGone(ctx, o.Source, c.Msg, waiting, cfg); err != nil {
 					if ctx.Err() != nil {
 						res.Interrupted = true
 						break loop
@@ -730,7 +971,7 @@ loop:
 
 	// Wait for the last notices, for as long as they keep coming (up to finishWait between two).
 	if mode == byNotices && !res.Interrupted {
-		deadline := time.Now().Add(finishWait)
+		deadline := time.Now().Add(cfg.finishWait)
 	wait:
 		for len(p.outstanding) > 0 && time.Now().Before(deadline) {
 			show(len(cands), fmt.Sprintf("Deleted %s/%s · waiting for the phone to confirm the last %d",
@@ -739,9 +980,9 @@ loop:
 			case id := <-p.notices:
 				if p.got(id) {
 					confirmed(1)
-					deadline = time.Now().Add(finishWait) // still coming: keep waiting
+					deadline = time.Now().Add(cfg.finishWait) // still coming: keep waiting
 				}
-			case <-time.After(noticeTick):
+			case <-time.After(cfg.noticeTick):
 			case <-ctx.Done():
 				res.Interrupted = true
 				break wait
@@ -779,8 +1020,10 @@ func safeName(s string, max int) string {
 	return s
 }
 
+var safeExt = regexp.MustCompile(`^\.[a-z0-9]{1,5}$`)
+
 func extFor(m gm.Media) string {
-	if ext := strings.ToLower(filepath.Ext(m.Name)); len(ext) > 1 && len(ext) <= 6 {
+	if ext := strings.ToLower(filepath.Ext(strings.TrimSpace(m.Name))); safeExt.MatchString(ext) {
 		return ext
 	}
 	switch m.MimeType {
@@ -797,26 +1040,229 @@ func extFor(m gm.Media) string {
 	return ".bin"
 }
 
-// saveCopies downloads every attachment of a message and checks the byte counts.
-func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string) ([]string, error) {
-	dir := filepath.Join(root, safeName(c.Conv.Name, 80))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+var indexHeader = []string{"filename", "conv_id", "msg_id", "timestamp", "mime", "bytes", "sha256"}
+
+type indexEntry struct {
+	bytes string
+	sum   string
+}
+
+type backupStore struct {
+	root      string
+	indexPath string
+	known     map[string]indexEntry
+}
+
+func newBackupStore(root string) (*backupStore, error) {
+	s := &backupStore{
+		root:      root,
+		indexPath: filepath.Join(root, "index.csv"),
+		known:     map[string]indexEntry{},
+	}
+	fh, err := os.Open(s.indexPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	} else if err != nil {
 		return nil, err
 	}
+	defer fh.Close()
+	r := csv.NewReader(fh)
+	rows, err := r.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", s.indexPath, err)
+	}
+	for i, row := range rows {
+		if i == 0 && len(row) > 0 && row[0] == "filename" {
+			continue
+		}
+		if len(row) > 0 && row[0] != "" {
+			var e indexEntry
+			if len(row) >= 7 {
+				e = indexEntry{bytes: row[5], sum: row[6]}
+			}
+			s.known[row[0]] = e
+		}
+	}
+	return s, nil
+}
+
+func (s *backupStore) has(rel string) bool {
+	_, ok := s.known[rel]
+	return ok
+}
+
+func (s *backupStore) record(rel, convID, msgID string, ts time.Time, mimeType string, size int64, sum string, replace bool) error {
+	sizeStr := strconv.FormatInt(size, 10)
+	row := []string{
+		rel,
+		convID,
+		msgID,
+		ts.Format(time.RFC3339),
+		mimeType,
+		sizeStr,
+		sum,
+	}
+	if prev, ok := s.known[rel]; ok {
+		if !replace || (prev.bytes == sizeStr && prev.sum == sum) {
+			return nil
+		}
+		return s.replaceRow(rel, row, indexEntry{bytes: sizeStr, sum: sum})
+	}
+	fh, err := os.OpenFile(s.indexPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	st, err := fh.Stat()
+	if err != nil {
+		fh.Close()
+		return err
+	}
+	cw := csv.NewWriter(fh)
+	if st.Size() == 0 {
+		if err := cw.Write(indexHeader); err != nil {
+			fh.Close()
+			return err
+		}
+	}
+	if err := cw.Write(row); err != nil {
+		fh.Close()
+		return err
+	}
+	cw.Flush()
+	err = cw.Error()
+	if cerr := fh.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		s.known[rel] = indexEntry{bytes: sizeStr, sum: sum}
+	}
+	return err
+}
+
+func (s *backupStore) replaceRow(rel string, row []string, entry indexEntry) error {
+	fh, err := os.Open(s.indexPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			delete(s.known, rel)
+			ts, _ := time.Parse(time.RFC3339, row[3])
+			sz, _ := strconv.ParseInt(row[5], 10, 64)
+			return s.record(rel, row[1], row[2], ts, row[4], sz, row[6], false)
+		}
+		return err
+	}
+	rows, err := csv.NewReader(fh).ReadAll()
+	fh.Close()
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", s.indexPath, err)
+	}
+	out := make([][]string, 0, len(rows)+1)
+	start := 0
+	if len(rows) > 0 && len(rows[0]) > 0 && rows[0][0] == "filename" {
+		out = append(out, rows[0])
+		start = 1
+	} else {
+		out = append(out, indexHeader)
+	}
+	replaced := false
+	for _, r := range rows[start:] {
+		if len(r) > 0 && r[0] == rel {
+			if !replaced {
+				out = append(out, row)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	if !replaced {
+		out = append(out, row)
+	}
+	tmp := s.indexPath + ".tmp"
+	wf, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	cw := csv.NewWriter(wf)
+	err = cw.WriteAll(out)
+	if cerr := wf.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.indexPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	s.known[rel] = entry
+	return nil
+}
+
+func backupTargetPath(root string, c Candidate, n int, m gm.Media) string {
+	dir := filepath.Join(root, safeName(c.Conv.Name, 80))
 	dirLabel := "received"
 	if c.Msg.Outgoing {
 		dirLabel = "sent"
 	}
+	name := fmt.Sprintf("%s_%s_%s", c.Msg.Time.Format("2006-01-02_15-04-05"), dirLabel, safeName(c.Msg.ID, 40))
+	if len(c.Msg.Media) > 1 {
+		name += fmt.Sprintf("_%d", n+1)
+	}
+	return filepath.Join(dir, name+extFor(m))
+}
+
+func validCachedBackup(path string, m gm.Media) (os.FileInfo, bool) {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, false
+	}
+	if m.Size > 0 {
+		return st, st.Size() == m.Size
+	}
+	return st, st.Size() > 0
+}
+
+func hashFile(path string) (string, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer fh.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, fh); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// saveCopies downloads every attachment of a message, verifies byte counts, writes atomically via
+// .partial, and records SHA-256 checksums in index.csv.
+func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string, store *backupStore) ([]string, error) {
+	dir := filepath.Join(root, safeName(c.Conv.Name, 80))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
 	var files []string
 	for n, m := range c.Msg.Media {
-		name := fmt.Sprintf("%s_%s_%s", c.Msg.Time.Format("2006-01-02_15-04-05"), dirLabel, safeName(c.Msg.ID, 40))
-		if len(c.Msg.Media) > 1 {
-			name += fmt.Sprintf("_%d", n+1)
+		path := backupTargetPath(root, c, n, m)
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			rel = filepath.Base(path)
 		}
-		path := filepath.Join(dir, name+extFor(m))
-		// Only a size the phone reported can check a download; most older sizes are estimates.
-		known := m.Size > 0 && !m.Estimated
-		if st, err := os.Stat(path); err == nil && (!known || st.Size() == m.Size) {
+		rel = filepath.ToSlash(rel)
+
+		knownSize := m.Size > 0
+		if st, ok := validCachedBackup(path, m); ok {
+			if store != nil && !store.has(rel) {
+				sum, herr := hashFile(path)
+				if herr != nil {
+					return files, herr
+				}
+				if aerr := store.record(rel, c.Conv.ID, c.Msg.ID, c.Msg.Time, m.MimeType, st.Size(), sum, false); aerr != nil {
+					return files, aerr
+				}
+			}
 			files = append(files, path) // saved on an earlier run (a copy gets its name only once complete)
 			continue
 		}
@@ -830,22 +1276,33 @@ func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string) ([
 			body.Close()
 			return files, err
 		}
-		written, err := io.Copy(f, body)
+		h := sha256.New()
+		written, err := io.Copy(io.MultiWriter(f, h), body)
 		body.Close()
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
-		if err == nil && known && written != m.Size {
+		if err == nil && knownSize && written != m.Size {
 			err = fmt.Errorf("got %d bytes, expected %d", written, m.Size)
 		}
+		if err == nil && !knownSize && written == 0 {
+			err = errors.New("downloaded 0 bytes")
+		}
 		if err != nil {
-			os.Remove(tmp)
+			_ = os.Remove(tmp)
 			return files, err
 		}
 		if err := os.Rename(tmp, path); err != nil {
+			_ = os.Remove(tmp)
 			return files, err
 		}
 		_ = os.Chtimes(path, c.Msg.Time, c.Msg.Time)
+		if store != nil {
+			sum := hex.EncodeToString(h.Sum(nil))
+			if err := store.record(rel, c.Conv.ID, c.Msg.ID, c.Msg.Time, m.MimeType, written, sum, true); err != nil {
+				return files, err
+			}
+		}
 		files = append(files, path)
 	}
 	return files, nil

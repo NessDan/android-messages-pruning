@@ -48,15 +48,27 @@ Run "msgprune <command> -h" for a command's options.
 `
 
 type common struct {
-	dataDir string
-	demo    bool
-	verbose bool
+	dataDir     string
+	demo        bool
+	verbose     bool
+	fakeBackend bool
+	fakeConfig  string
+	fastTimers  bool
+	paste       bool
+	backend     gm.Backend
 	// The app sets these: how a run gets a fresh copy of the Google sign-in, and where notices
 	// go. The commands leave them nil and ask, or print, in the terminal.
-	getSignIn func(ctx context.Context, midRun bool) (map[string]string, error)
+	getSignIn func(ctx context.Context, midRun bool, validate func(map[string]string) error) (map[string]string, error)
 	notify    func(msg string)
 	// signIn passes the newest copy of the Google sign-in on to each connection.
 	signIn keeper
+}
+
+func (c *common) gmBackend() gm.Backend {
+	if c.backend != nil {
+		return c.backend
+	}
+	return gm.LiveBackend{}
 }
 
 // say passes a notice on to the person.
@@ -72,6 +84,38 @@ func (c *common) register(fs *flag.FlagSet) {
 	fs.StringVar(&c.dataDir, "data-dir", "", "where msgprune keeps its pairing, scan and journals (default: your config folder)")
 	fs.BoolVar(&c.demo, "demo", false, "use a made-up demo phone instead of yours")
 	fs.BoolVar(&c.verbose, "verbose", false, "print debug logs")
+	fs.BoolVar(&c.fakeBackend, "fake-backend", false, "use the offline fake phone backend (for testing)")
+	fs.StringVar(&c.fakeConfig, "fake-config", "", "JSON config or file path for --fake-backend")
+}
+
+func (c *common) initBackend() error {
+	if c.backend != nil {
+		return nil
+	}
+	if strings.TrimSpace(c.fakeConfig) != "" && !c.fakeBackend {
+		c.fakeBackend = true
+	}
+	if c.demo && c.fakeBackend {
+		return errors.New("cannot combine --demo and --fake-backend")
+	}
+	if !c.fakeBackend {
+		return nil
+	}
+	spec := strings.TrimSpace(c.fakeConfig)
+	if spec == "" {
+		spec = strings.TrimSpace(os.Getenv("MSGPRUNE_FAKE_CONFIG"))
+	}
+	cfg, err := gm.LoadFakeConfig(spec)
+	if err != nil {
+		return err
+	}
+	fb, err := gm.NewFakeBackend(c.dir(), cfg)
+	if err != nil {
+		return err
+	}
+	c.backend = fb
+	c.fastTimers = cfg.FastTimers
+	return nil
 }
 
 func (c *common) dir() string {
@@ -121,26 +165,27 @@ func notice(msg string) {
 
 // open connects to the phone (or the demo phone).
 func (c *common) open(ctx context.Context, log zerolog.Logger) (gm.Source, bool, error) {
-	if c.demo {
+	if c.demo && c.backend == nil {
 		src, err := gm.DemoPhone(c.path("demo-state.json"))
 		return src, false, err
 	}
+	b := c.gmBackend()
 	session := c.path("session.json")
 	if fresh := c.signIn.latest(); fresh != nil {
 		// A fresher sign-in may have arrived while nothing was connected to take it.
-		if err := gm.StoreSignIn(session, fresh); err != nil && !errors.Is(err, gm.ErrNotPaired) {
+		if err := b.StoreSignIn(session, fresh); err != nil && !errors.Is(err, gm.ErrNotPaired) {
 			log.Warn().Err(err).Msg("Couldn't save the fresher sign-in")
 		}
 	}
 	fmt.Fprint(os.Stderr, "Connecting to your phone… ")
-	cli, err := gm.Open(ctx, session, log, c.say)
+	src, err := b.Open(ctx, session, log, c.say)
 	if err != nil {
 		fmt.Fprintln(os.Stderr)
 		return nil, false, err
 	}
 	fmt.Fprintln(os.Stderr, "connected.")
-	c.signIn.attach(cli)
-	return cli, cli.Restoring(), nil
+	c.signIn.attach(src)
+	return src, src.Restoring(), nil
 }
 
 type stringList []string
@@ -165,7 +210,7 @@ func run(args []string) int {
 			return 0
 		}
 		pre = append(pre, args[0])
-		if (args[0] == "--data-dir" || args[0] == "-data-dir") && len(args) > 1 {
+		if (args[0] == "--data-dir" || args[0] == "-data-dir" || args[0] == "--fake-config" || args[0] == "-fake-config") && len(args) > 1 {
 			pre = append(pre, args[1])
 			args = args[1:]
 		}
@@ -245,6 +290,10 @@ func cmdPair(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
+	c.paste = *paste
 	if c.demo {
 		demoPair()
 		return nil
@@ -252,11 +301,12 @@ func cmdPair(ctx context.Context, args []string) error {
 	session := c.path("session.json")
 	log, closeLog := c.logger()
 	defer closeLog()
+	b := c.gmBackend()
 	if *qrMode {
-		return pairWithQR(ctx, session, log, *png)
+		return pairWithQR(ctx, b, session, log, *png)
 	}
 	var reuse map[string]string
-	if gm.HasPairing(session) && !*force {
+	if b.HasPairing(session) && !*force {
 		// Already paired: just give the pairing a fresh sign-in (no emoji), and check it still works.
 		cookies, err := refreshSignIn(ctx, &c, log, false)
 		if err == nil {
@@ -285,20 +335,21 @@ func cmdPair(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	err = gm.PairWithGoogle(ctx, session, log, cookies,
-		func(email string) {
+	err = b.PairWithGoogle(ctx, session, log, cookies, gm.PairCallbacks{
+		OnAccount: func(email string) {
 			fmt.Printf("  Signed in as %s.\n\n", email)
 			fmt.Println("Step 2 of 2: confirm on your phone")
 			fmt.Println("  Looking for your phone…")
 		},
-		func(emoji string) {
+		OnEmoji: func(emoji string) {
 			fmt.Println("  Your phone should now show a pairing request in Google Messages, with a few")
 			fmt.Println("  emoji to choose from (open Messages on the phone if you don't see it). Tap this one:")
 			fmt.Println()
 			fmt.Printf("        %s\n", emoji)
 			fmt.Println()
 			fmt.Println("  Waiting for your phone (the request lasts a couple of minutes)… Ctrl-C to cancel")
-		}, nil)
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -381,13 +432,32 @@ func readCopiedSignIn(ctx context.Context, paste bool) (map[string]string, error
 	}
 }
 
+func isRetryableSignInErr(err error) bool {
+	return errors.Is(err, gm.ErrSignInNotRecognised) ||
+		errors.Is(err, gm.ErrWrongAccount) ||
+		errors.Is(err, gm.ErrNetwork)
+}
+
 // refreshSignIn gives the existing pairing a freshly copied Google sign-in and checks it connects.
 // midRun is true when it interrupts a scan or prune.
 func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bool) (map[string]string, error) {
 	var cookies map[string]string
+	var email string
 	var err error
 	if c.getSignIn != nil {
-		cookies, err = c.getSignIn(ctx, midRun)
+		cookies, err = c.getSignIn(ctx, midRun, func(try map[string]string) error {
+			e, err := c.gmBackend().RefreshSignIn(ctx, c.path("session.json"), log, try)
+			if err != nil {
+				return err
+			}
+			email = e
+			c.signIn.put(try)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		c.say("Signed in again as " + email + ".")
 	} else {
 		fmt.Println()
 		if midRun {
@@ -400,19 +470,21 @@ func refreshSignIn(ctx context.Context, c *common, log zerolog.Logger, midRun bo
 		fmt.Println("     (skip this if it's still open).")
 		fmt.Println("  2. Reload the page (Cmd-R on a Mac, Ctrl-R on Windows).")
 		fmt.Println("  3. Right-click \"config?pli=1\" > Copy > Copy all as cURL, then press Enter here (Ctrl-C to stop).")
-		cookies, err = readCopiedSignIn(ctx, false)
-	}
-	if err != nil {
-		return nil, err
-	}
-	email, err := gm.RefreshSignIn(ctx, c.path("session.json"), log, cookies)
-	if err != nil {
-		return cookies, err
-	}
-	c.signIn.put(cookies)
-	if c.getSignIn != nil {
-		c.say("Signed in again as " + email + ".")
-	} else {
+		for {
+			cookies, err = readCopiedSignIn(ctx, !midRun && c.paste)
+			if err != nil {
+				return nil, err
+			}
+			email, err = c.gmBackend().RefreshSignIn(ctx, c.path("session.json"), log, cookies)
+			if err == nil {
+				break
+			}
+			if !midRun || !isRetryableSignInErr(err) {
+				return cookies, err
+			}
+			fmt.Printf("  That didn't work: %v\n  Try again.\n", err)
+		}
+		c.signIn.put(cookies)
 		fmt.Printf("  Signed in again as %s.\n", email)
 	}
 	if midRun {
@@ -491,7 +563,7 @@ func demoPair() {
 	fmt.Println("(Demo: nothing was opened or paired. Try: msgprune --demo scan)")
 }
 
-func pairWithQR(ctx context.Context, session string, log zerolog.Logger, png string) error {
+func pairWithQR(ctx context.Context, b gm.Backend, session string, log zerolog.Logger, png string) error {
 	tty := ui.IsTerminal(os.Stdout)
 	show := func(code string, attempt int) {
 		pairScreen(code, attempt, tty)
@@ -504,7 +576,7 @@ func pairWithQR(ctx context.Context, session string, log zerolog.Logger, png str
 			}
 		}
 	}
-	if err := gm.Pair(ctx, session, log, show, 10); err != nil {
+	if err := b.PairWithQR(ctx, session, log, show, 10); err != nil {
 		return err
 	}
 	if tty {
@@ -550,6 +622,12 @@ func cmdScan(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *top < 0 {
+		return errors.New("--top must be 0 or greater")
+	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
 	*pageSize = min(max(*pageSize, 1), 100)
 	log, closeLog := c.logger()
 	defer closeLog()
@@ -587,6 +665,12 @@ func cmdPrune(ctx context.Context, args []string) error {
 	var only, skip stringList
 	fs.Var(&only, "only", "only conversations whose name or number matches (repeatable)")
 	fs.Var(&skip, "skip", "leave conversations whose name or number matches alone (repeatable)")
+	skipPinned := fs.Bool("skip-pinned", false, "skip pinned conversations")
+	skipGroups := fs.Bool("skip-groups", false, "skip group chats")
+	onlyGroups := fs.Bool("only-groups", false, "only include group chats")
+	groups := fs.String("groups", "all", "filter group chats: all, skip, or only")
+	direction := fs.String("direction", "all", "filter by direction: all, sent, or received")
+	protocol := fs.String("protocol", "all", "filter by protocol: all, rcs, or mms")
 	limit := fs.Int("limit", 0, "stop after the oldest this many messages (try 5 first)")
 	apply := fs.Bool("apply", false, "actually delete (otherwise this only previews)")
 	yes := fs.Bool("yes", false, "don't ask for confirmation")
@@ -596,8 +680,14 @@ func cmdPrune(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q (options start with --)", fs.Arg(0))
+	}
+	if *limit < 0 {
+		return errors.New("--limit must be 0 or greater")
 	}
 	f := def
 	var err error
@@ -626,7 +716,35 @@ func cmdPrune(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	var groupsSet bool
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "groups" {
+			groupsSet = true
+		}
+	})
+	var groupChoices int
+	if *skipGroups {
+		groupChoices++
+		f.GroupMode = "skip"
+	}
+	if *onlyGroups {
+		groupChoices++
+		f.GroupMode = "only"
+	}
+	if groupsSet {
+		groupChoices++
+		f.GroupMode = *groups
+	}
+	if groupChoices > 1 {
+		return errors.New("cannot combine --skip-groups, --only-groups, and --groups")
+	}
+	f.SkipPinned = *skipPinned
+	f.Direction = *direction
+	f.Protocol = *protocol
 	f.Only, f.Skip, f.Limit = only, skip, *limit
+	if err := f.Validate(); err != nil {
+		return err
+	}
 
 	inv, err := scan.Load(c.path("inventory.json"))
 	if err != nil {
@@ -673,8 +791,10 @@ func cmdPrune(ctx context.Context, args []string) error {
 	defer closeLog()
 	res, applyErr := c.runPrune(ctx, log, inv, cands, pruneRun{SaveTo: *saveTo, NoCheck: *noCheck, Rules: prune.DescribeRules(f)})
 	fmt.Println()
-	if res.Deleted > 0 || res.Failed > 0 {
-		fmt.Printf("Deleted %s. No message with text was touched.\n", ui.Plural(res.Deleted, "message", "messages"))
+	if res.Deleted > 0 || res.Failed > 0 || res.AlreadyGone > 0 {
+		if res.Deleted > 0 || res.Failed > 0 {
+			fmt.Printf("Deleted %s. No message with text was touched.\n", ui.Plural(res.Deleted, "message", "messages"))
+		}
 		if res.AlreadyGone > 0 {
 			fmt.Printf("%s already gone, most likely deleted by an earlier run that stopped before confirming it.\n",
 				ui.Plural(res.AlreadyGone, "message was", "messages were"))
@@ -724,11 +844,16 @@ func cmdStatus(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
+	b := c.gmBackend()
+	session := c.path("session.json")
 	if c.demo {
 		fmt.Println("Demo mode: using a made-up phone.")
-	} else if _, err := os.Stat(c.path("session.json")); err == nil {
+	} else if b.HasActiveSignIn(session) {
 		fmt.Println("Paired with a phone.")
-	} else if gm.HasPairing(c.path("session.json")) {
+	} else if b.HasPairing(session) {
 		fmt.Println("Paired, but msgprune's Google sign-in needs refreshing: run `msgprune pair` (no emoji needed).")
 	} else {
 		fmt.Println("Not paired yet: run `msgprune pair`.")
@@ -763,13 +888,16 @@ func cmdUnpair(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
 	if c.demo {
 		fmt.Println("Demo mode has nothing to unpair.")
 		return nil
 	}
 	log, closeLog := c.logger()
 	defer closeLog()
-	err := gm.Unpair(ctx, c.path("session.json"), log)
+	err := c.gmBackend().Unpair(ctx, c.path("session.json"), log)
 	if errors.Is(err, gm.ErrNotPaired) {
 		fmt.Println("Not paired; nothing to do.")
 		return nil
@@ -795,6 +923,9 @@ func cmdInspect(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := c.initBackend(); err != nil {
+		return err
+	}
 	log, closeLog := c.logger()
 	defer closeLog()
 	src, _, err := c.open(ctx, log)
@@ -802,7 +933,7 @@ func cmdInspect(ctx context.Context, args []string) error {
 		return err
 	}
 	defer src.Close()
-	cli, ok := src.(*gm.Client)
+	cli, ok := src.(gm.Inspector)
 	if !ok {
 		return errors.New("inspect needs a real phone")
 	}

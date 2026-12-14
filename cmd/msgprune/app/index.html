@@ -30,8 +30,11 @@
         <button type="button" id="keep-go" class="secondary">Keep msgprune signed in</button>
         <span id="keep-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
       </div>
-      <button type="button" class="link" id="connect-again">Connect again</button>
+      <div class="row">
+        <button type="button" class="link" id="connect-again">Connect again</button>
+      </div>
     </div>
+    <p id="unpair-row" hidden><button type="button" class="link" id="unpair">Unpair from this phone</button></p>
     <div id="connect-demo" hidden>
       <p class="ok">This is the demo phone: made-up conversations, so you can try everything safely.</p>
     </div>
@@ -186,13 +189,63 @@
           <option value="6mo">6 months</option>
           <option value="1y">A year</option>
           <option value="2y">2 years</option>
+          <option value="custom">Custom date…</option>
         </select>
+        <input type="text" id="older-than-custom" placeholder="YYYY-MM-DD or 90d" hidden aria-label="Custom cutoff">
+      </fieldset>
+      <fieldset>
+        <legend>Which messages</legend>
+        <label class="check"><input type="checkbox" id="skip-pinned"> Skip pinned conversations</label>
+        <label class="field">Groups
+          <select id="group-mode">
+            <option value="all">All conversations</option>
+            <option value="skip">Skip group chats</option>
+            <option value="only">Group chats only</option>
+          </select>
+        </label>
+        <label class="field">Direction
+          <select id="direction">
+            <option value="all">Sent &amp; received</option>
+            <option value="sent">Sent only</option>
+            <option value="received">Received only</option>
+          </select>
+        </label>
+        <label class="field">Protocol
+          <select id="protocol">
+            <option value="all">RCS &amp; MMS</option>
+            <option value="rcs">RCS only</option>
+            <option value="mms">MMS only</option>
+          </select>
+        </label>
       </fieldset>
     </div>
     <details id="skip-box">
-      <summary>Leave some conversations alone <span id="skip-count"></span></summary>
+      <summary><span id="conv-summary">Leave some conversations alone</span> <span id="skip-count"></span></summary>
+      <div class="row conv-controls">
+        <select id="conv-mode" aria-label="Conversation filter mode">
+          <option value="skip">Leave selected alone (skip)</option>
+          <option value="only">Only selected conversations</option>
+        </select>
+        <input type="search" id="conv-search" placeholder="Filter conversations…" aria-label="Filter conversations">
+        <button type="button" class="small secondary" id="conv-clear">Clear</button>
+      </div>
       <div id="skip-list" class="skip-list"></div>
     </details>
+    <div class="choices extra-choices">
+      <fieldset>
+        <legend>Safety limit (optional)</legend>
+        <div class="row tight">
+          <input type="number" id="limit" min="0" step="1" placeholder="No limit" aria-label="Maximum messages to delete">
+          <button type="button" class="small secondary" id="limit-5">Try 5 oldest</button>
+        </div>
+        <p class="hint">Start with 5, then check them on your phone before deleting more.</p>
+      </fieldset>
+      <fieldset>
+        <legend>Save copies first (optional)</legend>
+        <input type="text" id="save-to" placeholder="Optional backup folder path" spellcheck="false" autocomplete="off" aria-label="Backup folder path">
+        <p class="hint">Downloads each photo, video or file into this folder before deleting it.</p>
+      </fieldset>
+    </div>
     <div id="preview" class="preview" aria-live="polite"></div>
     <div class="row">
       <button type="button" id="delete-go" class="danger" disabled>Delete</button>
@@ -241,7 +294,18 @@
     <p id="signin-error" class="error" hidden></p>
     <div class="row end">
       <button value="stop" class="secondary" id="signin-stop">Stop instead</button>
-      <button value="ok" class="primary" id="signin-go">Carry on</button>
+      <button type="button" class="primary" id="signin-go">Carry on</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="unpair-dialog">
+  <form method="dialog">
+    <h2>Unpair from your phone?</h2>
+    <p>msgprune will forget its connection to your phone. Your last scan and any saved backups stay on this computer.</p>
+    <div class="row end">
+      <button value="cancel" class="secondary">Cancel</button>
+      <button value="ok" id="unpair-go" class="danger">Unpair</button>
     </div>
   </form>
 </dialog>

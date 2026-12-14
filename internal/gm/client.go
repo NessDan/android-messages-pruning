@@ -32,7 +32,6 @@ import (
 const (
 	conversationPageSize = 100
 	messagePageSize      = 100
-	readyTimeout         = 90 * time.Second
 	rpcTimeout           = 90 * time.Second
 	qrLifetime           = 30 * time.Second
 
@@ -42,8 +41,37 @@ const (
 	slowRepliesSeen = 3
 )
 
-// Notice is a message for the person running msgprune (phone offline, battery low, ...).
-type Notice func(string)
+var (
+	readyTimeout       = 90 * time.Second
+	httpClientSettings = exhttp.SensibleClientSettings
+)
+
+// LiveBackend implements Backend using Google Messages' real web relay via libgm.
+type LiveBackend struct{}
+
+func (LiveBackend) HasPairing(sessionPath string) bool      { return HasPairing(sessionPath) }
+func (LiveBackend) HasActiveSignIn(sessionPath string) bool { return HasActiveSignIn(sessionPath) }
+func (LiveBackend) Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice Notice) (Source, error) {
+	return Open(ctx, sessionPath, log, notice)
+}
+func (LiveBackend) PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string, cb PairCallbacks) error {
+	return PairWithGoogle(ctx, sessionPath, log, cookies, cb.OnAccount, cb.OnEmoji, cb.OnConfirmed)
+}
+func (LiveBackend) PairWithQR(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
+	return Pair(ctx, sessionPath, log, showQR, maxAttempts)
+}
+func (LiveBackend) CheckSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
+	return CheckSignIn(ctx, sessionPath, log, cookies)
+}
+func (LiveBackend) RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
+	return RefreshSignIn(ctx, sessionPath, log, cookies)
+}
+func (LiveBackend) StoreSignIn(sessionPath string, cookies map[string]string) error {
+	return StoreSignIn(sessionPath, cookies)
+}
+func (LiveBackend) Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
+	return Unpair(ctx, sessionPath, log)
+}
 
 // Client is a Source backed by a real phone.
 type Client struct {
@@ -70,12 +98,20 @@ type Client struct {
 	closed        atomic.Bool
 }
 
+func classifyFetchConfigErr(err error) error {
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return fmt.Errorf("%w: %w", ErrNetwork, err)
+	}
+	return fmt.Errorf("%w: %w", ErrSignInRejected, err)
+}
+
 // Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
 // showQR is called with the code to display (a fresh one every 30 seconds).
 func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
 	ctx = log.WithContext(ctx)
 	auth := libgm.NewAuthData()
-	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli := libgm.NewClient(auth, nil, log, httpClientSettings)
 	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
 	paired := make(chan *gmproto.PairedData, 1)
 	callback := func(data *gmproto.PairedData) {
@@ -86,6 +122,13 @@ func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR fu
 	}
 	cli.PairCallback.Store(&callback)
 	if err := cli.FetchConfig(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			return fmt.Errorf("%w: %w", ErrNetwork, err)
+		}
 		return fmt.Errorf("couldn't reach Google Messages (is this computer online?): %w", err)
 	}
 	pollCtx, cancel := context.WithCancel(ctx)
@@ -132,10 +175,13 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 	ctx = log.WithContext(ctx) // libgm logs pairing steps to the context's logger
 	auth := libgm.NewAuthData()
 	auth.SetCookies(cookies)
-	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli := libgm.NewClient(auth, nil, log, httpClientSettings)
 	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
 	if err := cli.FetchConfig(ctx); err != nil {
-		return fmt.Errorf("Google didn't accept the sign-in: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return classifyFetchConfigErr(err)
 	}
 	email := cli.Config.GetDeviceInfo().GetEmail()
 	if email == "" {
@@ -180,16 +226,31 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 	return nil
 }
 
+func removeSessionFiles(sessionPath string) error {
+	for _, p := range []string{sessionPath, sessionPath + ".ended"} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Unpair ends the pairing on the phone's side and deletes the saved session.
 func Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
 	auth, err := loadAuth(sessionPath)
 	if err != nil {
-		return err
+		if !errors.Is(err, ErrNotPaired) {
+			log.Warn().Err(err).Str("path", sessionPath).Msg("Removed damaged session file during unpair")
+		}
+		if rmErr := removeSessionFiles(sessionPath); rmErr != nil {
+			return rmErr
+		}
+		return ErrNotPaired
 	}
-	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli := libgm.NewClient(auth, nil, log, httpClientSettings)
 	unpairErr := cli.Unpair(ctx)
-	if err := os.Remove(sessionPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if rmErr := removeSessionFiles(sessionPath); rmErr != nil {
+		return rmErr
 	}
 	return unpairErr
 }
@@ -207,9 +268,19 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	}
 	c := &Client{auth: auth, path: sessionPath, log: log, notice: notice,
 		ready: make(chan struct{}), fatal: make(chan error, 4), deleted: make(chan string, 4096)}
-	c.cli = libgm.NewClient(auth, nil, log.Hook(&decodeFailures{c: c}), exhttp.SensibleClientSettings)
+	c.cli = libgm.NewClient(auth, nil, log.Hook(&decodeFailures{c: c}), httpClientSettings)
 	c.cli.SetEventHandler(c.handleEvent)
 	if err := c.cli.FetchConfig(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isCredentialError(err) {
+			return nil, c.credentialError()
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			return nil, fmt.Errorf("%w: %w", ErrNetwork, err)
+		}
 		log.Warn().Err(err).Msg("Fetching the Messages for web config failed; continuing")
 	} else if auth.IsGoogleAccount() && c.cli.Config.GetDeviceInfo().GetEmail() == "" {
 		return nil, ErrSignInEnded
@@ -249,6 +320,9 @@ func (c *Client) noAnswer() error {
 
 // Restoring reports whether the phone said Messages is still restoring from a backup.
 func (c *Client) Restoring() bool { return c.restoring.Load() }
+
+// SetPageSize sets how many messages to ask for per request (<=0 uses default).
+func (c *Client) SetPageSize(n int64) { c.PageSize = n }
 
 func (c *Client) say(key, msg string) {
 	if key != "" {
@@ -504,6 +578,8 @@ func (c *Client) DeleteMessage(ctx context.Context, msg Message) error {
 // once: a phone that's behind on deletions answers late, and asking again only adds to its queue,
 // so the caller decides when to ask again.
 func (c *Client) StillThere(ctx context.Context, msg Message) (bool, error) {
+	// Per mautrix-gmessages (pkg/connector/backfill.go), Cursor.LastItemTimestamp uses milliseconds
+	// even though Message.Timestamp is microseconds; +1ms puts the cursor right after msg.
 	cursor := &gmproto.Cursor{LastItemTimestamp: msg.Time.UnixMilli() + 1}
 	var resp *gmproto.ListMessagesResponse
 	err := c.try(ctx, "checking a message", 1, func(ctx context.Context) (err error) {
@@ -584,17 +660,20 @@ var errNotGoogleSignIn = errors.New("this pairing doesn't use a Google sign-in; 
 
 // signedInAs asks Google whose sign-in auth carries. want, if set, is the account it has to be.
 func signedInAs(ctx context.Context, log zerolog.Logger, auth *libgm.AuthData, want string) (string, error) {
-	cli := libgm.NewClient(auth, nil, log, exhttp.SensibleClientSettings)
+	cli := libgm.NewClient(auth, nil, log, httpClientSettings)
 	cli.SetEventHandler(func(evt any) {})
 	if err := cli.FetchConfig(ctx); err != nil {
-		return "", fmt.Errorf("Google didn't accept the sign-in: %w", err)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", classifyFetchConfigErr(err)
 	}
 	email := cli.Config.GetDeviceInfo().GetEmail()
 	if email == "" {
 		return "", ErrSignInNotRecognised
 	}
 	if want != "" && !strings.EqualFold(want, email) {
-		return email, fmt.Errorf("that sign-in is for %s, but msgprune was paired using %s", email, want)
+		return email, fmt.Errorf("%w: that sign-in is for %s, but msgprune was paired using %s", ErrWrongAccount, email, want)
 	}
 	return email, nil
 }
@@ -670,6 +749,12 @@ func HasPairing(sessionPath string) bool {
 		}
 	}
 	return false
+}
+
+// HasActiveSignIn reports whether there's an active saved session file (not ended).
+func HasActiveSignIn(sessionPath string) bool {
+	_, err := loadAuth(sessionPath)
+	return err == nil
 }
 
 // retireSession moves a session Google no longer accepts out of the way, so `msgprune pair`
@@ -772,11 +857,12 @@ func writeAuth(path string, auth *libgm.AuthData) error {
 // while, or a dropped connection. Reconnecting and trying again later usually works.
 func IsTransient(err error) bool {
 	if err == nil || errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) || errors.Is(err, ErrNotPaired) ||
+		errors.Is(err, ErrSignInRejected) || errors.Is(err, ErrWrongAccount) || errors.Is(err, ErrPairingReplaced) ||
 		errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, libgm.ErrPhoneNotResponding) || errors.Is(err, ErrNoResponse) || errors.Is(err, ErrConnectionLost) ||
-		errors.Is(err, context.DeadlineExceeded) {
+		errors.Is(err, ErrNetwork) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var netErr net.Error
@@ -834,20 +920,38 @@ func convertConversation(conv *gmproto.Conversation, folder string) Conversation
 		Members:  members,
 		Folder:   folder,
 		LastTime: time.UnixMicro(conv.GetLastMessageTimestamp()),
+		Pinned:   conv.GetPinned(),
+		Unread:   conv.GetUnread(),
 	}
 }
 
+func isOnPhoneStatus(s gmproto.MessageStatusType) bool {
+	switch s {
+	case gmproto.MessageStatusType_OUTGOING_COMPLETE,
+		gmproto.MessageStatusType_OUTGOING_DELIVERED,
+		gmproto.MessageStatusType_OUTGOING_DISPLAYED,
+		gmproto.MessageStatusType_INCOMING_COMPLETE,
+		gmproto.MessageStatusType_INCOMING_DELIVERED,
+		gmproto.MessageStatusType_INCOMING_DISPLAYED:
+		return true
+	}
+	return false
+}
+
 func convertMessage(m *gmproto.Message, convID string) Message {
-	status := int32(m.GetMessageStatus().GetStatus())
+	rawStatus := m.GetMessageStatus().GetStatus()
+	status := int32(rawStatus)
 	msg := Message{
 		ID:             m.GetMessageID(),
 		ConversationID: firstNonEmpty(m.GetConversationID(), convID),
 		Time:           time.UnixMicro(m.GetTimestamp()),
 		Outgoing:       status >= 1 && status < 100,
-		// Statuses 200+ are tombstones ("X joined", "message deleted", ...), not messages.
-		System: status >= 200,
-		// 101-107: incoming media that was never downloaded, failed, or has expired.
-		OnPhone: !(status >= 101 && status <= 107) && m.GetType() != 3,
+		// Statuses 200+ are tombstones ("X joined", "message deleted", ...), and 23/117 are deleted placeholders.
+		System: status >= 200 ||
+			rawStatus == gmproto.MessageStatusType_OUTGOING_DELETED ||
+			rawStatus == gmproto.MessageStatusType_INCOMING_DELETED,
+		// Only completed outgoing/incoming statuses (1, 2, 11, 100, 108, 109) with downloaded media (Type != 3) live on the phone.
+		OnPhone: isOnPhoneStatus(rawStatus) && m.GetType() != 3,
 	}
 	switch m.GetType() {
 	case 1:

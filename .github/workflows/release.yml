@@ -1,7 +1,8 @@
 name: release
 
 # Push a tag like v0.2.0 to build msgprune for macOS, Linux and Windows and attach the
-# binaries to a GitHub release.
+# binaries to a GitHub release. (Companion adb/msgprune-adb is pure Python stdlib and runs
+# directly from the repository checkout without compiled binaries.)
 on:
   push:
     tags: ["v*"]
@@ -17,8 +18,11 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Test
-        run: go test ./...
+      - name: Check formatting, vet & test
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
       - name: Build
         run: |
           mkdir -p dist
@@ -36,7 +40,7 @@ jobs:
               tar -C build -czf "dist/$name.tar.gz" "$name"
             fi
           done
-          (cd dist && sha256sum * > SHA256SUMS.txt)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}

@@ -45,8 +45,12 @@ func (c *common) runScan(ctx context.Context, log zerolog.Logger, inv *scan.Inve
 		} else {
 			fmt.Fprintf(os.Stderr, "\n! %v\n  Trying again in a minute (Ctrl-C to stop; the scan keeps its place either way).\n", err)
 		}
+		wait := time.Minute
+		if c.fastTimers {
+			wait = 10 * time.Millisecond
+		}
 		select {
-		case <-time.After(time.Minute):
+		case <-time.After(wait):
 			return true
 		case <-ctx.Done():
 			return false
@@ -70,16 +74,14 @@ func (c *common) runScan(ctx context.Context, log zerolog.Logger, inv *scan.Inve
 			}
 			return restoring, err
 		}
-		if cli, ok := src.(*gm.Client); ok && r.PageSize > 0 {
-			cli.PageSize = int64(r.PageSize)
+		if r.PageSize > 0 {
+			src.SetPageSize(int64(r.PageSize))
 		}
 		// Only the first pass honours Refresh; after a sign-in refresh, carry on where it stopped.
 		st, err := scan.Run(ctx, src, inv, scan.Options{Refresh: r.Refresh && firstPass, Workers: r.Workers,
 			Save: func() error { return inv.Save(invPath) }, OnProgress: r.OnProgress})
 		firstPass = false
-		if cli, ok := src.(*gm.Client); ok {
-			restoring = restoring || rs || cli.Restoring()
-		}
+		restoring = restoring || rs || src.Restoring()
 		src.Close()
 		log.Info().Int("conversations", st.Conversations).Int("reread", st.Reread).Int("reused", st.Reused).
 			Int("messages", st.Messages).Dur("took", st.Duration).Int("workers", r.Workers).
@@ -136,8 +138,8 @@ func (c *common) runPrune(ctx context.Context, log zerolog.Logger, inv *scan.Inv
 			JournalDir: c.path("journals"),
 			SaveTo:     r.SaveTo,
 			NoCheck:    r.NoCheck,
+			FastTimers: c.fastTimers,
 			Rules:      r.Rules,
-			Out:        os.Stdout,
 			OnProgress: r.OnProgress,
 		})
 		src.Close()

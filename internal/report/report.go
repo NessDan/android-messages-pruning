@@ -100,7 +100,7 @@ func Scan(inv *scan.Inventory, top int, restoring bool) string {
 	}
 	w("")
 
-	if len(convs) > 0 {
+	if top > 0 && len(convs) > 0 {
 		sort.Slice(convs, func(i, j int) bool {
 			if a, b := convs[i].Total(), convs[j].Total(); a != b {
 				return a > b

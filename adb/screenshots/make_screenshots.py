@@ -48,15 +48,15 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 PROGRESS = re.compile(r"^(Measuring attachment sizes|Backing up|Pruning): [\d,]+/[\d,]+ \(\d+%\)")
 
 
-def run(cmd, env, typed=None):
+def run(cmd, env, typed=None, cwd=PROJECT):
     if typed is None:
-        cp = subprocess.run(["sh", "-c", cmd], cwd=PROJECT, env=env, stdout=subprocess.PIPE,
+        cp = subprocess.run(["sh", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=1800)
         return cp.stdout.decode("utf-8", "replace")
-    return run_in_terminal(cmd, env, expect="anything else to cancel: ", reply=typed)
+    return run_in_terminal(cmd, env, expect="anything else to cancel: ", reply=typed, cwd=cwd)
 
 
-def run_in_terminal(cmd, env, expect, reply):
+def run_in_terminal(cmd, env, expect, reply, cwd=PROJECT):
     """Run cmd on a pseudo-terminal and type `reply` once `expect` shows up, like a person would."""
     master, slave = pty.openpty()
 
@@ -64,7 +64,7 @@ def run_in_terminal(cmd, env, expect, reply):
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    proc = subprocess.Popen(["sh", "-c", cmd], cwd=PROJECT, env=env, stdin=slave, stdout=slave,
+    proc = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, env=env, stdin=slave, stdout=slave,
                             stderr=slave, preexec_fn=make_controlling_tty)
     os.close(slave)
     out, sent = b"", False
@@ -204,9 +204,9 @@ def main():
     if "--diagram-only" in sys.argv:
         return
     phone = tempfile.mkdtemp(prefix="msgprune-demo-phone-")
-    demo_paths = [os.path.join(PROJECT, d, DEMO_DIR) for d in ("data", "backups")]
-    for p in demo_paths:  # only ever the demo phone's folders
-        shutil.rmtree(p, ignore_errors=True)
+    work = tempfile.mkdtemp(prefix="msgprune-demo-work-")
+    data_dir = os.path.join(work, "data", DEMO_DIR)
+    backup_dir = os.path.join(work, "backups", DEMO_DIR)
     try:
         demo.build(phone)
         env = dict(os.environ, FAKEPHONE_ROOT=phone, FAKEPHONE_SERIAL=SERIAL, FAKEPHONE_MODEL=MODEL,
@@ -214,7 +214,14 @@ def main():
                    MSGPRUNE_ADB=os.path.join(PROJECT, "tests", "fakephone", "adb"))
         for name, cmd, typed in SHOTS:
             print(f"running: {cmd}", flush=True)
-            lines = ["$ " + cmd] + clean(run(cmd, env, typed))
+            if name == "backups":
+                real_cmd, cwd = cmd, work
+            else:
+                real_cmd = cmd.replace("./msgprune-adb ", f"./msgprune-adb --data-dir '{data_dir}' ", 1)
+                if name in ("preview", "apply"):
+                    real_cmd += f" --backup-dir '{backup_dir}'"
+                cwd = PROJECT
+            lines = ["$ " + cmd] + clean(run(real_cmd, env, typed, cwd=cwd))
             render(lines, os.path.join(OUT, f"{name}.png"), chrome, "Terminal — msgprune-adb")
             print(f"  saved docs/images/{name}.png ({len(lines)} lines)")
             if name == "scan":  # the top of the report, for the README's opening image
@@ -224,14 +231,7 @@ def main():
                 print("  saved docs/images/scan-summary.png")
     finally:
         shutil.rmtree(phone, ignore_errors=True)
-        if "--keep" not in sys.argv:
-            for p in demo_paths:
-                shutil.rmtree(p, ignore_errors=True)
-            for d in ("data", "backups"):
-                try:
-                    os.rmdir(os.path.join(PROJECT, d))  # only if now empty
-                except OSError:
-                    pass
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from . import __version__
 from .adb import AdbError, find_adb, list_devices, pick_device
@@ -17,12 +18,48 @@ from .report import device_info, scan_report
 from .selection import Filters
 from .util import fmt_size, parse_cutoff, parse_size, safe_name, show_path
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def default_app_dir() -> str:
+    """Return the user-scoped directory for msgprune-adb data and backups."""
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    elif sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "msgprune-adb")
+
+
+def default_data_base() -> str:
+    return os.path.join(default_app_dir(), "data")
+
+
+def default_backup_base() -> str:
+    return os.path.join(default_app_dir(), "backups")
+
+
+def _existing_parent(path: str) -> str:
+    cur = os.path.abspath(path)
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur if cur and os.path.exists(cur) else "."
 
 
 def _device_dir(base: str, dev, info: dict | None = None) -> str:
     model = (info or {}).get("model") or dev.model
     return os.path.join(base, safe_name(f"{model}-{dev.serial}", 80).replace(" ", "-"))
+
+
+def _ensure_writable_dir(path: str, label: str) -> None:
+    try:
+        os.makedirs(path, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".msgprune-check-", dir=path)
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as e:
+        raise AdbError(f"Cannot write to {label} {show_path(path)}: {e}")
 
 
 def cmd_devices(args) -> int:
@@ -91,7 +128,11 @@ def cmd_doctor(args) -> int:
     state = read_write_sms_mode(dev)
     current = state["package"] or state["uid"] or (state["default"] and f"{state['default']} (default)") or "?"
     line(None, f"adb shell's WRITE_SMS app-op: {current}. `prune --apply` allows it only while it runs.")
-    line(None, f"Free space on this computer for backups: {fmt_size(shutil.disk_usage(PROJECT_DIR).free)}")
+    free_target = _existing_parent(args.backup_dir or default_backup_base()) if hasattr(args, "backup_dir") else _existing_parent(default_backup_base())
+    try:
+        line(None, f"Free space on this computer for backups: {fmt_size(shutil.disk_usage(free_target).free)}")
+    except OSError as e:
+        line(None, f"Couldn't check free space for backups: {e}")
     print("\nAll set." if ok else "\nFix the FAIL lines above, then run doctor again.")
     return 0 if ok else 1
 
@@ -99,7 +140,8 @@ def cmd_doctor(args) -> int:
 def cmd_scan(args) -> int:
     dev = pick_device(find_adb(args.adb), args.device)
     info = device_info(dev)
-    data_dir = args.data_dir or _device_dir(os.path.join(PROJECT_DIR, "data"), dev, info)
+    data_dir = args.data_dir or _device_dir(default_data_base(), dev, info)
+    _ensure_writable_dir(data_dir, "data directory")
     print(f"Scanning {info['model']} ({dev.serial}). This only reads; nothing on the phone changes.")
     survey = storage_survey(dev)
     inv = gather(dev, data_dir, workers=args.workers, use_contacts=not args.no_contacts)
@@ -120,7 +162,8 @@ def cmd_scan(args) -> int:
 def cmd_prune(args) -> int:
     dev = pick_device(find_adb(args.adb), args.device)
     info = device_info(dev)
-    data_dir = args.data_dir or _device_dir(os.path.join(PROJECT_DIR, "data"), dev, info)
+    data_dir = args.data_dir or _device_dir(default_data_base(), dev, info)
+    _ensure_writable_dir(data_dir, "data directory")
     categories = tuple(c.strip() for c in args.types.split(",") if c.strip())
     bad = [c for c in categories if c not in MEDIA_CATEGORIES]
     if bad or not categories:
@@ -139,7 +182,7 @@ def cmd_prune(args) -> int:
         apply=args.apply,
         assume_yes=args.yes,
         backup=not args.no_backup,
-        backup_dir=args.backup_dir or _device_dir(os.path.join(PROJECT_DIR, "backups"), dev, info),
+        backup_dir=args.backup_dir or _device_dir(default_backup_base(), dev, info),
         placeholder=not args.no_placeholder,
         workers=args.workers,
         download_workers=args.download_workers,
@@ -163,6 +206,16 @@ def _cutoff_arg(text: str):
         raise argparse.ArgumentTypeError(str(e))
 
 
+def _non_negative_int(text: str) -> int:
+    try:
+        val = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {text!r}")
+    if val < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="msgprune-adb",
@@ -173,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-d", "--device", help="which phone (serial, or part of the model name like 'Pixel 11')")
     p.add_argument("--adb", help="path to adb (default: found automatically)")
     p.add_argument("--data-dir", help="where scans, the size cache and journals go "
-                                      "(default: ./data/<phone>)")
+                                      "(default: user app data dir/data/<phone>)")
     sub = p.add_subparsers(dest="command", metavar="COMMAND")
     sub.required = True
 
@@ -185,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("scan", help="measure where the messages storage goes (read-only)")
     sp.add_argument("--workers", type=int, default=6, help="parallel jobs on the phone (default 6)")
-    sp.add_argument("--top", type=int, default=15, help="how many conversations to list (default 15)")
+    sp.add_argument("--top", type=_non_negative_int, default=15, help="how many conversations to list (default 15)")
     sp.add_argument("--no-contacts", action="store_true", help="don't read contact names")
     sp.set_defaults(func=cmd_scan)
 
@@ -203,11 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="only conversations matching this name or number (repeatable)")
     sp.add_argument("--skip", action="append", metavar="NAME|NUMBER",
                     help="leave conversations matching this name or number alone (repeatable)")
-    sp.add_argument("--limit", type=int, help="stop after about this many attachments, oldest first")
+    sp.add_argument("--limit", type=_non_negative_int, help="stop after about this many attachments, oldest first")
     sp.add_argument("--apply", action="store_true", help="actually remove them (otherwise: preview)")
     sp.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     sp.add_argument("--backup-dir", help="where to copy attachments before removing them "
-                                         "(default: ./backups/<phone>)")
+                                         "(default: user app data dir/backups/<phone>)")
     sp.add_argument("--no-backup", action="store_true", help="don't copy attachments to this computer first")
     sp.add_argument("--no-placeholder", action="store_true",
                     help="don't add a '[Photo removed …]' note to pruned messages")
@@ -227,7 +280,7 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except AdbError as e:
+    except (AdbError, OSError) as e:
         print(f"\n{e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -3,6 +3,7 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   go:
@@ -16,14 +17,69 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - name: Check formatting (gofmt)
+        shell: bash
+        run: test -z "$(gofmt -l .)"
       - name: Vet
         run: go vet ./...
-      - name: Test (against the fake phone)
-        run: go test ./...
-      - name: Try the demo
+      - name: Test (race detector)
+        if: matrix.os != 'windows-latest'
+        run: go test -race -count=1 ./...
+      - name: Test
+        if: matrix.os == 'windows-latest'
+        run: go test -count=1 ./...
+      - name: Clean build and demo smoke test
+        shell: bash
         run: |
-          go run ./cmd/msgprune --demo --data-dir ./demo-data scan
-          go run ./cmd/msgprune --demo --data-dir ./demo-data prune --types video --older-than 1y
+          BIN="${RUNNER_TEMP}/msgprune"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN="${BIN}.exe"
+          fi
+          go build -o "$BIN" ./cmd/msgprune
+          DEMO_DIR="${RUNNER_TEMP}/demo-data"
+          rm -rf "$DEMO_DIR"
+          "$BIN" --demo --data-dir "$DEMO_DIR" status
+          "$BIN" --demo --data-dir "$DEMO_DIR" scan
+          "$BIN" --demo --data-dir "$DEMO_DIR" prune --types video --older-than 1y
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Extension syntax & unit tests
+        run: npm --prefix cmd/msgprune/extension test
+
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Setup Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - name: Offline Chrome Web App & Extension E2E
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: node cmd/msgprune/testdata/extension/e2e.mjs
+      - name: Full 4-tier opaque-box E2E suite (strict)
+        env:
+          CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: node e2e/run.mjs --tier all --strict
 
   adb-tool:
     strategy:
@@ -44,9 +100,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - name: Run the test suite against the fake phone
+      - name: Syntax check (py_compile) & fake-phone test suite
         env:
           PY: ${{ matrix.python == 'system' && '/usr/bin/python3' || 'python3' }}
         run: |
           "$PY" --version
+          "$PY" -m py_compile src/msgprune/*.py tests/*.py tests/fakephone/*.py screenshots/*.py
           "$PY" -m unittest discover -s tests -v

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,11 +20,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"github.com/NessDan/android-messages-pruning/internal/gm"
 	"github.com/NessDan/android-messages-pruning/internal/signin"
 )
 
@@ -82,6 +85,7 @@ type stateJSON struct {
 	Scan       *summary        `json:"scan"`
 	Job        *job            `json:"job"`
 	SignIn     json.RawMessage `json:"signIn"`
+	Notices    []appNotice     `json:"notices"`
 }
 
 // finish waits for the running job and returns it.
@@ -565,5 +569,682 @@ func TestExtensionHelper(t *testing.T) {
 	out, err := exec.Command(node, "--test", filepath.Join("testdata", "extension", "helper.test.mjs")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestAppOfflineFakeBackendSmoke(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	confirm := make(chan struct{})
+	const totalMsgs = 105
+	msgs := make([]gm.Message, totalMsgs)
+	base := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < totalMsgs; i++ {
+		msgs[i] = gm.Message{
+			ID:             fmt.Sprintf("m%03d", i),
+			ConversationID: "c1",
+			Time:           base.Add(time.Duration(i) * time.Minute),
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: fmt.Sprintf("med%03d", i), MimeType: "video/mp4", Size: 10_000_000, Key: []byte{1}}},
+		}
+	}
+	phone := gm.NewFake([]gm.Conversation{{ID: "c1", Name: "Alice"}}, msgs)
+	phone.FailMessagesAfter = 1
+	phone.MessagesErr = gm.ErrSignInEnded
+
+	fb := &gm.FakeBackend{
+		Account:   "alice@example.com",
+		Emoji:     "🐙",
+		ConfirmCh: confirm,
+		Phone:     phone,
+	}
+	c := &common{dataDir: t.TempDir(), backend: fb}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() {
+		cancel()
+		a.jobs.Wait()
+		srv.Close()
+	})
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	var st stateJSON
+	ta.call("GET", "/api/state", nil, &st)
+	if st.Connection != "none" {
+		t.Fatalf("initial connection = %q", st.Connection)
+	}
+
+	paste := map[string]string{"signin": "Cookie: SID=sid1; HSID=hsid1; SSID=ssid1; APISID=api1; SAPISID=sapi1; OSID=osid1; __Secure-1PSIDTS=ts1"}
+	if code := ta.call("POST", "/api/connect", paste, nil); code != http.StatusOK {
+		t.Fatalf("connect: %d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ta.call("GET", "/api/state", nil, &st)
+		if st.Job != nil && st.Job.Emoji == "🐙" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("emoji never appeared: %+v", st.Job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(confirm)
+	st = ta.finish()
+	if st.Job.Error != "" {
+		t.Fatalf("pair job failed: %+v", st.Job)
+	}
+
+	ta.call("GET", "/api/state", nil, &st)
+	if st.Connection != "paired" {
+		t.Fatalf("connection after pair = %q", st.Connection)
+	}
+
+	// Start scan -> hits FailMessagesAfter=1 (ErrSignInEnded) -> app prompts for sign-in -> recover & finish.
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan: %d", code)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		ta.call("GET", "/api/state", nil, &st)
+		if len(st.SignIn) > 0 && string(st.SignIn) != "null" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mid-run signIn never requested: %+v", st.Job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Clear scan fault before handing fresh cookies.
+	phone.SetMessagesFault(0, nil)
+	paste2 := map[string]string{"signin": "Cookie: SID=sid2; HSID=hsid2; SSID=ssid2; APISID=api2; SAPISID=sapi2; OSID=osid2; __Secure-1PSIDTS=ts2"}
+	if code := ta.call("POST", "/api/signin", paste2, nil); code != http.StatusOK {
+		t.Fatalf("mid-run signin: %d", code)
+	}
+	st = ta.finish()
+	if st.Job.Error != "" || st.Scan == nil || st.Scan.Deletable.Count != totalMsgs {
+		t.Fatalf("scan after mid-run refresh: job=%+v scan=%+v", st.Job, st.Scan)
+	}
+
+	// Verify Unpair via backend works cleanly.
+	if err := fb.Unpair(context.Background(), c.path("session.json"), zerolog.Nop()); err != nil {
+		t.Fatalf("Unpair: %v", err)
+	}
+	ta.call("GET", "/api/state", nil, &st)
+	if st.Connection != "none" {
+		t.Fatalf("connection after unpair = %q", st.Connection)
+	}
+}
+
+func TestAppReportFullListRichFiltersBackupAndAlreadyGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	convs := make([]gm.Conversation, 35)
+	var msgs []gm.Message
+	base := time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 35; i++ {
+		id := fmt.Sprintf("c%02d", i+1)
+		convs[i] = gm.Conversation{ID: id, Name: fmt.Sprintf("Chat %02d", i+1), Pinned: i == 0, IsGroup: i == 1}
+		msg := gm.Message{
+			ID:             fmt.Sprintf("m%02d", i+1),
+			ConversationID: id,
+			Time:           base.Add(time.Duration(i) * 24 * time.Hour),
+			OnPhone:        true,
+			Outgoing:       i%2 == 0,
+			Kind:           "rcs",
+			Media:          []gm.Media{{ID: fmt.Sprintf("med%02d", i+1), MimeType: "video/mp4", Size: 1024, Key: []byte{1}}},
+		}
+		if i == 2 {
+			msg.Kind = "mms"
+		}
+		if i == 34 {
+			msg.Media[0].Key = nil // missing key
+		}
+		msgs = append(msgs, msg)
+	}
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:           "alice@example.com",
+		FastTimers:        true,
+		AlreadyGoneMsgIDs: []string{"m03"},
+		Convs:             convs,
+		Msgs:              msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan: %d", code)
+	}
+	if st := ta.finish(); st.Job.Error != "" {
+		t.Fatalf("scan failed: %+v", st.Job)
+	}
+
+	var rep summary
+	ta.call("GET", "/api/report", nil, &rep)
+	if len(rep.Convs) != 35 {
+		t.Fatalf("report returned %d convs; want all 35 (no 30 cap)", len(rep.Convs))
+	}
+
+	saveDir := filepath.Join(t.TempDir(), "backups")
+	var p previewSummary
+	if code := ta.call("POST", "/api/preview", filterReq{
+		Kinds:      []string{"video"},
+		Only:       []string{"c35"},
+		SaveTo:     saveDir,
+		OlderThan:  "custom",
+		Before:     "2025-01-01",
+		SkipPinned: true,
+	}, &p); code != http.StatusOK {
+		t.Fatalf("preview missing-key: %d", code)
+	}
+	if p.Count != 1 || p.Backup == nil || p.Backup.MissingKey != 1 || p.Backup.Warning == "" {
+		t.Fatalf("unexpected BackupPlan preview: %+v", p)
+	}
+
+	// Delete m03 (alreadyGone) + m04 (saved + deleted) using Only + SaveTo.
+	delReq := struct {
+		filterReq
+		Confirm string `json:"confirm"`
+	}{
+		filterReq: filterReq{
+			Kinds:  []string{"video"},
+			Only:   []string{"c03", "c04"},
+			SaveTo: saveDir,
+		},
+		Confirm: "delete",
+	}
+	if code := ta.call("POST", "/api/delete", delReq, nil); code != http.StatusOK {
+		t.Fatalf("delete: %d", code)
+	}
+	st := ta.finish()
+	raw, _ := json.Marshal(st.Job.Result)
+	var dr deleteResult
+	_ = json.Unmarshal(raw, &dr)
+	if st.Job.Error != "" || dr.AlreadyGone != 1 || dr.Deleted != 1 || dr.Saved != 2 {
+		t.Fatalf("unexpected deleteResult: job=%+v dr=%+v", st.Job, dr)
+	}
+}
+
+func TestAppMidRunInvalidSignInRetryAndUnpairAndWrongAccount(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	msgs := make([]gm.Message, 105)
+	base := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 105; i++ {
+		msgs[i] = gm.Message{
+			ID:             fmt.Sprintf("m%03d", i),
+			ConversationID: "c1",
+			Time:           base.Add(time.Duration(i) * time.Minute),
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: fmt.Sprintf("med%03d", i), MimeType: "video/mp4", Size: 100, Key: []byte{1}}},
+		}
+	}
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:           "alice@example.com",
+		RejectedCookies:   map[string]bool{"bad": true},
+		AccountByCookie:   map[string]string{"other": "bob@example.com"},
+		FailMessagesAfter: 1,
+		MessagesErr:       "sign_in_ended",
+		FastTimers:        true,
+		Convs:             []gm.Conversation{{ID: "c1", Name: "Alice"}},
+		Msgs:              msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "good1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan: %d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var st stateJSON
+	for {
+		ta.call("GET", "/api/state", nil, &st)
+		if len(st.SignIn) > 0 && string(st.SignIn) != "null" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("signIn never requested")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Unpair while job running must fail with 409 Conflict.
+	if code := ta.call("POST", "/api/unpair", map[string]any{}, nil); code != http.StatusConflict {
+		t.Fatalf("unpair while busy = %d; want 409", code)
+	}
+
+	// Rejected cookies -> 400 Bad Request, signIn remains open, job stays running!
+	badPaste := map[string]string{"signin": "Cookie: SID=bad; HSID=h; SSID=s; APISID=a; SAPISID=sa; OSID=o"}
+	var errResp struct{ Error string }
+	if code := ta.call("POST", "/api/signin", badPaste, &errResp); code != http.StatusBadRequest || errResp.Error == "" {
+		t.Fatalf("rejected mid-run signin = (%d, %+v); want 400", code, errResp)
+	}
+	ta.call("GET", "/api/state", nil, &st)
+	if len(st.SignIn) == 0 || string(st.SignIn) == "null" || st.Job == nil || !st.Job.Running {
+		t.Fatalf("job or signIn aborted after invalid retry: %+v", st)
+	}
+
+	// Wrong-account cookies -> 400 Bad Request, signIn remains open, job stays running!
+	otherPaste := map[string]string{"signin": "Cookie: SID=other; HSID=h; SSID=s; APISID=a; SAPISID=sa; OSID=o"}
+	if code := ta.call("POST", "/api/signin", otherPaste, &errResp); code != http.StatusBadRequest || !strings.Contains(errResp.Error, "bob@example.com") {
+		t.Fatalf("wrong-account mid-run signin = (%d, %+v); want 400", code, errResp)
+	}
+
+	// Valid cookies -> 200 OK, RefreshSignIn clears ErrSignInEnded on Phone, scan completes.
+	goodPaste := map[string]string{"signin": "Cookie: SID=good2; HSID=h; SSID=s; APISID=a; SAPISID=sa; OSID=o"}
+	if code := ta.call("POST", "/api/signin", goodPaste, nil); code != http.StatusOK {
+		t.Fatalf("valid mid-run signin = %d", code)
+	}
+	st = ta.finish()
+	if st.Job.Error != "" || st.Scan == nil || st.Scan.Deletable.Count != 105 {
+		t.Fatalf("scan after retry = job:%+v scan:%+v", st.Job, st.Scan)
+	}
+
+	// Wrong-account connect with again=false must fail with ErrWrongAccount instead of overwriting pairing.
+	if code := ta.call("POST", "/api/connect", map[string]any{"signin": otherPaste["signin"], "again": false}, nil); code != http.StatusOK {
+		t.Fatalf("connect start = %d", code)
+	}
+	st = ta.finish()
+	if !strings.Contains(st.Job.Error, "bob@example.com") {
+		t.Fatalf("expected ErrWrongAccount on connect without again, got job=%+v", st.Job)
+	}
+
+	// Unpair via API clears connection and keeper.
+	if code := ta.call("POST", "/api/unpair", map[string]any{}, nil); code != http.StatusOK {
+		t.Fatalf("unpair = %d", code)
+	}
+	ta.call("GET", "/api/state", nil, &st)
+	if st.Connection != "none" {
+		t.Fatalf("connection after unpair = %q; want none", st.Connection)
+	}
+	if c.signIn.latest() != nil {
+		t.Fatal("expected keeper cookies cleared after unpair")
+	}
+
+	// Demo mode unpair -> 400.
+	demoApp := newTestApp(t)
+	if code := demoApp.call("POST", "/api/unpair", map[string]any{}, nil); code != http.StatusBadRequest {
+		t.Fatalf("demo unpair = %d; want 400", code)
+	}
+}
+
+func TestAppOnlyModeEmptyWhitespaceAndInvalidConvMode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	base := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{
+		{ID: "c1", Name: "Alice"},
+		{ID: "c2", Name: "Bob"},
+	}
+	msgs := []gm.Message{
+		{
+			ID:             "m1",
+			ConversationID: "c1",
+			Time:           base,
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 100, Key: []byte{1}}},
+		},
+		{
+			ID:             "m2",
+			ConversationID: "c2",
+			Time:           base.Add(time.Minute),
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: "med2", MimeType: "video/mp4", Size: 200, Key: []byte{1}}},
+		},
+	}
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account: "alice@example.com",
+		Convs:   convs,
+		Msgs:    msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "good1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan: %d", code)
+	}
+	if st := ta.finish(); st.Job.Error != "" {
+		t.Fatalf("scan failed: %+v", st.Job)
+	}
+
+	emptyOnlyCases := []struct {
+		name     string
+		convMode string
+		only     []string
+	}{
+		{name: "only empty slice", convMode: "only", only: []string{}},
+		{name: "only empty string", convMode: "only", only: []string{""}},
+		{name: "only whitespace string", convMode: "only", only: []string{"   ", "\t"}},
+		{name: "unset convMode with empty only string", convMode: "", only: []string{""}},
+	}
+	for _, tc := range emptyOnlyCases {
+		q := filterReq{Kinds: []string{"video"}, ConvMode: tc.convMode, Only: tc.only}
+		var p previewSummary
+		if code := ta.call("POST", "/api/preview", q, &p); code != http.StatusOK {
+			t.Fatalf("%s preview status = %d; want 200", tc.name, code)
+		}
+		if p.Count != 0 {
+			t.Fatalf("%s preview count = %d; want 0 (must not match all conversations)", tc.name, p.Count)
+		}
+
+		delReq := struct {
+			filterReq
+			Confirm string `json:"confirm"`
+		}{filterReq: q, Confirm: "delete"}
+		var errResp struct{ Error string }
+		if code := ta.call("POST", "/api/delete", delReq, &errResp); code != http.StatusBadRequest || errResp.Error == "" {
+			t.Fatalf("%s delete = (%d, %+v); want 400", tc.name, code, errResp)
+		}
+	}
+
+	// Unknown convMode must be rejected with 400 on both preview and delete.
+	badMode := filterReq{Kinds: []string{"video"}, ConvMode: "bogus"}
+	if code := ta.call("POST", "/api/preview", badMode, nil); code != http.StatusBadRequest {
+		t.Fatalf("bogus convMode preview = %d; want 400", code)
+	}
+	if code := ta.call("POST", "/api/delete", struct {
+		filterReq
+		Confirm string `json:"confirm"`
+	}{badMode, "delete"}, nil); code != http.StatusBadRequest {
+		t.Fatalf("bogus convMode delete = %d; want 400", code)
+	}
+
+	// Mixing a valid ID with an empty string selects only that valid conversation.
+	var p previewSummary
+	if code := ta.call("POST", "/api/preview", filterReq{
+		Kinds:    []string{"video"},
+		ConvMode: "only",
+		Only:     []string{"c1", " "},
+	}, &p); code != http.StatusOK || p.Count != 1 {
+		t.Fatalf("c1 + blank preview = (%d, count=%d); want (200, 1)", code, p.Count)
+	}
+}
+
+type blockingUnpairBackend struct {
+	*gm.FakeBackend
+	mu            sync.Mutex
+	unpairEntered chan struct{}
+	unpairRelease chan struct{}
+	checkEntered  chan struct{}
+	checkRelease  chan struct{}
+}
+
+func (b *blockingUnpairBackend) Unpair(ctx context.Context, sessionPath string, log zerolog.Logger) error {
+	b.mu.Lock()
+	entered, release := b.unpairEntered, b.unpairRelease
+	b.unpairEntered, b.unpairRelease = nil, nil
+	b.mu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if release != nil {
+		<-release
+	}
+	return b.FakeBackend.Unpair(ctx, sessionPath, log)
+}
+
+func (b *blockingUnpairBackend) CheckSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
+	b.mu.Lock()
+	entered, release := b.checkEntered, b.checkRelease
+	b.checkEntered, b.checkRelease = nil, nil
+	b.mu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if release != nil {
+		<-release
+	}
+	return b.FakeBackend.CheckSignIn(ctx, sessionPath, log, cookies)
+}
+
+func TestAppUnpairSerializesConcurrentJobsAndKeepSignIn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:    "alice@example.com",
+		FastTimers: true,
+		Convs:      []gm.Conversation{{ID: "c1", Name: "Alice"}},
+		Msgs: []gm.Message{{
+			ID: "m1", ConversationID: "c1", Time: time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+			OnPhone: true, Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 100, Key: []byte{1}}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	unpairEntered := make(chan struct{})
+	unpairRelease := make(chan struct{})
+	blk := &blockingUnpairBackend{
+		FakeBackend:   fb,
+		unpairEntered: unpairEntered,
+		unpairRelease: unpairRelease,
+	}
+	c := &common{dataDir: fb.StateDir, backend: blk, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	// Part A: Unpair in flight blocks scan, delete, connect, second unpair, and background signin with 409.
+	unpairCodeCh := make(chan int, 1)
+	go func() {
+		unpairCodeCh <- ta.call("POST", "/api/unpair", map[string]any{}, nil)
+	}()
+	<-unpairEntered
+
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusConflict {
+		t.Fatalf("scan during unpair = %d; want 409", code)
+	}
+	if code := ta.call("POST", "/api/delete", map[string]any{
+		"kinds": []string{"video"}, "confirm": "delete",
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("delete during unpair = %d; want 409", code)
+	}
+	paste := map[string]string{"signin": "Cookie: SID=sid2; HSID=h; SSID=s; APISID=a; SAPISID=sa; OSID=o"}
+	if code := ta.call("POST", "/api/connect", paste, nil); code != http.StatusConflict {
+		t.Fatalf("connect during unpair = %d; want 409", code)
+	}
+	if code := ta.call("POST", "/api/unpair", map[string]any{}, nil); code != http.StatusConflict {
+		t.Fatalf("concurrent second unpair = %d; want 409", code)
+	}
+	if code := ta.call("POST", "/api/signin", ta.seal(extensionCookies), nil); code != http.StatusConflict {
+		t.Fatalf("keepSignIn during unpair = %d; want 409", code)
+	}
+
+	close(unpairRelease)
+	if code := <-unpairCodeCh; code != http.StatusOK {
+		t.Fatalf("first unpair = %d; want 200", code)
+	}
+
+	// Part B: keepSignIn in flight (holding keepMu) vs concurrent Unpair -> keepSignIn aborts with 409, unpair succeeds.
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid3"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	checkEntered := make(chan struct{})
+	checkRelease := make(chan struct{})
+	blk.mu.Lock()
+	blk.checkEntered = checkEntered
+	blk.checkRelease = checkRelease
+	blk.mu.Unlock()
+
+	signinCodeCh := make(chan int, 1)
+	go func() {
+		signinCodeCh <- ta.call("POST", "/api/signin", ta.seal(extensionCookies), nil)
+	}()
+	<-checkEntered
+
+	unpair2CodeCh := make(chan int, 1)
+	go func() {
+		unpair2CodeCh <- ta.call("POST", "/api/unpair", map[string]any{}, nil)
+	}()
+	// Wait until unpair sets a.unpairing = true before releasing CheckSignIn.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.mu.Lock()
+		unp := a.unpairing
+		a.mu.Unlock()
+		if unp {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unpair never entered unpairing state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(checkRelease)
+
+	if code := <-signinCodeCh; code != http.StatusConflict {
+		t.Fatalf("keepSignIn overlapping with unpair = %d; want 409", code)
+	}
+	if code := <-unpair2CodeCh; code != http.StatusOK {
+		t.Fatalf("unpair after CheckSignIn = %d; want 200", code)
+	}
+	var st stateJSON
+	ta.call("GET", "/api/state", nil, &st)
+	if st.Connection != "none" {
+		t.Fatalf("connection after unpair = %q; want none", st.Connection)
+	}
+
+	// Part C: Race-detector barrier stress between unpair and scan.
+	for i := 0; i < 6; i++ {
+		if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid4"}, gm.PairCallbacks{}); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var uCode, sCode int
+		go func() {
+			defer wg.Done()
+			<-start
+			uCode = ta.call("POST", "/api/unpair", map[string]any{}, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			sCode = ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil)
+		}()
+		close(start)
+		wg.Wait()
+		if (uCode != http.StatusOK && uCode != http.StatusConflict) || (sCode != http.StatusOK && sCode != http.StatusConflict) {
+			t.Fatalf("round %d unexpected statuses: unpair=%d scan=%d", i, uCode, sCode)
+		}
+		a.jobs.Wait()
+	}
+}
+
+func TestAppKeepSignInAndFakeBackendStoreSignIn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:    "alice@example.com",
+		FastTimers: true,
+		Convs:      []gm.Conversation{{ID: "c1", Name: "Alice"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.StoreSignIn("", map[string]string{"SID": "x"}); !errors.Is(err, gm.ErrNotPaired) {
+		t.Fatalf("StoreSignIn when unpaired = %v; want ErrNotPaired", err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	var okResp struct{ Used string }
+	if code := ta.call("POST", "/api/signin", ta.seal(extensionCookies), &okResp); code != http.StatusOK || okResp.Used != "saved" {
+		t.Fatalf("first keepSignIn = (%d, %+v); want (200, saved)", code, okResp)
+	}
+	if fb.Cookies["SAPISID"] != "sapi2" {
+		t.Fatalf("FakeBackend cookies not updated by StoreSignIn: %v", fb.Cookies)
+	}
+	if code := ta.call("POST", "/api/signin", ta.seal(extensionCookies), &okResp); code != http.StatusOK || okResp.Used != "same" {
+		t.Fatalf("repeat keepSignIn = (%d, %+v); want (200, same)", code, okResp)
+	}
+}
+
+func TestAppHandleStateSurfacesCorruptInventoryNoticeOnce(t *testing.T) {
+	ta := startTestApp(t, false)
+	invPath := ta.a.c.path("inventory.json")
+	if err := os.WriteFile(invPath, []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var st stateJSON
+	if code := ta.call("GET", "/api/state", nil, &st); code != http.StatusOK {
+		t.Fatalf("GET /api/state = %d; want 200", code)
+	}
+	if st.Scan != nil {
+		t.Fatalf("expected nil scan on corrupt inventory, got %+v", st.Scan)
+	}
+	if len(st.Notices) != 1 || !strings.Contains(st.Notices[0].Msg, "inventory.json") {
+		t.Fatalf("expected 1 notice mentioning inventory.json, got %+v", st.Notices)
+	}
+	backups, err := filepath.Glob(invPath + ".corrupt-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected 1 .corrupt-* backup, got %v (%v)", backups, err)
+	}
+
+	// Even if a corrupt inventory.json appears again, addNoticeOnce does not spam duplicate notices.
+	if err := os.WriteFile(invPath, []byte("{still-corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := ta.call("GET", "/api/state", nil, &st); code != http.StatusOK {
+		t.Fatalf("second GET /api/state = %d; want 200", code)
+	}
+	if len(st.Notices) != 1 {
+		t.Fatalf("expected deduplicated 1 notice, got %+v", st.Notices)
 	}
 }

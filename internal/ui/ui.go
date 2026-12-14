@@ -18,6 +18,14 @@ import (
 
 // Size formats bytes in decimal units, like Android's Settings (1 GB = 1,000,000,000 bytes).
 func Size(n int64) string {
+	if n < 0 {
+		return fmt.Sprintf("%d B", n)
+	}
+	return SizeUint64(uint64(n))
+}
+
+// SizeUint64 formats unsigned bytes in decimal units without signed int64 overflow.
+func SizeUint64(n uint64) string {
 	units := []struct {
 		name string
 		div  float64
@@ -33,28 +41,6 @@ func Size(n int64) string {
 		}
 	}
 	return fmt.Sprintf("%d B", n)
-}
-
-// ParseSize reads "500KB", "5MB", "1.5GB" or plain bytes (decimal units).
-func ParseSize(s string) (int64, error) {
-	t := strings.ToUpper(strings.TrimSpace(s))
-	mult := 1.0
-	for _, u := range []struct {
-		suffix string
-		mult   float64
-	}{{"KIB", 1024}, {"MIB", 1 << 20}, {"GIB", 1 << 30}, {"KB", 1e3}, {"MB", 1e6}, {"GB", 1e9}, {"TB", 1e12},
-		{"K", 1e3}, {"M", 1e6}, {"G", 1e9}, {"B", 1}} {
-		if strings.HasSuffix(t, u.suffix) {
-			mult = u.mult
-			t = strings.TrimSpace(strings.TrimSuffix(t, u.suffix))
-			break
-		}
-	}
-	v, err := strconv.ParseFloat(t, 64)
-	if err != nil || v < 0 {
-		return 0, fmt.Errorf("can't understand the size %q (examples: 500KB, 5MB, 1.5GB)", s)
-	}
-	return int64(v * mult), nil
 }
 
 // ParseCutoff reads "90d", "12w", "6mo", "2y" (that long ago) or a date "2024-01-31".

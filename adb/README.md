@@ -123,7 +123,7 @@ anything interrupts a run, run the same command again and it continues where it 
 
 ### 5. Your backups
 
-Every removed attachment is saved under `backups/`, in one folder per conversation. Files are
+Every removed attachment is saved under your user app data folder (`~/Library/Application Support/msgprune-adb/backups/<phone>` on macOS, `~/.local/share/msgprune-adb/backups/<phone>` on Linux), in one folder per conversation. Files are
 named by the message's date, and each file's date is set to when the message was sent.
 `index.csv` lists them all.
 
@@ -131,7 +131,7 @@ named by the message's date, and each file's date is set to when the message was
 
 ## Options
 
-All of these work in preview mode too.
+All of these work in preview mode too (global options like `--data-dir`, `--device`, and `--adb` go *before* `scan` or `prune`).
 
 | Option | What it does |
 |---|---|
@@ -141,10 +141,18 @@ All of these work in preview mode too.
 | `--skip "Mom"` | Leave conversations matching a name or number alone. Can be repeated. |
 | `--only "555-0101"` | Only conversations matching a name or number. Can be repeated. |
 | `--limit 5` | Stop after about this many attachments, oldest first. |
-| `--backup-dir /Volumes/USB/msgs` | Where the copies go. Default `./backups/<phone>`. |
+| `--apply` | Actually remove attachments (without `--apply`, `prune` only previews). |
+| `--yes` | Don't ask for confirmation when running `prune --apply`. |
+| `--backup-dir /Volumes/USB/msgs` | Where the copies go. Default: `~/Library/Application Support/msgprune-adb/backups/<phone>` on macOS, `~/.local/share/msgprune-adb/backups/<phone>` on Linux. |
 | `--no-backup` | Don't copy to the computer first. Only if you have another full backup. |
 | `--no-placeholder` | Don't add the `[Photo removed …]` note to pruned messages. |
-| `--device "Pixel 9"` | Which phone, if more than one is plugged in (see `./msgprune-adb devices`). |
+| `--no-contacts` | Don't read contact names (show phone numbers instead; works on `scan` and `prune`). |
+| `--workers 6` | Parallel jobs on the phone (default `6`; works on `scan` and `prune`). |
+| `--download-workers 4` | Parallel backup copies to this computer (default `4`). |
+| `--top 15` | How many conversations to list in `scan` (default `15`). |
+| `--data-dir DIR` | Global option (before the command): where scans, the size cache and journals go. Default: `~/Library/Application Support/msgprune-adb/data/<phone>` on macOS, `~/.local/share/msgprune-adb/data/<phone>` on Linux. |
+| `--device "Pixel 9"` | Global option (`-d` / `--device`, before the command): which phone, if more than one is plugged in (see `./msgprune-adb devices`). |
+| `--adb PATH` | Global option (before the command): path to `adb` (default: found automatically). |
 
 Long runs: keep a Mac awake with `caffeinate -i ./msgprune-adb prune …`.
 
@@ -183,7 +191,7 @@ msgprune-adb changes things on the phone only when you run `prune --apply` and c
 - **Permission is temporary.** Normally only your default SMS app can change messages.
   msgprune-adb turns on the adb shell's permission (`WRITE_SMS`) for the length of the run, then
   puts back whatever was there before, even if you press Ctrl-C.
-- **Journal.** Everything it does is written to `adb/data/<phone>/journals/*.jsonl` as it happens.
+- **Journal.** Everything it does is written to `<data-dir>/journals/*.jsonl` as it happens (`~/Library/Application Support/msgprune-adb/data/<phone>/journals/*.jsonl` on macOS, `~/.local/share/msgprune-adb/data/<phone>/journals/*.jsonl` on Linux).
 
 **If you're moving to a new phone:** let the transfer copy everything, prune the *new* phone,
 and keep the old phone untouched until you're happy with the result.
@@ -196,7 +204,7 @@ tool.
 **Will it delete my texts?** No. Only attachments that match your filters are removed. The
 text in the same message stays.
 
-**Can I undo it?** The removed files are in `backups/`, listed in `index.csv`, so you can open
+**Can I undo it?** The removed files are in your backup folder (by default under `~/Library/Application Support/msgprune-adb/backups/<phone>` on macOS or `~/.local/share/msgprune-adb/backups/<phone>` on Linux), listed in `index.csv`, so you can open
 or keep them. Putting them back into the phone isn't automated yet.
 
 **Which phones work?** It uses standard Android commands, so it should work on most Android
@@ -229,7 +237,8 @@ Every write is checked by reading back, because Android doesn't report refused w
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v      # 19 tests, about 30 seconds
+python3 -m py_compile src/msgprune/*.py tests/*.py tests/fakephone/*.py screenshots/*.py
+python3 -m unittest discover -s tests -v      # unit and fake-phone tests, about 30 seconds
 ```
 
 The tests run the real CLI against a **fake phone**: a stand-in `adb` (`tests/fakephone/adb`)

@@ -2,13 +2,19 @@ package prune
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +23,11 @@ import (
 )
 
 const MB = 1_000_000
+
+var (
+	prodLostAfter   = lostAfter
+	prodSilenceStop = silenceStop
+)
 
 func TestMain(m *testing.M) {
 	// Wait for a busy fake phone in milliseconds, not minutes.
@@ -246,10 +257,10 @@ func TestCarriesOnAfterThePhoneStoppedAnswering(t *testing.T) {
 	}
 	f.SilentAfter = 0
 	res, err = Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, f, inv))
-	if err != nil || res.Failed != 1 || res.Deleted != 4 || !res.Verified {
+	if err != nil || res.AlreadyGone != 1 || res.Failed != 0 || res.Deleted != 4 || !res.Verified {
 		t.Fatalf("second run: err=%v res=%+v", err, res)
 	}
-	if ev := journalEvents(t, res.Journal); ev["delete_failed"] != 1 || ev["deleted"] != 4 {
+	if ev := journalEvents(t, res.Journal); ev["already_gone"] != 1 || ev["deleted"] != 4 {
 		t.Fatalf("journal: %v", ev)
 	}
 	if n := len(Select(inv, DefaultFilters())); n != 0 {
@@ -288,7 +299,7 @@ func manyVideos(n int) *gm.Fake {
 	return gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
 }
 
-// A refusal is most likely a message that's already gone, so only many in a row stop the run.
+// A refusal where the message is still on the phone keeps it in the inventory; many in a row stop the run.
 func TestStopsAfterManyRefusalsInARow(t *testing.T) {
 	phone := manyVideos(40)
 	phone.FailAfter = 2
@@ -297,9 +308,9 @@ func TestStopsAfterManyRefusalsInARow(t *testing.T) {
 	if !errors.Is(err, ErrStopped) || res.Deleted != 2 || res.Failed != maxRefusedInARow {
 		t.Fatalf("got err=%v res=%+v", err, res)
 	}
-	// Refused messages leave the inventory, so the next run doesn't trip over them again.
-	if n := len(Select(inv, DefaultFilters())); n != 40-2-maxRefusedInARow {
-		t.Fatalf("%d candidates left", n)
+	// Refused messages that are still on the phone stay in the inventory.
+	if n := len(Select(inv, DefaultFilters())); n != 40-2 {
+		t.Fatalf("%d candidates left, want %d", n, 40-2)
 	}
 }
 
@@ -389,9 +400,9 @@ func TestSaveToKeepsCopiesBeforeDeleting(t *testing.T) {
 	}
 }
 
-// Google reports sizes only for recent attachments, so most sizes are msgprune's estimates. A
-// download that doesn't match an estimate is fine.
-func TestSaveToAcceptsAttachmentsWhoseSizeWasEstimated(t *testing.T) {
+// Google reports sizes only for recent attachments, so older sizes are 0 (unknown). A download
+// whose size wasn't known beforehand is fine as long as it is non-empty.
+func TestSaveToAcceptsAttachmentsWithUnknownSize(t *testing.T) {
 	f := testPhone()
 	f.Add(gm.Message{ID: "vid-unsized", ConversationID: "bob", Time: day("2022-05-01"), OnPhone: true,
 		Media: []gm.Media{{ID: "unsized", MimeType: "video/mp4", Key: []byte{1}}}})
@@ -402,8 +413,8 @@ func TestSaveToAcceptsAttachmentsWhoseSizeWasEstimated(t *testing.T) {
 	fl := DefaultFilters()
 	fl.Only = []string{"Bob"}
 	cands := Select(inv, fl)
-	if len(cands) != 2 || !cands[0].Msg.HasEstimate() {
-		t.Fatalf("want the unsized video (with an estimated size) and vid-bob, got %v", ids(cands))
+	if len(cands) != 2 || cands[0].Msg.Media[0].Size != 0 {
+		t.Fatalf("want the unsized video (size 0) and vid-bob, got %v (size=%d)", ids(cands), cands[0].Msg.Media[0].Size)
 	}
 	res, err := Apply(context.Background(), cands, opts)
 	if err != nil || res.Deleted != 2 || res.Saved != 2 {
@@ -457,5 +468,750 @@ func TestSignInEndingStopsWithoutCountingFailures(t *testing.T) {
 	res, err = Apply(context.Background(), left, opts)
 	if err != nil || res.Deleted != 3 {
 		t.Fatalf("second pass: err=%v res=%+v", err, res)
+	}
+}
+
+func TestSilenceStopWorksWithProductionRatios(t *testing.T) {
+	if prodLostAfter <= prodSilenceStop {
+		t.Fatalf("production constants inverted: lostAfter=%v <= silenceStop=%v", prodLostAfter, prodSilenceStop)
+	}
+	oldLost, oldSilence := lostAfter, silenceStop
+	lostAfter = prodLostAfter / 1000
+	silenceStop = prodSilenceStop / 1000
+	t.Cleanup(func() { lostAfter, silenceStop = oldLost, oldSilence })
+
+	phone := manyVideos(30)
+	phone.NoticesUntil = 4
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if !errors.Is(err, ErrStopped) || res.Confirmed != 4 {
+		t.Fatalf("want ErrStopped with 4 confirmed under production ratio, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestRefusedAlreadyGoneRemovesFromInventory(t *testing.T) {
+	phone := manyVideos(4)
+	inv := scanned(t, phone)
+	cands := Select(inv, DefaultFilters())
+	// Delete m001 directly on the phone so Apply enters byNotices on m000, then hits ErrDeleteRefused on m001.
+	if err := phone.DeleteMessage(context.Background(), cands[1].Msg); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Apply(context.Background(), cands, applyOpts(t, phone, inv))
+	if err != nil || res.AlreadyGone != 1 || res.Failed != 0 || res.Deleted != 3 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["already_gone"] != 1 || ev["delete_failed"] != 0 {
+		t.Fatalf("journal: %v", ev)
+	}
+	if left := Select(inv, DefaultFilters()); len(left) != 0 {
+		t.Fatalf("expected 0 left in inventory, got %v", ids(left))
+	}
+}
+
+type transientStillThere struct {
+	*gm.Fake
+	err error
+}
+
+func (s *transientStillThere) StillThere(ctx context.Context, msg gm.Message) (bool, error) {
+	return false, s.err
+}
+
+func TestRefusedStillThereKeepsInInventory(t *testing.T) {
+	t.Run("present_on_phone", func(t *testing.T) {
+		phone := manyVideos(3)
+		phone.FailAfter = 1
+		inv := scanned(t, phone)
+		res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+		if err != nil || res.Deleted != 1 || res.Failed != 2 || res.AlreadyGone != 0 {
+			t.Fatalf("got err=%v res=%+v", err, res)
+		}
+		if left := ids(Select(inv, DefaultFilters())); len(left) != 2 {
+			t.Fatalf("refused messages should remain in inventory, got %v", left)
+		}
+	})
+
+	t.Run("stillthere_error_keeps_in_inventory", func(t *testing.T) {
+		phone := manyVideos(2)
+		phone.RefuseDeletes = true
+		inv := scanned(t, phone)
+		opts := applyOpts(t, phone, inv)
+		opts.Source = &transientStillThere{Fake: phone, err: gm.ErrNoResponse}
+		res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+		if err != nil || res.Failed != 2 || res.AlreadyGone != 0 {
+			t.Fatalf("got err=%v res=%+v", err, res)
+		}
+		if left := Select(inv, DefaultFilters()); len(left) != 2 {
+			t.Fatalf("unverified refused messages should stay in inventory, got %v", ids(left))
+		}
+	})
+}
+
+func TestCheckBackupAndPrintPlanMissingKeys(t *testing.T) {
+	c1 := Candidate{Msg: gm.Message{ID: "ok", Time: day("2024-01-01"), OnPhone: true,
+		Media: []gm.Media{{ID: "m1", Key: []byte{1}, MimeType: "image/jpeg", Size: 1000}}}, Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}}
+	c2 := Candidate{Msg: gm.Message{ID: "nokey", Time: day("2024-01-02"), OnPhone: true,
+		Media: []gm.Media{{ID: "m2", MimeType: "video/mp4", Size: 2000}}}, Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}}}
+	bp := CheckBackup([]Candidate{c1, c2})
+	if bp.Downloadable != 1 || bp.MissingKey != 1 || bp.KnownBytes != 3000 {
+		t.Fatalf("CheckBackup = %+v", bp)
+	}
+	var buf bytes.Buffer
+	PrintPlan(&buf, []Candidate{c1, c2}, DefaultFilters(), false, "/tmp/backups")
+	out := buf.String()
+	if !strings.Contains(out, "missing a download key") || !strings.Contains(out, "1 message is downloadable") {
+		t.Fatalf("PrintPlan missing warning:\n%s", out)
+	}
+}
+
+func TestSaveToCircuitBreaker(t *testing.T) {
+	var msgs []gm.Message
+	for i := 0; i < 8; i++ {
+		msgs = append(msgs, gm.Message{
+			ID:             fmt.Sprintf("m%d", i),
+			ConversationID: "c",
+			Time:           day("2022-01-01").Add(time.Duration(i) * time.Hour),
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: fmt.Sprintf("med%d", i), MimeType: "image/jpeg", Size: 100}}, // no key -> fails
+		})
+	}
+	phone := gm.NewFake([]gm.Conversation{{ID: "c", Name: "C"}}, msgs)
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if !errors.Is(err, ErrStopped) || res.Failed != maxFailedInARow || res.Deleted != 0 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+}
+
+func TestSaveToDiskSpaceGuard(t *testing.T) {
+	t.Run("upfront_insufficient", func(t *testing.T) {
+		phone := testPhone()
+		inv := scanned(t, phone)
+		opts := applyOpts(t, phone, inv)
+		opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+		oldDisk := diskFree
+		diskFree = func(string) (uint64, error) { return minFreeAfterBackup, nil } // exact spare, 0 left for candidate bytes
+		t.Cleanup(func() { diskFree = oldDisk })
+
+		res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+		if !errors.Is(err, ErrStopped) || res.Deleted != 0 {
+			t.Fatalf("got err=%v res=%+v", err, res)
+		}
+	})
+
+	t.Run("mid_run_drop_stops", func(t *testing.T) {
+		phone := manyVideos(3)
+		inv := scanned(t, phone)
+		opts := applyOpts(t, phone, inv)
+		opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+		calls := 0
+		oldDisk := diskFree
+		diskFree = func(string) (uint64, error) {
+			calls++
+			if calls <= 2 {
+				return minFreeAfterBackup + 500*MB, nil
+			}
+			return minFreeAfterBackup - 1, nil
+		}
+		t.Cleanup(func() { diskFree = oldDisk })
+
+		res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+		if !errors.Is(err, ErrStopped) || res.Deleted != 1 {
+			t.Fatalf("got err=%v res=%+v (calls=%d)", err, res, calls)
+		}
+	})
+}
+
+func TestSaveToIndexCSVAndAtomicPartial(t *testing.T) {
+	payload := []byte("fake-jpeg-payload-bytes")
+	sumBytes := sha256.Sum256(payload)
+	wantSum := hex.EncodeToString(sumBytes[:])
+
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{{
+		ID: "img1", ConversationID: "c", Time: day("2024-02-03"), OnPhone: true,
+		Media: []gm.Media{{ID: "med1", MimeType: "image/jpeg", Size: int64(len(payload)), Key: []byte{1}}},
+	}}
+	phone := gm.NewFake(convs, msgs)
+	phone.MediaData = map[string][]byte{"med1": payload}
+
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+	cands := Select(inv, DefaultFilters())
+	res, err := Apply(context.Background(), cands, opts)
+	if err != nil || res.Saved != 1 || res.Deleted != 1 {
+		t.Fatalf("first Apply = (%+v, %v)", res, err)
+	}
+
+	partials, _ := filepath.Glob(filepath.Join(opts.SaveTo, "Alice", "*.partial"))
+	if len(partials) != 0 {
+		t.Fatalf("leftover .partial files: %v", partials)
+	}
+
+	idxPath := filepath.Join(opts.SaveTo, "index.csv")
+	fh, err := os.Open(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(fh).ReadAll()
+	fh.Close()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("index.csv rows = %v (%v)", rows, err)
+	}
+	if gotHeader := strings.Join(rows[0], ","); gotHeader != "filename,conv_id,msg_id,timestamp,mime,bytes,sha256" {
+		t.Fatalf("header = %q", gotHeader)
+	}
+	if rows[1][1] != "c" || rows[1][2] != "img1" || rows[1][5] != fmt.Sprint(len(payload)) || rows[1][6] != wantSum {
+		t.Fatalf("row = %v (want sha256 %s)", rows[1], wantSum)
+	}
+
+	// Re-running with cached file present must not duplicate index.csv rows.
+	phone2 := gm.NewFake(convs, msgs)
+	phone2.MediaData = map[string][]byte{"med1": payload}
+	inv2 := scanned(t, phone2)
+	opts2 := applyOpts(t, phone2, inv2)
+	opts2.SaveTo = opts.SaveTo
+	if _, err := Apply(context.Background(), Select(inv2, DefaultFilters()), opts2); err != nil {
+		t.Fatalf("second Apply = %v", err)
+	}
+	fh2, _ := os.Open(idxPath)
+	rows2, _ := csv.NewReader(fh2).ReadAll()
+	fh2.Close()
+	if len(rows2) != 2 {
+		t.Fatalf("expected 2 rows (no duplicate), got %d: %v", len(rows2), rows2)
+	}
+}
+
+func TestSaveToRejectsZeroByteCachedAndDownloadedFiles(t *testing.T) {
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	mZeroCached := gm.Message{
+		ID: "m1", ConversationID: "c", Time: day("2024-02-04"), OnPhone: true,
+		Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 0, Key: []byte{1}}},
+	}
+	phone := gm.NewFake(convs, []gm.Message{mZeroCached})
+	phone.MediaData = map[string][]byte{"med1": []byte("real-video-bytes")}
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+	// Pre-create a 0-byte file at the target path: must be rejected and re-downloaded.
+	target := filepath.Join(opts.SaveTo, "Alice", "2024-02-04_12-00-00_received_m1.mp4")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil || res.Saved != 1 || res.Deleted != 1 {
+		t.Fatalf("Apply with 0-byte cache = (%+v, %v)", res, err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "real-video-bytes" {
+		t.Fatalf("expected re-downloaded bytes, got %q (%v)", data, err)
+	}
+
+	// Downloading 0 bytes for an unsized attachment must fail and clean up .partial.
+	mZeroDL := gm.Message{
+		ID: "m2", ConversationID: "c", Time: day("2024-02-05"), OnPhone: true,
+		Media: []gm.Media{{ID: "med2", MimeType: "video/mp4", Size: 0, Key: []byte{1}}},
+	}
+	phone2 := gm.NewFake(convs, []gm.Message{mZeroDL})
+	phone2.MediaData = map[string][]byte{"med2": {}}
+	inv2 := scanned(t, phone2)
+	opts2 := applyOpts(t, phone2, inv2)
+	opts2.SaveTo = filepath.Join(t.TempDir(), "backups2")
+	res2, err := Apply(context.Background(), Select(inv2, DefaultFilters()), opts2)
+	if err != nil || res2.Failed != 1 || res2.Deleted != 0 {
+		t.Fatalf("0-byte download = (%+v, %v)", res2, err)
+	}
+	target2 := filepath.Join(opts2.SaveTo, "Alice", "2024-02-05_12-00-00_received_m2.mp4")
+	if _, statErr := os.Stat(target2); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("0-byte file should not exist at %s", target2)
+	}
+	if _, statErr := os.Stat(target2 + ".partial"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf(".partial file should be removed at %s", target2+".partial")
+	}
+}
+
+func TestJournalOmitsZeroSize(t *testing.T) {
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{
+		{ID: "unsized", ConversationID: "c", Time: day("2024-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "u", MimeType: "image/jpeg", Size: 0, Key: []byte{1}}}},
+		{ID: "sized", ConversationID: "c", Time: day("2024-01-02"), OnPhone: true,
+			Media: []gm.Media{{ID: "s", MimeType: "image/jpeg", Size: 1234, Key: []byte{1}}}},
+	}
+	phone := gm.NewFake(convs, msgs)
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if err != nil || res.Deleted != 2 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	fh, err := os.Open(res.Journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	sc := bufio.NewScanner(fh)
+	seen := map[string]bool{}
+	for sc.Scan() {
+		var rec map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec["event"] != "deleted" {
+			continue
+		}
+		id := rec["message"].(string)
+		seen[id] = true
+		_, hasSize := rec["size"]
+		if id == "unsized" && hasSize {
+			t.Fatalf("unsized journal entry unexpectedly recorded size: %v", rec)
+		}
+		if id == "sized" && !hasSize {
+			t.Fatalf("sized journal entry missing size: %v", rec)
+		}
+	}
+	if !seen["unsized"] || !seen["sized"] {
+		t.Fatalf("missing deleted records: %v", seen)
+	}
+}
+
+func TestSelectRichFiltersAndDescribeRules(t *testing.T) {
+	convs := []gm.Conversation{
+		{ID: "pin", Name: "Pinned Solo", Pinned: true, IsGroup: false},
+		{ID: "grp", Name: "Group Chat", Pinned: false, IsGroup: true},
+		{ID: "dm", Name: "Direct Chat", Pinned: false, IsGroup: false},
+	}
+	msgs := []gm.Message{
+		{ID: "pin-rcs-sent", ConversationID: "pin", Time: day("2023-01-01"), OnPhone: true, Outgoing: true, Kind: "rcs",
+			Media: media("image/jpeg", 100)},
+		{ID: "grp-mms-recv", ConversationID: "grp", Time: day("2023-01-02"), OnPhone: true, Outgoing: false, Kind: "mms",
+			Media: media("image/jpeg", 100)},
+		{ID: "grp-rcs-sent", ConversationID: "grp", Time: day("2023-01-03"), OnPhone: true, Outgoing: true, Kind: "rcs",
+			Media: media("video/mp4", 100)},
+		{ID: "dm-rcs-recv", ConversationID: "dm", Time: day("2023-01-04"), OnPhone: true, Outgoing: false, Kind: "rcs",
+			Media: media("video/mp4", 100)},
+		{ID: "dm-mms-sent", ConversationID: "dm", Time: day("2023-01-05"), OnPhone: true, Outgoing: true, Kind: "mms",
+			Media: media("image/jpeg", 100)},
+	}
+	inv := scanned(t, gm.NewFake(convs, msgs))
+
+	f := DefaultFilters()
+	f.SkipPinned = true
+	eq(t, ids(Select(inv, f)), "grp-mms-recv", "grp-rcs-sent", "dm-rcs-recv", "dm-mms-sent")
+
+	f = DefaultFilters()
+	f.GroupMode = "skip"
+	eq(t, ids(Select(inv, f)), "pin-rcs-sent", "dm-rcs-recv", "dm-mms-sent")
+
+	f = DefaultFilters()
+	f.GroupMode = "only"
+	eq(t, ids(Select(inv, f)), "grp-mms-recv", "grp-rcs-sent")
+
+	f = DefaultFilters()
+	f.Direction = "sent"
+	eq(t, ids(Select(inv, f)), "pin-rcs-sent", "grp-rcs-sent", "dm-mms-sent")
+
+	f = DefaultFilters()
+	f.Direction = "received"
+	eq(t, ids(Select(inv, f)), "grp-mms-recv", "dm-rcs-recv")
+
+	f = DefaultFilters()
+	f.Protocol = "rcs"
+	eq(t, ids(Select(inv, f)), "pin-rcs-sent", "grp-rcs-sent", "dm-rcs-recv")
+
+	f = DefaultFilters()
+	f.Protocol = "mms"
+	eq(t, ids(Select(inv, f)), "grp-mms-recv", "dm-mms-sent")
+
+	// Combined filters + Limit
+	f = DefaultFilters()
+	f.SkipPinned = true
+	f.GroupMode = "all"
+	f.Direction = "sent"
+	f.Protocol = "rcs"
+	f.Limit = 1
+	eq(t, ids(Select(inv, f)), "grp-rcs-sent")
+
+	f = DefaultFilters()
+	f.SkipPinned = true
+	f.GroupMode = "only"
+	f.Direction = "received"
+	f.Protocol = "mms"
+	desc := DescribeRules(f)
+	for _, want := range []string{"skipping pinned conversations", "group chats only", "received only", "MMS only"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("DescribeRules = %q; missing %q", desc, want)
+		}
+	}
+}
+
+func TestFiltersValidate(t *testing.T) {
+	f := DefaultFilters()
+	if err := f.Validate(); err != nil {
+		t.Fatalf("default valid: %v", err)
+	}
+	for _, gmMode := range []string{"", "all", "skip", "only"} {
+		f2 := f
+		f2.GroupMode = gmMode
+		if err := f2.Validate(); err != nil {
+			t.Errorf("GroupMode %q should be valid: %v", gmMode, err)
+		}
+	}
+	fBad := f
+	fBad.GroupMode = "groups"
+	if err := fBad.Validate(); err == nil {
+		t.Error("expected error for invalid GroupMode")
+	}
+	fBad = f
+	fBad.Direction = "inbound"
+	if err := fBad.Validate(); err == nil {
+		t.Error("expected error for invalid Direction")
+	}
+	fBad = f
+	fBad.Protocol = "sms"
+	if err := fBad.Validate(); err == nil {
+		t.Error("expected error for invalid Protocol")
+	}
+	fBad = f
+	fBad.Types = map[string]bool{"gif": true}
+	if err := fBad.Validate(); err == nil {
+		t.Error("expected error for unknown Types key")
+	}
+}
+
+func TestSaveToDiskSpaceGuardLargeNeedNoNegativeWrap(t *testing.T) {
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c", Time: day("2024-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: math.MaxInt64, Key: []byte{1}}}},
+		{ID: "m2", ConversationID: "c", Time: day("2024-01-02"), OnPhone: true,
+			Media: []gm.Media{{ID: "med2", MimeType: "video/mp4", Size: math.MaxInt64, Key: []byte{1}}}},
+	}
+	phone := gm.NewFake(convs, msgs)
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+	oldDisk := diskFree
+	diskFree = func(string) (uint64, error) { return 100_000_000_000, nil }
+	t.Cleanup(func() { diskFree = oldDisk })
+
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if !errors.Is(err, ErrStopped) || res.Deleted != 0 {
+		t.Fatalf("got err=%v res=%+v", err, res)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "need -") {
+		t.Fatalf("disk space error wrapped negative: %s", msg)
+	}
+	if !strings.Contains(msg, "need ") {
+		t.Fatalf("unexpected error message: %s", msg)
+	}
+}
+
+func TestSaveToCorruptedCacheRedownloadUpdatesIndexCSV(t *testing.T) {
+	oldPayload := []byte("stale-partial-bytes")
+	newPayload := []byte("fresh-complete-jpeg-payload")
+	newSumBytes := sha256.Sum256(newPayload)
+	wantSum := hex.EncodeToString(newSumBytes[:])
+
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{{
+		ID: "img1", ConversationID: "c", Time: day("2024-02-03"), OnPhone: true,
+		Media: []gm.Media{{ID: "med1", MimeType: "image/jpeg", Size: int64(len(newPayload)), Key: []byte{1}}},
+	}}
+
+	backupDir := filepath.Join(t.TempDir(), "backups")
+	// Pre-seed index.csv with a stale row and a truncated cached file on disk.
+	store, err := newBackupStore(backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(backupDir, "Alice"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rel := "Alice/2024-02-03_12-00-00_received_img1.jpg"
+	oldSumBytes := sha256.Sum256(oldPayload)
+	if err := store.record(rel, "c", "img1", day("2024-02-03"), "image/jpeg", int64(len(oldPayload)), hex.EncodeToString(oldSumBytes[:]), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backupDir, filepath.FromSlash(rel)), oldPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	phone := gm.NewFake(convs, msgs)
+	phone.MediaData = map[string][]byte{"med1": newPayload}
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = backupDir
+
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil || res.Saved != 1 || res.Deleted != 1 {
+		t.Fatalf("Apply = (%+v, %v)", res, err)
+	}
+
+	fh, err := os.Open(filepath.Join(backupDir, "index.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(fh).ReadAll()
+	fh.Close()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("index.csv rows = %v (%v); want 2 rows", rows, err)
+	}
+	if rows[1][0] != rel || rows[1][5] != fmt.Sprint(len(newPayload)) || rows[1][6] != wantSum {
+		t.Fatalf("index.csv row = %v; want bytes=%d sha256=%s", rows[1], len(newPayload), wantSum)
+	}
+}
+
+func TestFiltersEnumNormalization(t *testing.T) {
+	convs := []gm.Conversation{
+		{ID: "grp", Name: "Group Chat", IsGroup: true},
+		{ID: "dm", Name: "Direct Chat", IsGroup: false},
+	}
+	msgs := []gm.Message{
+		{ID: "grp-rcs-sent", ConversationID: "grp", Time: day("2023-01-01"), OnPhone: true, Outgoing: true, Kind: "rcs",
+			Media: media("video/mp4", 100)},
+		{ID: "dm-mms-recv", ConversationID: "dm", Time: day("2023-01-02"), OnPhone: true, Outgoing: false, Kind: "mms",
+			Media: media("image/jpeg", 100)},
+	}
+	inv := scanned(t, gm.NewFake(convs, msgs))
+
+	f := DefaultFilters()
+	f.GroupMode = " Only "
+	f.Direction = "SENT"
+	f.Protocol = "RCS"
+	if err := f.Validate(); err != nil {
+		t.Fatalf("Validate mixed-case enums failed: %v", err)
+	}
+	eq(t, ids(Select(inv, f)), "grp-rcs-sent")
+	desc := DescribeRules(f)
+	for _, want := range []string{"group chats only", "sent only", "RCS only"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("DescribeRules = %q; missing %q", desc, want)
+		}
+	}
+}
+
+func TestDemoPhoneOlderThan30DaysSaveToBackup(t *testing.T) {
+	phone, err := gm.DemoPhone("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := scanned(t, phone)
+
+	fl := Filters{
+		Types:  map[string]bool{"image": true},
+		Before: time.Date(2026, 10, 1, 0, 0, 0, 0, time.Local),
+		Limit:  3,
+	}
+	cands := Select(inv, fl)
+	if len(cands) != 3 {
+		t.Fatalf("selected %d candidates, want 3", len(cands))
+	}
+	wantSizeByMsg := make(map[string]int64, len(cands))
+	for _, c := range cands {
+		if len(c.Msg.Media) == 0 {
+			t.Fatalf("candidate %s has no media", c.Msg.ID)
+		}
+		m := c.Msg.Media[0]
+		if m.Size != 0 {
+			t.Fatalf("expected >30d demo item %s to have Size == 0, got %d", c.Msg.ID, m.Size)
+		}
+		if len(m.Key) == 0 {
+			t.Fatalf("expected demo item %s to have Media.Key", c.Msg.ID)
+		}
+		realSize := phone.FileSizes[m.ID]
+		if realSize <= 0 {
+			t.Fatalf("expected FileSizes[%s] > 0, got %d", m.ID, realSize)
+		}
+		wantSizeByMsg[c.Msg.ID] = realSize
+	}
+
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "demo-backups")
+	res, err := Apply(context.Background(), cands, opts)
+	if err != nil || res.Saved != 3 || res.Deleted != 3 || res.Failed != 0 {
+		t.Fatalf("Apply = (%+v, %v); want Saved=3 Deleted=3 Failed=0", res, err)
+	}
+
+	fh, err := os.Open(filepath.Join(opts.SaveTo, "index.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(fh).ReadAll()
+	fh.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("index.csv rows = %d (%v), want 4 (header + 3 files)", len(rows), rows)
+	}
+	if gotHeader := strings.Join(rows[0], ","); gotHeader != "filename,conv_id,msg_id,timestamp,mime,bytes,sha256" {
+		t.Fatalf("header = %q", gotHeader)
+	}
+	for _, row := range rows[1:] {
+		rel, msgID, bytesStr, sumHex := row[0], row[2], row[5], row[6]
+		wantSize, ok := wantSizeByMsg[msgID]
+		if !ok {
+			t.Fatalf("unexpected msg_id %q in index.csv", msgID)
+		}
+		if bytesStr != fmt.Sprint(wantSize) {
+			t.Fatalf("row %v bytes = %q, want %d", row, bytesStr, wantSize)
+		}
+		data, err := os.ReadFile(filepath.Join(opts.SaveTo, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		if int64(len(data)) != wantSize || len(data) == 0 {
+			t.Fatalf("backed-up file %s len = %d, want %d (> 0)", rel, len(data), wantSize)
+		}
+		sum := sha256.Sum256(data)
+		wantSum := hex.EncodeToString(sum[:])
+		if sumHex != wantSum {
+			t.Fatalf("row %v sha256 = %q, want %q", row, sumHex, wantSum)
+		}
+	}
+}
+
+func TestOnlyIDsAndDescribeRulesAllFalseTypes(t *testing.T) {
+	inv := scanned(t, testPhone())
+	f := DefaultFilters()
+	f.OnlyIDs = map[string]bool{"mom": true}
+	eq(t, ids(Select(inv, f)), "vid-old", "photo-small", "photo-big")
+	if desc := DescribeRules(f); !strings.Contains(desc, "only 1 conversation") {
+		t.Fatalf("DescribeRules(OnlyIDs) = %q", desc)
+	}
+
+	emptyTypes := Filters{Types: map[string]bool{"image": false, "video": false}}
+	desc := DescribeRules(emptyTypes)
+	if strings.HasPrefix(desc, ",") {
+		t.Fatalf("DescribeRules with all-false Types has leading comma: %q", desc)
+	}
+	if !strings.Contains(desc, "no media types, in messages with no text") {
+		t.Fatalf("DescribeRules(all-false) = %q", desc)
+	}
+}
+
+func TestApplyFastTimersRaceFreeWithIgnoreDeletes(t *testing.T) {
+	// Temporarily restore production globals to prove FastTimers finishes in <1s without reading/mutating globals.
+	oldFirst, oldGrace := firstNotice, stillThereGrace
+	firstNotice, stillThereGrace = 30*time.Second, time.Minute
+	t.Cleanup(func() { firstNotice, stillThereGrace = oldFirst, oldGrace })
+
+	f := testPhone()
+	f.IgnoreDeletes = true
+	inv := scanned(t, f)
+	opts := applyOpts(t, f, inv)
+	opts.FastTimers = true
+
+	start := time.Now()
+	_, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if !errors.Is(err, ErrStopped) {
+		t.Fatalf("got err=%v; want ErrStopped", err)
+	}
+	if took := time.Since(start); took >= time.Second {
+		t.Fatalf("FastTimers Apply took %s; want <1s", took)
+	}
+}
+
+func TestExtForSanitizesUntrustedExtensions(t *testing.T) {
+	cases := []struct {
+		name string
+		m    gm.Media
+		want string
+	}{
+		{name: "valid webp", m: gm.Media{Name: "sticker.webp", MimeType: "image/jpeg"}, want: ".webp"},
+		{name: "valid uppercase JPG", m: gm.Media{Name: "IMG_001.JPG", MimeType: "image/png"}, want: ".jpg"},
+		{name: "newline injection", m: gm.Media{Name: "evil.a\nb", MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "nul byte injection", m: gm.Media{Name: "evil.\x00pg", MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "colon in ext", m: gm.Media{Name: "evil.a:b", MimeType: "video/mp4"}, want: ".mp4"},
+		{name: "slash in ext", m: gm.Media{Name: "evil.a/b", MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "backslash in ext", m: gm.Media{Name: `evil.a\b`, MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "too long ext", m: gm.Media{Name: "file.abcdef", MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "trailing dot", m: gm.Media{Name: "file.", MimeType: "image/jpeg"}, want: ".jpg"},
+		{name: "unknown mime fallback", m: gm.Media{Name: "evil.a\nb", MimeType: "application/x-unknown-msgprune"}, want: ".bin"},
+	}
+	for _, tc := range cases {
+		if got := extFor(tc.m); got != tc.want {
+			t.Errorf("%s: extFor(%+v) = %q, want %q", tc.name, tc.m, got, tc.want)
+		}
+	}
+
+	// Verify full Apply with --save-to writes clean .jpg files and single-line index.csv rows.
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c", Time: day("2024-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "med1", Name: "evil.a\nb", MimeType: "image/jpeg", Size: 5, Key: []byte{1}}}},
+		{ID: "m2", ConversationID: "c", Time: day("2024-01-02"), OnPhone: true,
+			Media: []gm.Media{{ID: "med2", Name: "evil.\x00pg", MimeType: "image/jpeg", Size: 5, Key: []byte{1}}}},
+	}
+	phone := gm.NewFake(convs, msgs)
+	phone.MediaData = map[string][]byte{"med1": []byte("hello"), "med2": []byte("world")}
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil || res.Saved != 2 || res.Deleted != 2 || res.Failed != 0 {
+		t.Fatalf("Apply = (%+v, %v); want Saved=2 Deleted=2 Failed=0", res, err)
+	}
+	rawCSV, err := os.ReadFile(filepath.Join(opts.SaveTo, "index.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCSV)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("index.csv lines = %d, want 3:\n%s", len(lines), rawCSV)
+	}
+	for _, l := range lines[1:] {
+		if !strings.Contains(l, ".jpg,") {
+			t.Fatalf("expected sanitized .jpg filename in index.csv row: %q", l)
+		}
+	}
+}
+
+func TestSaveCopiesPartialMultiAttachmentCountsSaved(t *testing.T) {
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{{
+		ID: "multi", ConversationID: "c", Time: day("2024-03-01"), OnPhone: true,
+		Media: []gm.Media{
+			{ID: "ok1", MimeType: "image/jpeg", Size: 4, Key: []byte{1}},
+			{ID: "bad2", MimeType: "image/jpeg", Size: 4, Key: nil}, // missing key fails on 2nd attachment
+		},
+	}}
+	phone := gm.NewFake(convs, msgs)
+	phone.MediaData = map[string][]byte{"ok1": []byte("jpeg")}
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Saved != 1 || res.Failed != 1 || res.Deleted != 0 {
+		t.Fatalf("Apply = %+v; want Saved=1 Failed=1 Deleted=0", res)
+	}
+	// File 1 must be on disk and in index.csv, and message must remain on phone.
+	fh, err := os.Open(filepath.Join(opts.SaveTo, "index.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(fh).ReadAll()
+	fh.Close()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("index.csv rows = %v (%v); want 2 rows", rows, err)
+	}
+	if still, _ := phone.StillThere(context.Background(), msgs[0]); !still {
+		t.Fatal("message with partial backup failure must not be deleted")
 	}
 }

@@ -14,7 +14,7 @@ import (
 type keeper struct {
 	mu      sync.Mutex
 	cookies map[string]string
-	live    *gm.Client
+	live    gm.Source
 }
 
 // put takes a copy that Google just accepted. It reports whether an open connection took it
@@ -33,12 +33,20 @@ func (k *keeper) latest() map[string]string {
 	return maps.Clone(k.cookies)
 }
 
-// attach makes cli the connection that gets fresh copies from now on, starting with the newest.
-func (k *keeper) attach(cli *gm.Client) {
+// attach makes src the connection that gets fresh copies from now on, starting with the newest.
+func (k *keeper) attach(src gm.Source) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.live = cli
+	k.live = src
 	if k.cookies != nil {
-		cli.UseSignIn(k.cookies)
+		src.UseSignIn(k.cookies)
 	}
+}
+
+// clear forgets any cached sign-in cookies and open connection (used on unpair).
+func (k *keeper) clear() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.cookies = nil
+	k.live = nil
 }
