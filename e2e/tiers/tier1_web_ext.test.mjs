@@ -289,6 +289,7 @@ describe("Tier 1 Web App & Chrome Extension", () => {
       `);
       await tab.setInput("older-than", "2y");
       await until("preview shows files", async () => /file/.test((await tab.text("preview")) || ""));
+      await until("delete-go enabled", () => tab.run(`!document.getElementById("delete-go").disabled`));
 
       await tab.click("delete-go");
       await until("confirm dialog open", () => tab.run(`document.getElementById("confirm").open`));
@@ -350,6 +351,7 @@ describe("Tier 1 Web App & Chrome Extension", () => {
       await until("delete-go updates to 3 messages", async () =>
         /Delete 3 messages/.test((await tab.text("delete-go")) || "")
       );
+      await until("delete-go enabled", () => tab.run(`!document.getElementById("delete-go").disabled`));
 
       await tab.click("delete-go");
       await until("confirm open", () => tab.run(`document.getElementById("confirm").open`));
@@ -411,6 +413,278 @@ describe("Tier 1 Web App & Chrome Extension", () => {
     }
   });
 
+  it("[web][F5] QR code pairing (#qr-go -> /api/connect/qr) renders #qr-img SVG and pairs offline", async (t) => {
+    if (!requireCap(t, caps, "fakeBackend", "M2")) return;
+    if (!requireCap(t, caps, "fakeFaultInjection", "M2")) return;
+    assert.ok(chromePath, "Chrome executable required");
+    const tmp = makeTempDir("msgprune-t1w-qr-");
+    cleanups.push(() => removeDir(tmp));
+    const cfgPath = join(tmp, "fake-qr.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ confirmDelayMs: 1200, fastTimers: true }),
+      "utf8"
+    );
+    const srv = await startAppServer(bin, ["--fake-backend", "--data-dir", tmp], {
+      isolatedHome: tmp,
+      env: { MSGPRUNE_FAKE_CONFIG: cfgPath },
+    });
+    const browser = CdpBrowser.launch({ chromePath });
+    try {
+      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("qr-go visible", () => tab.isVisible("qr-go"));
+      await tab.click("qr-go");
+      await until(
+        "qr-img SVG rendered",
+        async () => {
+          if (!(await tab.isVisible("qr-box"))) return false;
+          const src = await tab.run(`document.getElementById("qr-img")?.getAttribute("src") || ""`);
+          return src.startsWith("data:image/svg+xml") ? src : false;
+        },
+        10000
+      );
+      const src = await tab.run(`document.getElementById("qr-img").getAttribute("src")`);
+      const svgText = decodeURIComponent(src.slice(src.indexOf(",") + 1));
+      assert.match(svgText, /<svg\b/);
+      assert.match(svgText, /<rect\b/);
+      await until(
+        "Phone connected after QR pairing",
+        async () => (await tab.text("connection")) === "Phone connected",
+        15000
+      );
+      assert.ok(await tab.isVisible("connect-done"));
+      tab.assertNoUncaughtErrors();
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+
+  it("[web][F5] 1-click Google Sign-In Window (#window-go -> /api/connect/window) pairs offline", async (t) => {
+    if (!requireCap(t, caps, "fakeBackend", "M2")) return;
+    assert.ok(chromePath, "Chrome executable required");
+    const tmp = makeTempDir("msgprune-t1w-win-");
+    cleanups.push(() => removeDir(tmp));
+    const cfgPath = join(tmp, "fake-win.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ emoji: "🦊", confirmDelayMs: 400, fastTimers: true }),
+      "utf8"
+    );
+    const srv = await startAppServer(bin, ["--fake-backend", "--data-dir", tmp], {
+      isolatedHome: tmp,
+      env: { MSGPRUNE_FAKE_CONFIG: cfgPath },
+    });
+    const browser = CdpBrowser.launch({ chromePath });
+    try {
+      const st = await apiFetch(srv.baseUrl, srv.key, "state");
+      assert.equal(st.json.browserAvailable, true);
+      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("window-go visible", () => tab.isVisible("window-go"));
+      await tab.click("window-go");
+      await until(
+        "Phone connected after window sign-in",
+        async () => (await tab.text("connection")) === "Phone connected",
+        15000
+      );
+      assert.ok(await tab.isVisible("connect-done"));
+      tab.assertNoUncaughtErrors();
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+
+  it("[web][F6] Quick Cleanup Presets and native folder picker (#pick-folder) update filters and preview", async () => {
+    assert.ok(chromePath, "Chrome executable required");
+    const tmp = makeTempDir("msgprune-t1w-presets-");
+    cleanups.push(() => removeDir(tmp));
+    const pickedDir = join(tmp, "picked-backup");
+    mkdirSync(pickedDir, { recursive: true });
+    const srv = await startAppServer(bin, ["--demo", "--data-dir", tmp], {
+      isolatedHome: tmp,
+      env: { MSGPRUNE_FAKE_PICK_FOLDER: pickedDir },
+    });
+    const browser = CdpBrowser.launch({ chromePath });
+    try {
+      const st = await apiFetch(srv.baseUrl, srv.key, "state");
+      assert.ok(st.json.defaultBackupDir, "state.defaultBackupDir should be populated");
+      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("scan-go ready", () => tab.run(`!document.getElementById("scan-go").disabled`));
+      await tab.click("scan-go");
+      await until("clean ready", () => tab.isVisible("clean"), 20000);
+
+      await tab.click("preset-try5");
+      assert.equal(await tab.run(`document.getElementById("limit").value`), "5");
+      assert.equal(await tab.run(`document.getElementById("older-than").value`), "");
+      assert.deepEqual(
+        await tab.run(`[...document.querySelectorAll("input[name=kind]:checked")].map((i) => i.value)`),
+        ["video"]
+      );
+      await until("try5 preview", async () => /Limited to the oldest 5 messages/.test((await tab.text("preview")) || ""));
+
+      await tab.click("preset-videos-1y");
+      assert.equal(await tab.run(`document.getElementById("limit").value`), "");
+      assert.equal(await tab.run(`document.getElementById("older-than").value`), "1y");
+      assert.deepEqual(
+        await tab.run(`[...document.querySelectorAll("input[name=kind]:checked")].map((i) => i.value)`),
+        ["video"]
+      );
+
+      await tab.click("preset-backup-6mo");
+      assert.equal(await tab.run(`document.getElementById("older-than").value`), "6mo");
+      assert.deepEqual(
+        await tab.run(`[...document.querySelectorAll("input[name=kind]:checked")].map((i) => i.value).sort()`),
+        ["image", "video"]
+      );
+      assert.equal(
+        await tab.run(`document.getElementById("save-to").value`),
+        st.json.defaultBackupDir
+      );
+
+      await tab.click("pick-folder");
+      await until(
+        "save-to populated by #pick-folder",
+        async () => (await tab.run(`document.getElementById("save-to").value`)) === pickedDir
+      );
+      await until("preview reflects picked backup dir", async () => {
+        const p = (await tab.text("preview")) || "";
+        return /Copies of .* will be saved to /.test(p) && p.includes("picked-backup");
+      });
+      tab.assertNoUncaughtErrors();
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+
+  it("[web][F6] On-demand phone media backup (onDemandMsgIds) previews phoneUpload and saves verified copies", async (t) => {
+    if (!requireCap(t, caps, "fakeBackend", "M2")) return;
+    if (!requireCap(t, caps, "fakeFaultInjection", "M2")) return;
+    if (!requireCap(t, caps, "goIndexCsv", "M1")) return;
+    assert.ok(chromePath, "Chrome executable required");
+    const tmp = makeTempDir("msgprune-t1w-od-");
+    cleanups.push(() => removeDir(tmp));
+    const saveDir = join(tmp, "ondemand-backup");
+    const cfgPath = join(tmp, "fake-od.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        account: "alice@example.com",
+        fastTimers: true,
+        onDemandMsgIds: ["m-ondemand"],
+        convs: [{ id: "c1", name: "Alice" }],
+        msgs: [
+          {
+            id: "m-ondemand",
+            conv: "c1",
+            time: "2023-01-01T12:00:00Z",
+            on_phone: true,
+            kind: "rcs",
+            media: [{ id: "med-od", key: "AQ==", mime: "video/mp4", size: 2048 }],
+          },
+          {
+            id: "m-direct",
+            conv: "c1",
+            time: "2023-01-02T12:00:00Z",
+            on_phone: true,
+            kind: "rcs",
+            media: [{ id: "med-dir", key: "AQ==", mime: "video/mp4", size: 1024 }],
+          },
+        ],
+      }),
+      "utf8"
+    );
+    const srv = await startAppServer(bin, ["--fake-backend", "--data-dir", tmp], {
+      isolatedHome: tmp,
+      env: { MSGPRUNE_FAKE_CONFIG: cfgPath },
+    });
+    const browser = CdpBrowser.launch({ chromePath });
+    try {
+      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("window-go visible", () => tab.isVisible("window-go"));
+      await tab.click("window-go");
+      await until("Phone connected", async () => (await tab.text("connection")) === "Phone connected", 15000);
+      await until("scan-go enabled", () => tab.run(`!document.getElementById("scan-go").disabled`));
+      await tab.click("scan-go");
+      await until("clean ready", () => tab.isVisible("clean"), 15000);
+
+      await tab.setInput("save-to", saveDir);
+      await until("on-demand phoneUpload preview without missing-key warning", async () => {
+        const p = (await tab.text("preview")) || "";
+        return (
+          /Copies of 2 messages will be saved/.test(p) &&
+          /1 older message will be uploaded directly from your phone on demand/.test(p)
+        );
+      });
+      assert.doesNotMatch((await tab.text("preview")) || "", /missing a download key/);
+
+      await until("delete-go enabled", () => tab.run(`!document.getElementById("delete-go").disabled`));
+      await tab.click("delete-go");
+      await until("confirm open", () => tab.run(`document.getElementById("confirm").open`));
+      await tab.setInput("confirm-word", "delete");
+      await tab.click("confirm-go");
+      await until("delete-result visible", () => tab.isVisible("delete-result"), 20000);
+      const resText = (await tab.text("delete-result")) || "";
+      assert.match(resText, /Deleted 2 videos/);
+      assert.match(resText, /Copies saved: 2 files/);
+
+      const indexPath = join(saveDir, "index.csv");
+      assert.ok(existsSync(indexPath), "index.csv must exist after on-demand backup");
+      const rows = parseCsv(readFileSync(indexPath, "utf8"));
+      assert.equal(rows.length, 2);
+      for (const r of rows) {
+        const filePath = join(saveDir, r.filename);
+        assert.ok(existsSync(filePath), `missing saved file: ${filePath}`);
+        assert.equal(statSync(filePath).size, Number(r.bytes));
+        assert.ok(Number(r.bytes) > 0);
+        assert.equal(sha256File(filePath), r.sha256);
+      }
+      tab.assertNoUncaughtErrors();
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+
+  it("[web][F8] Built-in USB mode switcher (#mode-usb / #mode-wireless) and /api/usb/status", async () => {
+    assert.ok(chromePath, "Chrome executable required");
+    const tmp = makeTempDir("msgprune-t1w-usb-");
+    cleanups.push(() => removeDir(tmp));
+    const srv = await startAppServer(bin, ["--demo", "--data-dir", tmp], {
+      isolatedHome: tmp,
+    });
+    const browser = CdpBrowser.launch({ chromePath });
+    try {
+      const usbSt = await apiFetch(srv.baseUrl, srv.key, "usb/status");
+      assert.equal(usbSt.status, 200);
+      assert.equal(typeof usbSt.json.adbFound, "boolean");
+      assert.equal(typeof usbSt.json.adbPath, "string");
+
+      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("Demo phone pill", async () => (await tab.text("connection")) === "Demo phone");
+      assert.equal(await tab.isVisible("wireless-view"), true);
+      assert.equal(await tab.isVisible("usb-panel"), false);
+      assert.equal(await tab.run(`document.getElementById("mode-wireless").getAttribute("aria-pressed")`), "true");
+
+      await tab.click("mode-usb");
+      assert.equal(await tab.isVisible("usb-panel"), true);
+      assert.equal(await tab.isVisible("usb-doctor-go"), true);
+      assert.equal(await tab.isVisible("usb-scan-go"), true);
+      assert.equal(await tab.isVisible("wireless-view"), false);
+      assert.equal(await tab.run(`document.getElementById("mode-usb").getAttribute("aria-pressed")`), "true");
+
+      await tab.click("mode-wireless");
+      assert.equal(await tab.isVisible("wireless-view"), true);
+      assert.equal(await tab.isVisible("usb-panel"), false);
+      assert.equal(await tab.run(`document.getElementById("mode-wireless").getAttribute("aria-pressed")`), "true");
+      tab.assertNoUncaughtErrors();
+    } finally {
+      await browser.close();
+      await srv.stop();
+    }
+  });
+
   // ---- F7: Chrome MV3 Extension Handover & Security Isolation ----
   it("[ext][F7] non-demo app writes extension folder with 0600 install.json 32-byte key and expected ID", async () => {
     assert.ok(chromePath, "Chrome executable required");
@@ -425,8 +699,10 @@ describe("Tier 1 Web App & Chrome Extension", () => {
       const extDir = st.json.extension.path;
       const installJson = join(extDir, "install.json");
       assert.ok(existsSync(installJson), "install.json must exist");
-      const mode = statSync(installJson).mode & 0o777;
-      assert.equal(mode, 0o600, "install.json permissions must be 0600");
+      if (process.platform !== "win32") {
+        const mode = statSync(installJson).mode & 0o777;
+        assert.equal(mode, 0o600, "install.json permissions must be 0600");
+      }
       const keyBuf = Buffer.from(JSON.parse(readFileSync(installJson, "utf8")).key, "base64");
       assert.equal(keyBuf.length, 32);
 
@@ -608,13 +884,19 @@ describe("Tier 1 Web App & Chrome Extension", () => {
       isolatedHome: tmp,
     });
     const r1 = await srv1.stop("SIGTERM");
-    assert.ok(r1.code === 0 || r1.code === 130, `unexpected SIGTERM exit code: ${r1.code}`);
+    assert.ok(
+      r1.code === 0 || r1.code === 130 || (process.platform === "win32" && r1.signal === "SIGTERM"),
+      `unexpected SIGTERM exit: ${JSON.stringify(r1)}`
+    );
 
     const srv2 = await startAppServer(bin, ["--demo", "--data-dir", tmp], {
       isolatedHome: tmp,
     });
     const r2 = await srv2.stop("SIGINT");
-    assert.ok(r2.code === 0 || r2.code === 130, `unexpected SIGINT exit code: ${r2.code}`);
+    assert.ok(
+      r2.code === 0 || r2.code === 130 || (process.platform === "win32" && r2.signal === "SIGINT"),
+      `unexpected SIGINT exit: ${JSON.stringify(r2)}`
+    );
   });
 
   it("[web][F10] Web UI multi-cycle scan -> delete -> re-scan preserves deterministic remaining counts", async () => {
@@ -627,6 +909,7 @@ describe("Tier 1 Web App & Chrome Extension", () => {
     const browser = CdpBrowser.launch({ chromePath });
     try {
       const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
+      await until("scan-go enabled", () => tab.run(`!document.getElementById("scan-go").disabled`));
       await tab.click("scan-go");
       await until("space visible", () => tab.isVisible("space"), 20000);
       const r1 = await apiFetch(srv.baseUrl, srv.key, "report");
@@ -638,12 +921,14 @@ describe("Tier 1 Web App & Chrome Extension", () => {
         document.querySelector("input[name=kind][value=audio]").click();
       `);
       await until("audio preview ready", async () => /1,612/.test((await tab.text("delete-go")) || ""));
+      await until("delete-go enabled", () => tab.run(`!document.getElementById("delete-go").disabled`));
       await tab.click("delete-go");
       await tab.setInput("confirm-word", "delete");
       await tab.click("confirm-go");
       await until("delete finished", () => tab.isVisible("delete-result"), 25000);
 
       // Re-scan via UI button ("Scan again")
+      await until("scan-go enabled", () => tab.run(`!document.getElementById("scan-go").disabled`));
       await tab.click("scan-go");
       await until("rescan complete", async () => {
         const rep = await apiFetch(srv.baseUrl, srv.key, "report");

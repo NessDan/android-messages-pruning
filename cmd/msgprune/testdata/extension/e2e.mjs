@@ -6,7 +6,7 @@
 // without contacting live Google servers. Needs Node 22+, Go and Chrome/Chromium.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,13 +23,35 @@ function findChrome() {
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
   ];
+  if (process.platform === "win32") {
+    for (const root of [
+      process.env.PROGRAMFILES,
+      process.env["PROGRAMFILES(X86)"],
+      process.env.LOCALAPPDATA,
+      process.env.ProgramW6432,
+    ]) {
+      if (root) {
+        candidates.push(join(root, "Google", "Chrome", "Application", "chrome.exe"));
+        candidates.push(join(root, "Chromium", "Application", "chrome.exe"));
+      }
+    }
+  }
   for (const p of candidates) {
     if (p && existsSync(p)) return p;
   }
-  for (const name of ["google-chrome", "chromium", "chromium-browser"]) {
+  if (process.platform === "win32") {
+    const r = spawnSync("where.exe", ["chrome.exe"], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim()) {
+      const first = r.stdout.trim().split(/\r?\n/)[0].trim();
+      if (first && existsSync(first)) return first;
+    }
+    return "";
+  }
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
     const r = spawnSync("which", [name], { encoding: "utf8" });
     if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
   }
@@ -68,18 +90,61 @@ async function until(what, check, ms = 20000) {
 
 // ----- msgprune's app -----------------------------------------------------------------------------
 
+function findGo() {
+  const probe = spawnSync("go", ["version"], { stdio: ["ignore", "pipe", "ignore"] });
+  if (probe.status === 0) return "go";
+  const candidates = [];
+  if (process.platform === "win32") {
+    const userProfile = process.env.USERPROFILE || process.env.HOME;
+    if (userProfile) {
+      const sdkDir = join(userProfile, "sdk");
+      if (existsSync(sdkDir)) {
+        try {
+          for (const entry of readdirSync(sdkDir).sort().reverse()) {
+            candidates.push(join(sdkDir, entry, "go", "bin", "go.exe"));
+            candidates.push(join(sdkDir, entry, "bin", "go.exe"));
+          }
+        } catch (_) {}
+      }
+    }
+    if (process.env.PROGRAMFILES) {
+      candidates.push(join(process.env.PROGRAMFILES, "Go", "bin", "go.exe"));
+    }
+    candidates.push("C:\\Go\\bin\\go.exe");
+  } else {
+    candidates.push("/usr/local/go/bin/go", "/opt/homebrew/bin/go");
+  }
+  return candidates.find((p) => p && existsSync(p)) || "go";
+}
+
 const bin = join(tmp, process.platform === "win32" ? "msgprune.exe" : "msgprune");
 let built = false;
 
 async function startApp({ dataDir, demo = false, fakeBackend = false, fakeConfig = null } = {}) {
   if (!built) {
-    const res = spawnSync("go", ["build", "-o", bin, "./cmd/msgprune"], { cwd: repo, stdio: "inherit" });
+    const res = spawnSync(findGo(), ["build", "-o", bin, "./cmd/msgprune"], { cwd: repo, stdio: "inherit" });
     assert.equal(res.status, 0, "go build failed");
     built = true;
   }
   const home = dataDir || mkdtempSync(join(tmp, "home-"));
   mkdirSync(home, { recursive: true });
-  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), AppData: join(home, "AppData") };
+  const appData = join(home, "AppData", "Roaming");
+  const localAppData = join(home, "AppData", "Local");
+  mkdirSync(join(home, ".config"), { recursive: true });
+  mkdirSync(appData, { recursive: true });
+  mkdirSync(localAppData, { recursive: true });
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    const up = k.toUpperCase();
+    if (up === "APPDATA" || up === "LOCALAPPDATA" || up === "HOME" || up === "USERPROFILE") {
+      delete env[k];
+    }
+  }
+  env.HOME = home;
+  env.USERPROFILE = home;
+  env.XDG_CONFIG_HOME = join(home, ".config");
+  env.APPDATA = appData;
+  env.LOCALAPPDATA = localAppData;
   const args = ["app", "--no-browser"];
   if (demo) args.push("--demo");
   if (fakeBackend) args.push("--fake-backend");
@@ -414,14 +479,16 @@ async function runFakeBackendSuite(chrome) {
     return p && /Limited to the oldest 5 messages/.test(p) && /Copies of 5 messages will be saved/.test(p);
   });
 
+  await until("delete-go enabled", () => page.run(`!document.getElementById("delete-go").disabled`));
   await click(page, "delete-go");
+  await until("confirm open", () => page.run(`document.getElementById("confirm").open`));
   await setVal(page, "confirm-word", "delete");
   await click(page, "confirm-go");
   await until("delete result with saved copies", async () => {
     const r = await text(page, "delete-result");
     return r && /Deleted 5 videos/.test(r) && /Copies saved: 5 files/.test(r);
   });
-  const csvRows = readFileSync(join(backupDir, "index.csv"), "utf8").trim().split("\n");
+  const csvRows = readFileSync(join(backupDir, "index.csv"), "utf8").trim().split(/\r?\n/);
   assert.equal(csvRows.length, 6, "backup index.csv has header + 5 rows");
 
   step("squatter takes over port after #quit -> page stops cleanly with zero JS errors");
@@ -486,17 +553,25 @@ async function runAlreadyGoneAndUnpairSuite(chrome, id) {
   await setVal(page, "connect-paste", cookieHeader(made.SID));
   await click(page, "connect-go");
   await until("paired", async () => (await app.api("state")).connection === "paired");
-
+  await until("scan-go enabled", () => page.run(`!document.getElementById("scan-go").disabled`));
   await click(page, "scan-go");
-  await until("scan done", async () => (await app.api("state")).scan?.deletable?.count === 2);
+  await until("scan done", async () => {
+    const s = await app.api("state");
+    return s.job && !s.job.running && s.scan?.deletable?.count === 2;
+  });
 
   await setVal(page, "save-to", backupDir);
   await until("missing-key warning in #preview", async () => /1 message is missing a download key/.test(await text(page, "preview")));
 
   // Clear save-to so deletion proceeds on both m-gone and m-nokey without failing download on m-nokey.
   await setVal(page, "save-to", "");
-  await until("preview ready without backup warning", async () => !/missing a download key/.test(await text(page, "preview")));
+  await until("preview ready without backup warning", async () => {
+    const p = await text(page, "preview");
+    return p && !/missing a download key/.test(p);
+  });
+  await until("delete-go enabled", () => page.run(`!document.getElementById("delete-go").disabled`));
   await click(page, "delete-go");
+  await until("confirm open", () => page.run(`document.getElementById("confirm").open`));
   await setVal(page, "confirm-word", "delete");
   await click(page, "confirm-go");
   await until("alreadyGone shown in #delete-result", async () => {
@@ -509,7 +584,7 @@ async function runAlreadyGoneAndUnpairSuite(chrome, id) {
   await until("unpair dialog open", () => page.run(`document.getElementById("unpair-dialog").open`));
   await click(page, "unpair-go");
   await until("connection returns to none after unpair", async () => (await app.api("state")).connection === "none");
-  assert.equal(await text(page, "connect-done"), null);
+  await until("connect-done hidden after unpair", async () => (await text(page, "connect-done")) === null);
 
   await click(page, "quit");
   await until("quit screen", async () => /msgprune has stopped/.test(await page.run(`document.body.textContent`)));
@@ -541,7 +616,7 @@ async function runDemoSuite(chrome) {
   const app = await startApp({ demo: true });
   const page = await chrome.open(`${app.base}/#k=${app.key}`);
   await until("demo banner", () => text(page, "connect-demo"));
-
+  await until("scan-go enabled", () => page.run(`!document.getElementById("scan-go").disabled`));
   await click(page, "scan-go");
   await until("demo scan completes", async () => {
     const s = await app.api("state");
@@ -566,7 +641,9 @@ async function runDemoSuite(chrome) {
     return p && /Limited to the oldest 5 messages/.test(p) && /Copies of 5 messages will be saved/.test(p);
   });
 
+  await until("delete-go enabled", () => page.run(`!document.getElementById("delete-go").disabled`));
   await click(page, "delete-go");
+  await until("confirm open", () => page.run(`document.getElementById("confirm").open`));
   await setVal(page, "confirm-word", "delete");
   await click(page, "confirm-go");
   await until("demo delete completes", async () => {
@@ -574,7 +651,7 @@ async function runDemoSuite(chrome) {
     return r && /Deleted 5 videos/.test(r) && /Copies saved: 5 files/.test(r);
   }, 30000);
 
-  const csv = readFileSync(join(demoBackupDir, "index.csv"), "utf8").trim().split("\n");
+  const csv = readFileSync(join(demoBackupDir, "index.csv"), "utf8").trim().split(/\r?\n/);
   assert.equal(csv.length, 6, "demo backup index.csv has header + 5 entries");
   assert.match(csv[0], /^filename,conv_id,msg_id,timestamp,mime,bytes,sha256$/);
 
@@ -622,7 +699,7 @@ async function main() {
   await runFakeBackendSuite(chrome);
   await runDemoSuite(chrome);
   await runQuitDuringReportSuite(chrome);
-  console.log("\nAll good: offline FakeBackend & Demo E2E suites passed in " + chromePath.split("/").pop() + ".");
+  console.log("\nAll good: offline FakeBackend & Demo E2E suites passed in " + chromePath.split(/[\\/]/).pop() + ".");
 }
 
 let failed = false;

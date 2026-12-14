@@ -243,3 +243,40 @@ test("after the key in the extension's folder changes, the old key opens nothing
   await assert.rejects(open(KEY, ORIGIN, APP, now.sealed));
   assert.notEqual(now.print, got.print);
 });
+
+test("optional Google rotation cookies are included when present on google.com and tracked in fingerprint", async () => {
+  const extra = [
+    { name: "__Secure-3PSIDTS", value: "ts3", domain: ".google.com" },
+    { name: "__Secure-1PSID", value: "psid1", domain: ".google.com" },
+    { name: "__Secure-3PSID", value: "psid3", domain: ".google.com" },
+    { name: "SIDCC", value: "sidcc1", domain: ".google.com" },
+    { name: "__Secure-1PSIDCC", value: "psidcc1", domain: ".google.com" },
+    { name: "__Secure-3PSIDCC", value: "psidcc3", domain: ".google.com" },
+    // Same cookie names on unrelated domain must be ignored:
+    { name: "SIDCC", value: "youtube-sidcc", domain: ".youtube.com" },
+  ];
+  const chrome = await allowed({ cookies: [...signedIn, ...extra] });
+  const got = await poll(chrome);
+  assert.equal(got.ok, true);
+  const unlocked = await open(KEY, ORIGIN, APP, got.sealed);
+  assert.deepEqual(unlocked.cookies, {
+    SID: "sid",
+    HSID: "hsid",
+    SSID: "ssid",
+    APISID: "apisid",
+    SAPISID: "sapisid",
+    OSID: "osid",
+    "__Secure-1PSIDTS": "ts1",
+    "__Secure-3PSIDTS": "ts3",
+    "__Secure-1PSID": "psid1",
+    "__Secure-3PSID": "psid3",
+    SIDCC: "sidcc1",
+    "__Secure-1PSIDCC": "psidcc1",
+    "__Secure-3PSIDCC": "psidcc3",
+  });
+  chrome.cookies.find((c) => c.name === "__Secure-3PSIDCC").value = "psidcc3-next";
+  const rotated = await poll(chrome, page(), APP, got.print);
+  assert.equal(rotated.ok, true);
+  assert.notEqual(rotated.print, got.print);
+  assert.equal((await open(KEY, ORIGIN, APP, rotated.sealed)).cookies["__Secure-3PSIDCC"], "psidcc3-next");
+});

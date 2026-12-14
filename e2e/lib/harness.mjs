@@ -96,20 +96,92 @@ export function findChrome() {
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
   ];
-  return candidates.find((p) => p && existsSync(p)) || null;
+  if (process.platform === "win32") {
+    for (const root of [
+      process.env.PROGRAMFILES,
+      process.env["PROGRAMFILES(X86)"],
+      process.env.LOCALAPPDATA,
+      process.env.ProgramW6432,
+    ]) {
+      if (root) {
+        candidates.push(join(root, "Google", "Chrome", "Application", "chrome.exe"));
+        candidates.push(join(root, "Chromium", "Application", "chrome.exe"));
+      }
+    }
+  }
+  const direct = candidates.find((p) => p && existsSync(p));
+  if (direct) return direct;
+  if (process.platform === "win32") {
+    for (const name of ["chrome.exe"]) {
+      const r = spawnSync("where.exe", [name], { encoding: "utf8" });
+      if (r.status === 0 && r.stdout.trim()) {
+        const first = r.stdout.trim().split(/\r?\n/)[0].trim();
+        if (first && existsSync(first)) return first;
+      }
+    }
+    return null;
+  }
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    const r = spawnSync("which", [name], { encoding: "utf8" });
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  }
+  return null;
+}
+
+export function findPython() {
+  for (const cmd of ["python3", "python"]) {
+    const res = spawnSync(cmd, ["-c", "import sys; print(sys.version_info[0])"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (res.status === 0 && res.stdout.trim() === "3") {
+      return cmd;
+    }
+  }
+  return null;
+}
+
+export function findGo() {
+  const probe = spawnSync("go", ["version"], { stdio: ["ignore", "pipe", "ignore"] });
+  if (probe.status === 0) return "go";
+  const candidates = [];
+  if (process.platform === "win32") {
+    const userProfile = process.env.USERPROFILE || process.env.HOME;
+    if (userProfile) {
+      const sdkDir = join(userProfile, "sdk");
+      if (existsSync(sdkDir)) {
+        try {
+          for (const entry of readdirSync(sdkDir).sort().reverse()) {
+            candidates.push(join(sdkDir, entry, "go", "bin", "go.exe"));
+            candidates.push(join(sdkDir, entry, "bin", "go.exe"));
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (process.env.PROGRAMFILES) {
+      candidates.push(join(process.env.PROGRAMFILES, "Go", "bin", "go.exe"));
+    }
+    candidates.push("C:\\Go\\bin\\go.exe");
+  } else {
+    candidates.push("/usr/local/go/bin/go", "/opt/homebrew/bin/go");
+  }
+  return candidates.find((p) => p && existsSync(p)) || "go";
 }
 
 export function buildMsgpruneBinary(outDir) {
   mkdirSync(outDir, { recursive: true });
   const ext = process.platform === "win32" ? ".exe" : "";
   const binPath = join(outDir, `msgprune${ext}`);
-  const res = spawnSync("go", ["build", "-o", binPath, "./cmd/msgprune"], {
+  const goBin = findGo();
+  const res = spawnSync(goBin, ["build", "-o", binPath, "./cmd/msgprune"], {
     cwd: REPO_ROOT,
     encoding: "utf8",
   });
   if (res.status !== 0) {
     throw new Error(
-      `go build ./cmd/msgprune failed (exit ${res.status}):\n${res.stdout}\n${res.stderr}`
+      `go build ./cmd/msgprune failed (exit ${res.status}${res.error ? `: ${res.error.message}` : ""}):\n${res.stdout || ""}\n${res.stderr || ""}`
     );
   }
   return binPath;
@@ -127,13 +199,36 @@ export function getMsgpruneBinary(cleanups) {
 }
 
 export function isolatedEnv(homeDir, extraEnv = {}) {
-  const env = { ...process.env, ...extraEnv };
+  const env = { ...process.env };
   if (homeDir) {
     mkdirSync(join(homeDir, ".config"), { recursive: true });
+    for (const k of Object.keys(env)) {
+      const up = k.toUpperCase();
+      if (up === "APPDATA" || up === "LOCALAPPDATA" || up === "HOME" || up === "USERPROFILE") {
+        delete env[k];
+      }
+    }
+    const appData = join(homeDir, "AppData", "Roaming");
+    const localAppData = join(homeDir, "AppData", "Local");
+    mkdirSync(appData, { recursive: true });
+    mkdirSync(localAppData, { recursive: true });
     env.HOME = homeDir;
+    env.USERPROFILE = homeDir;
     env.XDG_CONFIG_HOME = join(homeDir, ".config");
     env.XDG_DATA_HOME = join(homeDir, ".local", "share");
-    env.AppData = join(homeDir, "AppData");
+    env.APPDATA = appData;
+    env.LOCALAPPDATA = localAppData;
+  }
+  for (const [k, v] of Object.entries(extraEnv || {})) {
+    if (process.platform === "win32") {
+      const up = k.toUpperCase();
+      for (const existing of Object.keys(env)) {
+        if (existing.toUpperCase() === up && existing !== k) {
+          delete env[existing];
+        }
+      }
+    }
+    env[k] = v;
   }
   return env;
 }
@@ -191,7 +286,165 @@ export function runCliWithPty(bin, args, inputText, opts = {}) {
   const env = opts.isolatedHome
     ? isolatedEnv(opts.isolatedHome, opts.env)
     : { ...process.env, ...(opts.env || {}) };
-  const pyScript = `
+  const pyCmd = findPython();
+  if (!pyCmd) {
+    throw new Error("Python 3 executable not found for runCliWithPty");
+  }
+  const pyScript =
+    process.platform === "win32"
+      ? `
+import ctypes, ctypes.wintypes as wt, os, re, subprocess, sys, threading, time
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+class COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+        ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+        ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+        ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+        ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+        ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+    ]
+
+class STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+        ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+    ]
+
+HPCON = ctypes.c_void_p
+SIZE_T = ctypes.c_size_t
+PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+STARTF_USESTDHANDLES = 0x00000100
+WAIT_OBJECT_0 = 0
+
+kernel32.CreatePipe.argtypes = [ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.c_void_p, wt.DWORD]
+kernel32.CreatePipe.restype = wt.BOOL
+kernel32.CreatePseudoConsole.argtypes = [COORD, wt.HANDLE, wt.HANDLE, wt.DWORD, ctypes.POINTER(HPCON)]
+kernel32.CreatePseudoConsole.restype = ctypes.c_long
+kernel32.ClosePseudoConsole.argtypes = [HPCON]
+kernel32.ClosePseudoConsole.restype = None
+kernel32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(SIZE_T)]
+kernel32.InitializeProcThreadAttributeList.restype = wt.BOOL
+kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wt.DWORD, SIZE_T, ctypes.c_void_p, SIZE_T, ctypes.c_void_p, ctypes.c_void_p]
+kernel32.UpdateProcThreadAttribute.restype = wt.BOOL
+kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+kernel32.DeleteProcThreadAttributeList.restype = None
+kernel32.CreateProcessW.argtypes = [
+    wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD,
+    ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFOEXW), ctypes.POINTER(PROCESS_INFORMATION)
+]
+kernel32.CreateProcessW.restype = wt.BOOL
+kernel32.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+kernel32.ReadFile.restype = wt.BOOL
+kernel32.WriteFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+kernel32.WriteFile.restype = wt.BOOL
+kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+kernel32.WaitForSingleObject.restype = wt.DWORD
+kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+kernel32.GetExitCodeProcess.restype = wt.BOOL
+kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+kernel32.TerminateProcess.restype = wt.BOOL
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CloseHandle.restype = wt.BOOL
+
+CUR_FWD_RE = re.compile(rb"\\x1b\\[(\\d*)C")
+CUR_POS_RE = re.compile(rb"\\x1b\\[\\d+;\\d+H")
+ANSI_RE = re.compile(rb"\\x1b(?:\\[[0-9;?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)|[@-Z\\\\-_])")
+
+def strip_ansi(data):
+    data = CUR_FWD_RE.sub(lambda m: b" " * int(m.group(1) or b"1"), data)
+    data = CUR_POS_RE.sub(b"\\n", data)
+    return ANSI_RE.sub(b"", data)
+
+in_r, in_w = wt.HANDLE(), wt.HANDLE()
+out_r, out_w = wt.HANDLE(), wt.HANDLE()
+if not kernel32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0):
+    raise ctypes.WinError(ctypes.get_last_error())
+if not kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0):
+    raise ctypes.WinError(ctypes.get_last_error())
+hpc = HPCON()
+hr = kernel32.CreatePseudoConsole(COORD(120, 40), in_r, out_w, 0, ctypes.byref(hpc))
+if hr != 0:
+    raise OSError(f"CreatePseudoConsole failed: 0x{hr & 0xffffffff:08x}")
+kernel32.CloseHandle(in_r)
+kernel32.CloseHandle(out_w)
+
+size = SIZE_T(0)
+kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+attr_buf = ctypes.create_string_buffer(size.value)
+attr_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
+if not kernel32.InitializeProcThreadAttributeList(attr_ptr, 1, 0, ctypes.byref(size)):
+    raise ctypes.WinError(ctypes.get_last_error())
+if not kernel32.UpdateProcThreadAttribute(
+    attr_ptr, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, ctypes.sizeof(HPCON), None, None
+):
+    raise ctypes.WinError(ctypes.get_last_error())
+
+si = STARTUPINFOEXW()
+si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+si.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+si.lpAttributeList = attr_ptr
+pi = PROCESS_INFORMATION()
+cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(sys.argv[1:]))
+if not kernel32.CreateProcessW(
+    None, cmdline, None, None, False, EXTENDED_STARTUPINFO_PRESENT,
+    None, None, ctypes.byref(si), ctypes.byref(pi)
+):
+    raise ctypes.WinError(ctypes.get_last_error())
+
+chunks = []
+lock = threading.Lock()
+def reader():
+    buf = ctypes.create_string_buffer(4096)
+    n = wt.DWORD(0)
+    while kernel32.ReadFile(out_r, buf, 4096, ctypes.byref(n), None) and n.value > 0:
+        with lock:
+            chunks.append(buf.raw[:n.value])
+
+t = threading.Thread(target=reader, daemon=True)
+t.start()
+
+input_text = os.environ.get("E2E_PTY_INPUT", "")
+payload = input_text.replace("\\r\\n", "\\r").replace("\\n", "\\r").encode("utf-8")
+sent = False
+deadline = time.monotonic() + float(os.environ.get("E2E_PTY_TIMEOUT", "15"))
+while True:
+    with lock:
+        clean = strip_ansi(b"".join(chunks))
+    if not sent and (b"Type 'delete'" in clean or b"cancel:" in clean):
+        written = wt.DWORD(0)
+        kernel32.WriteFile(in_w, payload, len(payload), ctypes.byref(written), None)
+        sent = True
+    if kernel32.WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0:
+        break
+    if time.monotonic() > deadline:
+        kernel32.TerminateProcess(pi.hProcess, 1)
+        break
+
+exit_code = wt.DWORD(0)
+kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+kernel32.ClosePseudoConsole(hpc)
+t.join(timeout=2.0)
+kernel32.CloseHandle(in_w)
+kernel32.CloseHandle(out_r)
+kernel32.CloseHandle(pi.hThread)
+kernel32.CloseHandle(pi.hProcess)
+kernel32.DeleteProcThreadAttributeList(attr_ptr)
+with lock:
+    raw = strip_ansi(b"".join(chunks))
+sys.stdout.buffer.write(raw)
+sys.exit(exit_code.value)
+`
+      : `
 import os, pty, select, subprocess, sys, time
 bin_path = sys.argv[1]
 args = sys.argv[2:]
@@ -237,7 +490,7 @@ rc = proc.wait()
 sys.stdout.buffer.write(out)
 sys.exit(rc)
 `;
-  const res = spawnSync("python3", ["-c", pyScript, bin, ...args], {
+  const res = spawnSync(pyCmd, ["-c", pyScript, bin, ...args], {
     cwd: opts.cwd || REPO_ROOT,
     env: {
       ...env,
@@ -669,9 +922,13 @@ export class CdpBrowser {
     const { targetId } = await this.send("Target.createTarget", { url: "about:blank" });
     const tab = await this.attachTab(targetId, opts);
     await tab.navigate(url);
+    const readyExpr =
+      url === "about:blank"
+        ? `document.readyState === "complete"`
+        : `location.href !== "about:blank" && document.readyState === "complete"`;
     await until(
       `document ready for ${url}`,
-      () => tab.run(`document.readyState === "complete" || document.readyState === "interactive"`),
+      () => tab.run(readyExpr),
       opts.timeoutMs ?? 15000,
       40
     );

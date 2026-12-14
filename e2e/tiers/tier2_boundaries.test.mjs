@@ -731,11 +731,24 @@ describe("Tier 2 Boundary, Corner & Negative Cases", () => {
     assert.equal(end2.saved, 0);
     assert.equal(end2.failed, 1);
     if (existsSync(saveDir2)) {
-      const files2 = readdirSync(saveDir2);
-      assert.equal(files2.some((f) => f.endsWith(".partial")), false, "no .partial leftovers");
+      const walkRegularFiles = (dir) => {
+        const out = [];
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) out.push(...walkRegularFiles(full));
+          else if (entry.isFile()) out.push({ name: entry.name, path: full });
+        }
+        return out;
+      };
+      const files2 = walkRegularFiles(saveDir2);
+      assert.equal(
+        files2.some((f) => f.name.endsWith(".partial")),
+        false,
+        "no .partial leftovers"
+      );
       for (const f of files2) {
-        if (f !== "index.csv") {
-          assert.ok(statSync(join(saveDir2, f)).size > 0, `unexpected 0-byte saved file ${f}`);
+        if (f.name !== "index.csv") {
+          assert.ok(statSync(f.path).size > 0, `unexpected 0-byte saved file ${f.path}`);
         }
       }
     }
@@ -1131,8 +1144,15 @@ describe("Tier 2 Boundary, Corner & Negative Cases", () => {
       await tab.setInput("signin-paste", makeCurlPaste());
       await tab.click("signin-go");
       await until("signin modal closed", () => tab.run(`!document.getElementById("signin").open`), 15000);
-      await until("clean visible after resumed scan", () => tab.isVisible("clean"), 20000);
-      const st = await apiFetch(srv.baseUrl, srv.key, "state");
+      const st = await until(
+        "resumed scan complete",
+        async () => {
+          const cur = await apiFetch(srv.baseUrl, srv.key, "state");
+          return !cur.json?.job?.running && cur.json?.scan?.complete === true ? cur : null;
+        },
+        20000
+      );
+      await until("clean visible after resumed scan", () => tab.isVisible("clean"), 10000);
       assert.equal(st.json.scan?.complete, true);
       tab.assertNoUncaughtErrors();
     } finally {
@@ -1337,7 +1357,7 @@ describe("Tier 2 Boundary, Corner & Negative Cases", () => {
       }),
     ]);
     assert.ok(
-      exit.code === 0 || exit.code === 130,
+      exit.code === 0 || exit.code === 130 || (process.platform === "win32" && exit.signal === "SIGINT"),
       `expected exit 0 or 130 on SIGINT, got ${JSON.stringify(exit)} (stderr: ${stderr})`
     );
     if (exit.code === 0) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { run as runNodeTests } from "node:test";
@@ -8,6 +8,7 @@ import {
   REPO_ROOT,
   buildMsgpruneBinary,
   detectCapabilities,
+  findPython,
   makeTempDir,
   removeDir,
 } from "./lib/harness.mjs";
@@ -125,17 +126,77 @@ async function runNodeSuite(files, suite, signal) {
 
 let activeChild = null;
 
+function toWslPath(winPath) {
+  const m = winPath.match(/^([A-Za-z]):[\\/](.*)$/);
+  if (!m) return winPath.replace(/\\/g, "/");
+  return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+}
+
+function findWslDistro() {
+  const res = spawnSync("wsl.exe", ["-l", "-q"], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (res.status !== 0 || !res.stdout) return null;
+  const raw = res.stdout.includes(0)
+    ? res.stdout.toString("utf16le")
+    : res.stdout.toString("utf8");
+  const distros = raw
+    .replace(/\uFEFF/g, "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && !/^docker-desktop/i.test(s));
+  if (distros.length === 0) return null;
+  const preferred = distros.find((d) => d === "Ubuntu-22.04") || distros[0];
+  const check = spawnSync("wsl.exe", ["-d", preferred, "--", "which", "python3"], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  return check.status === 0 ? preferred : null;
+}
+
 async function runAdbSuite(tier, strict) {
   const adbTest = join(REPO_ROOT, "e2e/tiers/adb_e2e_test.py");
   if (!existsSync(adbTest)) {
     return { tests: 0, passed: 0, failed: 0, skipped: 0, success: true };
   }
   console.log("\n=== Running Python ADB E2E Suite ===");
-  const res = await new Promise((resolveDone, rejectDone) => {
-    const child = spawn(
-      "python3",
-      ["-m", "unittest", "-v", "e2e/tiers/adb_e2e_test.py"],
-      {
+  let cmd;
+  let args;
+  let spawnOpts;
+  if (process.platform === "win32") {
+    const wslDistro = findWslDistro();
+    if (wslDistro) {
+      const wslRepo = toWslPath(REPO_ROOT);
+      cmd = "wsl.exe";
+      args = [
+        "-d",
+        wslDistro,
+        "--cd",
+        REPO_ROOT,
+        "--",
+        "env",
+        `PYTHONPATH=${wslRepo}/adb/src`,
+        `E2E_TIER=${tier}`,
+        `E2E_STRICT=${strict ? "1" : "0"}`,
+        "python3",
+        "-m",
+        "unittest",
+        "-v",
+        "e2e/tiers/adb_e2e_test.py",
+      ];
+      spawnOpts = {
+        cwd: REPO_ROOT,
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      };
+    } else {
+      const py = findPython();
+      if (!py) {
+        console.error("Neither WSL (with python3) nor local Python 3 is available for ADB E2E suite.");
+        return { tests: 0, passed: 0, failed: 1, skipped: 0, success: false };
+      }
+      cmd = py;
+      args = ["-m", "unittest", "-v", "e2e/tiers/adb_e2e_test.py"];
+      spawnOpts = {
         cwd: REPO_ROOT,
         env: {
           ...process.env,
@@ -144,8 +205,24 @@ async function runAdbSuite(tier, strict) {
           E2E_STRICT: strict ? "1" : "0",
         },
         stdio: ["ignore", "pipe", "pipe"],
-      }
-    );
+      };
+    }
+  } else {
+    cmd = findPython() || "python3";
+    args = ["-m", "unittest", "-v", "e2e/tiers/adb_e2e_test.py"];
+    spawnOpts = {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        PYTHONPATH: join(REPO_ROOT, "adb/src"),
+        E2E_TIER: tier,
+        E2E_STRICT: strict ? "1" : "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    };
+  }
+  const res = await new Promise((resolveDone, rejectDone) => {
+    const child = spawn(cmd, args, spawnOpts);
     activeChild = child;
     let stdout = "";
     let stderr = "";

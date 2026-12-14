@@ -13,12 +13,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,7 +29,10 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/NessDan/android-messages-pruning/internal/adb"
 	"github.com/NessDan/android-messages-pruning/internal/gm"
+	"github.com/NessDan/android-messages-pruning/internal/prune"
+	"github.com/NessDan/android-messages-pruning/internal/scan"
 	"github.com/NessDan/android-messages-pruning/internal/signin"
 )
 
@@ -81,11 +87,15 @@ func (ta *testApp) call(method, path string, body any, out any) int {
 }
 
 type stateJSON struct {
-	Connection string          `json:"connection"`
-	Scan       *summary        `json:"scan"`
-	Job        *job            `json:"job"`
-	SignIn     json.RawMessage `json:"signIn"`
-	Notices    []appNotice     `json:"notices"`
+	Connection       string           `json:"connection"`
+	BrowserAvailable bool             `json:"browserAvailable"`
+	BrowserName      string           `json:"browserName"`
+	DefaultBackupDir string           `json:"defaultBackupDir"`
+	Scan             *summary         `json:"scan"`
+	USBScan          *adb.ScanSummary `json:"usbScan"`
+	Job              *job             `json:"job"`
+	SignIn           json.RawMessage  `json:"signIn"`
+	Notices          []appNotice      `json:"notices"`
 }
 
 // finish waits for the running job and returns it.
@@ -1246,5 +1256,857 @@ func TestAppHandleStateSurfacesCorruptInventoryNoticeOnce(t *testing.T) {
 	}
 	if len(st.Notices) != 1 {
 		t.Fatalf("expected deduplicated 1 notice, got %+v", st.Notices)
+	}
+}
+
+func TestAppConnectQRGeneratesSVGAndClearsOnCompletion(t *testing.T) {
+	svg := qrToSVG("https://support.google.com/messages/?p=web_computer#?c=TEST_QR")
+	if !strings.HasPrefix(svg, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `) ||
+		!strings.Contains(svg, `shape-rendering="crispEdges"`) ||
+		!strings.Contains(svg, `fill="#ffffff"`) ||
+		!strings.Contains(svg, `<rect x="`) ||
+		!strings.HasSuffix(svg, `</svg>`) {
+		t.Fatalf("unexpected QR SVG: %q", svg[:min(len(svg), 200)])
+	}
+	if qrToSVG("") != "" {
+		t.Fatal("empty code should return empty SVG")
+	}
+	// Verify 4-module quiet zone: no dark rect starts at x < 4 or y < 4.
+	reRect := regexp.MustCompile(`<rect x="(\d+)" y="(\d+)" width="(\d+)" height="1"/>`)
+	matches := reRect.FindAllStringSubmatch(svg, -1)
+	if len(matches) == 0 {
+		t.Fatal("QR SVG has no dark rects")
+	}
+	for _, m := range matches {
+		x, _ := strconv.Atoi(m[1])
+		y, _ := strconv.Atoi(m[2])
+		if x < 4 || y < 4 {
+			t.Fatalf("QR dark rect violated 4-module quiet zone: %v", m[0])
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	confirm := make(chan struct{})
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{FastTimers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb.ConfirmCh = confirm
+	c := &common{dataDir: fb.StateDir, fakeBackend: true, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	if code := ta.call("POST", "/api/connect/qr", map[string]any{}, nil); code != http.StatusOK {
+		t.Fatalf("POST /api/connect/qr = %d; want 200", code)
+	}
+	var st stateJSON
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ta.call("GET", "/api/state", nil, &st)
+		if st.Job != nil && st.Job.QRSVG != "" && st.Job.QRAttempt == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("QR SVG never appeared in job state: %+v", st.Job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.HasPrefix(st.Job.QRSVG, `<svg xmlns="http://www.w3.org/2000/svg"`) {
+		t.Fatalf("unexpected job.qrSvg: %q", st.Job.QRSVG)
+	}
+	close(confirm)
+	st = ta.finish()
+	if st.Job.Error != "" {
+		t.Fatalf("QR pair failed: %+v", st.Job)
+	}
+	if st.Job.QRSVG != "" {
+		t.Fatalf("QR SVG was not cleared after completion: len=%d", len(st.Job.QRSVG))
+	}
+	if st.Connection != "paired" {
+		t.Fatalf("connection after QR pair = %q; want paired", st.Connection)
+	}
+	if _, err := os.Stat(c.path("session.json")); err != nil {
+		t.Fatalf("QR session.json missing: %v", err)
+	}
+}
+
+func TestAppConnectWindowAndSignInWindowAndBrowserAvailability(t *testing.T) {
+	oldFind := findBrowser
+	findBrowser = func() (string, string, bool) { return "", "", false }
+	defer func() { findBrowser = oldFind }()
+
+	// Without a local browser and without fakeBackend, browserAvailable is false.
+	plain := startTestApp(t, false)
+	var st stateJSON
+	plain.call("GET", "/api/state", nil, &st)
+	if st.BrowserAvailable || st.BrowserName != "" {
+		t.Fatalf("plain state without browser = (%v, %q); want (false, \"\")", st.BrowserAvailable, st.BrowserName)
+	}
+	if st.DefaultBackupDir == "" {
+		t.Fatal("defaultBackupDir should not be empty")
+	}
+
+	// With FakeBackend and no local browser, browserAvailable is true ("Simulated Browser").
+	ctx, cancel := context.WithCancel(context.Background())
+	msgs := make([]gm.Message, 105)
+	base := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := range msgs {
+		msgs[i] = gm.Message{
+			ID:             fmt.Sprintf("m%03d", i),
+			ConversationID: "c1",
+			Time:           base.Add(time.Duration(i) * time.Minute),
+			OnPhone:        true,
+			Media:          []gm.Media{{ID: fmt.Sprintf("med%03d", i), MimeType: "video/mp4", Size: 100, Key: []byte{1}}},
+		}
+	}
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:           "window@example.com",
+		Emoji:             "🦊",
+		FastTimers:        true,
+		FailMessagesAfter: 1,
+		MessagesErr:       "sign_in_ended",
+		WindowCookies: map[string]string{
+			"SID": "win-sid", "HSID": "h", "SSID": "s", "APISID": "a", "SAPISID": "sa", "OSID": "o",
+		},
+		Convs: []gm.Conversation{{ID: "c1", Name: "Alice"}},
+		Msgs:  msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, fakeBackend: true, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	ta.call("GET", "/api/state", nil, &st)
+	if !st.BrowserAvailable || st.BrowserName != "Simulated Browser" {
+		t.Fatalf("fakeBackend state without browser = (%v, %q); want (true, Simulated Browser)", st.BrowserAvailable, st.BrowserName)
+	}
+
+	// POST /api/signin/window with nothing waiting -> 409 Conflict.
+	if code := ta.call("POST", "/api/signin/window", map[string]any{}, nil); code != http.StatusConflict {
+		t.Fatalf("signin/window while nothing waiting = %d; want 409", code)
+	}
+
+	// POST /api/connect/window pairs using FakeBackend.WindowSignInCookies().
+	if code := ta.call("POST", "/api/connect/window", map[string]bool{"again": false}, nil); code != http.StatusOK {
+		t.Fatalf("connect/window = %d; want 200", code)
+	}
+	st = ta.finish()
+	if st.Job.Error != "" || st.Job.Email != "window@example.com" || st.Connection != "paired" {
+		t.Fatalf("after connect/window: job=%+v conn=%q", st.Job, st.Connection)
+	}
+	if fb.Cookies["SID"] != "win-sid" {
+		t.Fatalf("expected WindowCookies SID=win-sid, got %v", fb.Cookies)
+	}
+
+	// Start scan -> hits FailMessagesAfter=1 (ErrSignInEnded) -> recover via POST /api/signin/window!
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan = %d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ta.call("GET", "/api/state", nil, &st)
+		if len(st.SignIn) > 0 && string(st.SignIn) != "null" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("mid-run signIn never requested")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var winResp struct {
+		OK   bool   `json:"ok"`
+		Used string `json:"used"`
+	}
+	if code := ta.call("POST", "/api/signin/window", map[string]any{}, &winResp); code != http.StatusOK || !winResp.OK || winResp.Used != "run" {
+		t.Fatalf("POST /api/signin/window = (%d, %+v); want (200, used=run)", code, winResp)
+	}
+	st = ta.finish()
+	if st.Job.Error != "" || st.Scan == nil || st.Scan.Deletable.Count != len(msgs) {
+		t.Fatalf("scan after signin/window = job:%+v scan:%+v", st.Job, st.Scan)
+	}
+}
+
+func TestAppPickFolderAndOpenFolderSecurity(t *testing.T) {
+	// Isolate HOME/USERPROFILE so defaultBackupDir stays inside t.TempDir().
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	ta := startTestApp(t, false)
+
+	// 1. MSGPRUNE_FAKE_PICK_FOLDER overrides native picker deterministically.
+	fakePicked := filepath.Join(t.TempDir(), "chosen-folder")
+	t.Setenv("MSGPRUNE_FAKE_PICK_FOLDER", fakePicked)
+	var pickResp struct {
+		Path      string `json:"path"`
+		Cancelled bool   `json:"cancelled"`
+	}
+	if code := ta.call("POST", "/api/pick-folder", map[string]any{}, &pickResp); code != http.StatusOK || pickResp.Path != fakePicked {
+		t.Fatalf("pick-folder env override = (%d, %+v); want %q", code, pickResp, fakePicked)
+	}
+
+	// 2. Cancelled native picker returns {"cancelled": true}.
+	t.Setenv("MSGPRUNE_FAKE_PICK_FOLDER", "")
+	oldPick := pickFolder
+	pickFolder = func(context.Context) (string, bool, error) { return "", true, nil }
+	defer func() { pickFolder = oldPick }()
+	pickResp = struct {
+		Path      string `json:"path"`
+		Cancelled bool   `json:"cancelled"`
+	}{}
+	if code := ta.call("POST", "/api/pick-folder", map[string]any{}, &pickResp); code != http.StatusOK || !pickResp.Cancelled {
+		t.Fatalf("pick-folder cancelled = (%d, %+v); want cancelled=true", code, pickResp)
+	}
+
+	// 3. POST /api/open-folder security checks.
+	var opened []string
+	oldOpen := openFolder
+	openFolder = func(dir string) error { opened = append(opened, dir); return nil }
+	defer func() { openFolder = oldOpen }()
+
+	// Outside directory without index.csv -> 403 Forbidden.
+	outsideDir := t.TempDir()
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": outsideDir}, nil); code != http.StatusForbidden {
+		t.Fatalf("open outside dir = %d; want 403", code)
+	}
+
+	// Path traversal escaping dataDir -> 403 Forbidden.
+	traversal := filepath.Join(ta.a.c.dir(), "..", filepath.Base(outsideDir))
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": traversal}, nil); code != http.StatusForbidden {
+		t.Fatalf("open traversal dir = %d; want 403", code)
+	}
+
+	// Non-existent path -> 404 Not Found.
+	missingDir := filepath.Join(outsideDir, "does-not-exist")
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": missingDir}, nil); code != http.StatusNotFound {
+		t.Fatalf("open missing dir = %d; want 404", code)
+	}
+
+	// File instead of directory -> 400 Bad Request.
+	aFile := filepath.Join(ta.a.c.dir(), "file.txt")
+	if err := os.WriteFile(aFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": aFile}, nil); code != http.StatusBadRequest {
+		t.Fatalf("open file = %d; want 400", code)
+	}
+
+	// Allowed: inside dataDir.
+	subData := filepath.Join(ta.a.c.dir(), "journals")
+	if err := os.MkdirAll(subData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": subData}, nil); code != http.StatusOK {
+		t.Fatalf("open dataDir sub = %d; want 200", code)
+	}
+
+	// Allowed: defaultBackupDir (even when it doesn't exist yet -> auto-created!).
+	defDir := ta.a.defaultBackupDir()
+	if _, err := os.Stat(defDir); !os.IsNotExist(err) {
+		t.Fatalf("expected defaultBackupDir %s not to exist yet", defDir)
+	}
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": defDir}, nil); code != http.StatusOK {
+		t.Fatalf("open defaultBackupDir = %d; want 200", code)
+	}
+	if st, err := os.Stat(defDir); err != nil || !st.IsDir() {
+		t.Fatalf("defaultBackupDir was not created: %v", err)
+	}
+
+	// Allowed: external backup directory containing index.csv.
+	backupDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(backupDir, "index.csv"), []byte("message,file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := ta.call("POST", "/api/open-folder", map[string]string{"path": backupDir}, nil); code != http.StatusOK {
+		t.Fatalf("open backupDir with index.csv = %d; want 200", code)
+	}
+	if len(opened) != 3 {
+		t.Fatalf("expected 3 allowed opens, got %v", opened)
+	}
+
+	// Verify Windows Explorer quoting keeps spaces AND commas intact.
+	tricky := `C:\Users\Smith, John\AppData\Local\msgprune\extension`
+	if got := windowsExplorerSelectCmdLine(tricky); !strings.Contains(got, `/select,"`) || !strings.Contains(got, `Smith, John`) {
+		t.Fatalf("unexpected select cmdline: %q", got)
+	}
+	if got := windowsExplorerOpenCmdLine(tricky); !strings.HasPrefix(got, `explorer.exe "`) || !strings.HasSuffix(got, `"`) {
+		t.Fatalf("unexpected open cmdline: %q", got)
+	}
+}
+
+type fakeADBRunner struct{}
+
+func (fakeADBRunner) Run(_ context.Context, _ string, args ...string) (adb.RunResult, error) {
+	joined := strings.Join(args, " ")
+	switch {
+	case joined == "devices -l":
+		return adb.RunResult{Stdout: []byte("List of devices attached\nSER123 device product:shiba model:Pixel_8 device:shiba\n")}, nil
+	case strings.Contains(joined, "getprop ro.product.model"):
+		return adb.RunResult{Stdout: []byte("Pixel 8\n")}, nil
+	case strings.Contains(joined, "getprop ro.build.version.release"):
+		return adb.RunResult{Stdout: []byte("15\n")}, nil
+	case strings.Contains(joined, "dumpsys package com.google.android.apps.messaging"):
+		return adb.RunResult{Stdout: []byte("versionName=messages.android_20250101\n")}, nil
+	case strings.Contains(joined, "get-role-holders"):
+		return adb.RunResult{Stdout: []byte("com.google.android.apps.messaging\n")}, nil
+	case strings.Contains(joined, "dumpsys diskstats"):
+		return adb.RunResult{Stdout: []byte("Data-Free: 50000000K / 128000000K total\n" +
+			"Package Names: [\"com.google.android.apps.messaging\",\"com.android.providers.telephony\"]\n" +
+			"App Data Sizes: [5000000000,120000000]\n")}, nil
+	case strings.Contains(joined, "content query --uri content://mms/part") && !strings.Contains(joined, "_id<0"):
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=10, ct=video/mp4\nRow: 1 _id=11, ct=image/jpeg\n")}, nil
+	case strings.Contains(joined, "content read --uri content://mms/part/"):
+		return adb.RunResult{Stdout: []byte("fake-media-bytes")}, nil
+	case strings.Contains(joined, "content query"):
+		return adb.RunResult{Stdout: []byte("No result found.\n")}, nil
+	case strings.Contains(joined, "appops get com.android.shell WRITE_SMS"):
+		return adb.RunResult{Stdout: []byte("WRITE_SMS: default\n")}, nil
+	default:
+		return adb.RunResult{}, nil
+	}
+}
+
+func (fakeADBRunner) Stream(_ context.Context, _ func(string), _ string, _ ...string) error {
+	return nil
+}
+
+func TestAppUSBStatusDoctorPreviewAndPruneValidation(t *testing.T) {
+	ta := startTestApp(t, false)
+
+	// 1. Missing ADB -> adbFound=false.
+	ta.a.usbClient = &adb.Client{
+		FindADB: func(string) (string, error) { return "", errors.New("adb not installed") },
+	}
+	var statusResp struct {
+		ADBFound bool   `json:"adbFound"`
+		ADBPath  string `json:"adbPath"`
+	}
+	if code := ta.call("GET", "/api/usb/status", nil, &statusResp); code != http.StatusOK || statusResp.ADBFound || statusResp.ADBPath != "" {
+		t.Fatalf("usb/status missing = (%d, %+v)", code, statusResp)
+	}
+
+	// 2. Present ADB + fake runner -> status & doctor succeed offline.
+	ta.a.usbClient = &adb.Client{
+		Runner:  fakeADBRunner{},
+		FindADB: func(string) (string, error) { return "/fake/adb", nil },
+	}
+	if code := ta.call("GET", "/api/usb/status", nil, &statusResp); code != http.StatusOK || !statusResp.ADBFound || statusResp.ADBPath != "/fake/adb" {
+		t.Fatalf("usb/status found = (%d, %+v)", code, statusResp)
+	}
+
+	var doc adb.DoctorReport
+	if code := ta.call("POST", "/api/usb/doctor", map[string]any{}, &doc); code != http.StatusOK {
+		t.Fatalf("usb/doctor = %d", code)
+	}
+	if !doc.AdbFound || doc.Selected == nil || doc.Selected.Model != "Pixel 8" || doc.MMSPhotoVideoCount != 2 || doc.Recommendation != "wireless" {
+		t.Fatalf("unexpected DoctorReport: %+v", doc)
+	}
+
+	// 3. Persist a usb-scan.json on disk and verify GET /api/state + POST /api/usb/preview load it cleanly.
+	oldTime := time.Date(2022, 6, 1, 12, 0, 0, 0, time.UTC).Unix()
+	newTime := time.Now().AddDate(0, 0, -5).Unix()
+	saved := &adb.ScanSummary{
+		ScannedAt:       time.Now().UTC().Truncate(time.Second),
+		Device:          adb.DeviceInfo{Serial: "SER123", State: "device", Model: "Pixel 8"},
+		SMSCount:        120,
+		MMSCount:        3,
+		AttachmentCount: 3,
+		TotalBytes:      5_500_000,
+		ByKind: []adb.KindRow{
+			{Kind: "video", Label: "Videos", Count: 2, Bytes: 5_000_000},
+			{Kind: "image", Label: "Photos", Count: 1, Bytes: 500_000},
+		},
+		Convs: []adb.ConvRow{
+			{ThreadID: 1, Name: "Alice", Count: 2, Bytes: 3_500_000},
+			{ThreadID: 2, Name: "Bob", Count: 1, Bytes: 2_000_000},
+		},
+		Parts: []adb.Part{
+			{ID: 1, MID: 101, ThreadID: 1, DateUnix: oldTime, MsgBox: adb.MsgBoxInbox, CT: "video/mp4", Size: 3_000_000, Category: "video"},
+			{ID: 2, MID: 102, ThreadID: 1, DateUnix: oldTime, MsgBox: adb.MsgBoxSent, CT: "image/jpeg", Size: 500_000, Category: "image"},
+			{ID: 3, MID: 103, ThreadID: 2, DateUnix: newTime, MsgBox: adb.MsgBoxInbox, CT: "video/mp4", Size: 2_000_000, Category: "video"},
+		},
+		ThreadNames: map[int]string{1: "Alice", 2: "Bob"},
+	}
+	if err := adb.SaveScan(ta.a.c.dir(), saved); err != nil {
+		t.Fatal(err)
+	}
+
+	var st stateJSON
+	if code := ta.call("GET", "/api/state", nil, &st); code != http.StatusOK || st.USBScan == nil || st.USBScan.AttachmentCount != 3 {
+		t.Fatalf("GET /api/state usbScan = (%d, %+v)", code, st.USBScan)
+	}
+
+	var prev adb.PreviewSummary
+	if code := ta.call("POST", "/api/usb/preview", map[string]any{
+		"kinds":       []string{"video"},
+		"minSize":     1_000_000,
+		"olderThan":   "1y",
+		"onlyThreads": []int{1},
+	}, &prev); code != http.StatusOK {
+		t.Fatalf("usb/preview = %d", code)
+	}
+	if prev.Count != 1 || prev.Messages != 1 || prev.Bytes != 3_000_000 {
+		t.Fatalf("unexpected usb/preview: %+v", prev)
+	}
+
+	// 4. POST /api/usb/prune confirmation validation.
+	if code := ta.call("POST", "/api/usb/prune", map[string]any{
+		"kinds":   []string{"video"},
+		"confirm": "nope",
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("usb/prune bad confirm = %d; want 400", code)
+	}
+}
+
+type statefulUSBRunner struct {
+	mu            sync.Mutex
+	deleted       map[int]bool
+	insertedPH    bool
+	pushedScripts map[string]string
+}
+
+func (r *statefulUSBRunner) Run(_ context.Context, _ string, args ...string) (adb.RunResult, error) {
+	if len(args) >= 4 && args[2] == "push" {
+		data, _ := os.ReadFile(args[3])
+		r.mu.Lock()
+		if r.pushedScripts == nil {
+			r.pushedScripts = map[string]string{}
+		}
+		r.pushedScripts[args[4]] = string(data)
+		r.mu.Unlock()
+		return adb.RunResult{}, nil
+	}
+	joined := strings.Join(args, " ")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case joined == "devices -l":
+		return adb.RunResult{Stdout: []byte("List of devices attached\nSER123 device product:shiba model:Pixel_8 device:shiba\n")}, nil
+	case strings.Contains(joined, "getprop ro.product.model"):
+		return adb.RunResult{Stdout: []byte("Pixel 8\n")}, nil
+	case strings.Contains(joined, "conversations?simple=true"):
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=1, recipient_ids=1\n")}, nil
+	case strings.Contains(joined, "canonical-addresses"):
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=1, address=+15551234567\n")}, nil
+	case strings.Contains(joined, "content read") && strings.Contains(joined, "content://mms/part/10"):
+		return adb.RunResult{Stdout: []byte("fake-video-payload-12345")}, nil
+	case strings.Contains(joined, "content://mms/part") && strings.Contains(joined, "_id:mid:ct:cl:name"):
+		if r.deleted[10] {
+			return adb.RunResult{Stdout: []byte("No result found.\n")}, nil
+		}
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=10, mid=101, ct=video/mp4, cl=clip.mp4, name=clip.mp4\n")}, nil
+	case strings.Contains(joined, "content://mms/part") && strings.Contains(joined, "--projection _id "):
+		if r.deleted[10] {
+			return adb.RunResult{Stdout: []byte("No result found.\n")}, nil
+		}
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=10\n")}, nil
+	case strings.Contains(joined, "content://mms/part"):
+		if r.deleted[10] {
+			return adb.RunResult{Stdout: []byte("No result found.\n")}, nil
+		}
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=10, mid=101, ct=video/mp4, cl=clip.mp4\n")}, nil
+	case strings.Contains(joined, "content://mms"):
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=101, thread_id=1, date=1680000000, msg_box=1\n")}, nil
+	case strings.Contains(joined, "content://sms"):
+		return adb.RunResult{Stdout: []byte("Row: 0 _id=1\n")}, nil
+	case strings.Contains(joined, "appops get com.android.shell WRITE_SMS"):
+		return adb.RunResult{Stdout: []byte("WRITE_SMS: default\n")}, nil
+	default:
+		return adb.RunResult{}, nil
+	}
+}
+
+func (r *statefulUSBRunner) Stream(_ context.Context, onLine func(string), _ string, args ...string) error {
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "sizes_") {
+		if onLine != nil {
+			onLine("R 10 24")
+		}
+		return nil
+	}
+	r.mu.Lock()
+	for name, body := range r.pushedScripts {
+		if strings.Contains(name, "ins_") && strings.Contains(body, "content insert") {
+			r.insertedPH = true
+		}
+		if strings.Contains(body, "content://mms/part/10") && strings.Contains(body, "delete") {
+			if r.deleted == nil {
+				r.deleted = map[int]bool{}
+			}
+			r.deleted[10] = true
+		}
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func TestAppUSBScanAndPruneJobWithAliases(t *testing.T) {
+	ta := startTestApp(t, false)
+	runner := &statefulUSBRunner{}
+	ta.a.usbClient = &adb.Client{
+		Runner:    runner,
+		FindADB:   func(string) (string, error) { return "/fake/adb", nil },
+		FreeSpace: func(string) (uint64, error) { return 20_000_000_000, nil },
+	}
+
+	// 1. Start usb-scan job.
+	if code := ta.call("POST", "/api/usb/scan", map[string]any{}, nil); code != http.StatusOK {
+		t.Fatalf("POST /api/usb/scan = %d; want 200", code)
+	}
+	st := ta.finish()
+	if st.Job.Kind != "usb-scan" || st.Job.Error != "" {
+		t.Fatalf("usb-scan job = %+v", st.Job)
+	}
+	if st.USBScan == nil || st.USBScan.AttachmentCount != 1 || st.USBScan.TotalBytes != 24 {
+		t.Fatalf("state.usbScan = %+v", st.USBScan)
+	}
+
+	// 2. Start usb-prune job using confirm="prune", saveTo, and noPlaceholder=true aliases.
+	backupDir := filepath.Join(t.TempDir(), "usb-bak")
+	if code := ta.call("POST", "/api/usb/prune", map[string]any{
+		"kinds":         []string{"video"},
+		"confirm":       "prune",
+		"saveTo":        backupDir,
+		"noPlaceholder": true,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("POST /api/usb/prune = %d; want 200", code)
+	}
+	st = ta.finish()
+	if st.Job.Kind != "usb-prune" || st.Job.Error != "" {
+		t.Fatalf("usb-prune job = %+v", st.Job)
+	}
+	raw, _ := json.Marshal(st.Job.Result)
+	var pr adb.PruneResult
+	_ = json.Unmarshal(raw, &pr)
+	if pr.Deleted != 1 || pr.Saved != 1 || pr.Failed != 0 || pr.Messages != 1 || pr.Bytes != 24 {
+		t.Fatalf("unexpected PruneResult: %+v", pr)
+	}
+	if runner.insertedPH {
+		t.Fatal("expected no placeholder inserted when noPlaceholder=true")
+	}
+	if _, err := os.Stat(filepath.Join(backupDir, "index.csv")); err != nil {
+		t.Fatalf("backup index.csv missing: %v", err)
+	}
+}
+
+func TestSingleInstanceReopenProbe(t *testing.T) {
+	ta := startTestApp(t, false)
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(ta.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	info := runningInstance{
+		Port:     port,
+		Key:      ta.a.key,
+		Instance: ta.a.instance,
+		PID:      os.Getpid(),
+	}
+	if err := writeRunningInstance(dir, info); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(runningFilePath(dir)); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
+		t.Fatalf("running.json stat/mode: %v %v", fi, err)
+	}
+
+	// Live matching server -> reused=true and open receives URL with #k=<key>.
+	var openedURL string
+	reused, url := tryReuseRunningInstance(context.Background(), dir, func(u string) error {
+		openedURL = u
+		return nil
+	})
+	wantURL := fmt.Sprintf("http://127.0.0.1:%d/#k=%s", port, ta.a.key)
+	if !reused || url != wantURL || openedURL != wantURL {
+		t.Fatalf("matching probe = (reused=%v, url=%q, opened=%q); want %q", reused, url, openedURL, wantURL)
+	}
+
+	// Mismatched instance -> refused (reused=false).
+	badInst := info
+	badInst.Instance = "different-instance"
+	if err := writeRunningInstance(dir, badInst); err != nil {
+		t.Fatal(err)
+	}
+	openedURL = ""
+	if reused, _ := tryReuseRunningInstance(context.Background(), dir, func(u string) error { openedURL = u; return nil }); reused || openedURL != "" {
+		t.Fatalf("mismatched instance should not reuse: reused=%v opened=%q", reused, openedURL)
+	}
+
+	// Wrong key -> refused (reused=false).
+	badKey := info
+	badKey.Key = "0000000000000000"
+	if err := writeRunningInstance(dir, badKey); err != nil {
+		t.Fatal(err)
+	}
+	if reused, _ := tryReuseRunningInstance(context.Background(), dir, func(u string) error { openedURL = u; return nil }); reused || openedURL != "" {
+		t.Fatalf("wrong key should not reuse: reused=%v opened=%q", reused, openedURL)
+	}
+
+	// removeRunningInstance must not remove another instance's running.json, and must remove its own.
+	if err := writeRunningInstance(dir, info); err != nil {
+		t.Fatal(err)
+	}
+	removeRunningInstance(dir, "other-instance")
+	if _, err := os.Stat(runningFilePath(dir)); err != nil {
+		t.Fatalf("removeRunningInstance removed another instance's file: %v", err)
+	}
+	removeRunningInstance(dir, info.Instance)
+	if _, err := os.Stat(runningFilePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("removeRunningInstance failed to remove own file: %v", err)
+	}
+}
+
+func TestFriendlyErrSwitchedToGoogle(t *testing.T) {
+	msg := friendly(fmt.Errorf("wrapped: %w", gm.ErrSwitchedToGoogle))
+	if !strings.Contains(msg, "Google Account pairing") || !strings.Contains(msg, "Switch to QR pairing") {
+		t.Fatalf("unexpected friendly message for ErrSwitchedToGoogle: %q", msg)
+	}
+}
+
+func TestAppBackupPlanPhoneUploadAndPartialDeleteKinds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	base := time.Date(2023, 5, 1, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c1", Name: "Alice"}}
+	msgs := []gm.Message{
+		{
+			ID: "m1", ConversationID: "c1", Time: base, OnPhone: true,
+			Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 2048, Key: []byte{1}}},
+		},
+		{
+			ID: "m2", ConversationID: "c1", Time: base.Add(time.Minute), OnPhone: true,
+			Media: []gm.Media{{ID: "med2", MimeType: "image/jpeg", Size: 1024, Key: []byte{1}}},
+		},
+		{
+			ID: "m3", ConversationID: "c1", Time: base.Add(2 * time.Minute), OnPhone: true,
+			Media: []gm.Media{{ID: "med3", MimeType: "image/jpeg", Size: 512, Key: []byte{1}}},
+		},
+	}
+	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{
+		Account:          "alice@example.com",
+		FastTimers:       true,
+		OnDemandMsgIDs:   []string{"m2"},
+		MissingKeyMsgIDs: []string{"m3"},
+		FailAfter:        1, // only m1 (video) succeeds; m2 & m3 fail
+		Convs:            convs,
+		Msgs:             msgs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.PairWithGoogle(ctx, "", zerolog.Nop(), map[string]string{"SID": "sid1"}, gm.PairCallbacks{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &common{dataDir: fb.StateDir, backend: fb, fastTimers: true}
+	a, err := newApp(ctx, c, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.routes())
+	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
+	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
+	ta := &testApp{T: t, a: a, srv: srv}
+
+	if code := ta.call("POST", "/api/scan", map[string]bool{"refresh": false}, nil); code != http.StatusOK {
+		t.Fatalf("scan = %d", code)
+	}
+	if st := ta.finish(); st.Job.Error != "" {
+		t.Fatalf("scan failed: %+v", st.Job)
+	}
+
+	// Backup preview exposes PhoneUpload=1 (m2), Downloadable=2 (m1+m2), MissingKey=1 (m3).
+	var p previewSummary
+	if code := ta.call("POST", "/api/preview", filterReq{
+		Kinds:  []string{"video", "image"},
+		SaveTo: filepath.Join(t.TempDir(), "bak"),
+	}, &p); code != http.StatusOK {
+		t.Fatalf("preview = %d", code)
+	}
+	if p.Backup == nil || p.Backup.PhoneUpload != 1 || p.Backup.Downloadable != 2 || p.Backup.MissingKey != 1 {
+		t.Fatalf("unexpected backup preview: %+v", p.Backup)
+	}
+
+	// Partial delete: only m1 (1 video) is deleted before FailAfter=1 -> deleteResult.Kinds must be "1 video", not "1 video, 2 photos".
+	delReq := struct {
+		filterReq
+		Confirm string `json:"confirm"`
+	}{
+		filterReq: filterReq{Kinds: []string{"video", "image"}},
+		Confirm:   "delete",
+	}
+	if code := ta.call("POST", "/api/delete", delReq, nil); code != http.StatusOK {
+		t.Fatalf("delete = %d", code)
+	}
+	st := ta.finish()
+	raw, _ := json.Marshal(st.Job.Result)
+	var dr deleteResult
+	_ = json.Unmarshal(raw, &dr)
+	if dr.Deleted != 1 || dr.Failed != 2 || dr.Kinds != "1 video" {
+		t.Fatalf("partial deleteResult = %+v; want deleted=1 failed=2 kinds=\"1 video\"", dr)
+	}
+}
+
+func TestRunPruneAggregatesDeletedKindsAndVerifiedAcrossRefresh(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2023, 1, 1, 12, 0, 0, 0, time.UTC)
+	convs := []gm.Conversation{{ID: "c1", Name: "Alice"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c1", Time: base, OnPhone: true, Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 100, Key: []byte{1}}}},
+		{ID: "m2", ConversationID: "c1", Time: base.Add(time.Minute), OnPhone: true, Media: []gm.Media{{ID: "med2", MimeType: "image/jpeg", Size: 100, Key: []byte{1}}}},
+		{ID: "m3", ConversationID: "c1", Time: base.Add(2 * time.Minute), OnPhone: true, Media: []gm.Media{{ID: "med3", MimeType: "video/mp4", Size: 100, Key: []byte{1}}}},
+	}
+	phone := gm.NewFake(convs, msgs)
+	fb := &gm.FakeBackend{
+		StateDir:     t.TempDir(),
+		Paired:       true,
+		ActiveSignIn: true,
+		Account:      "alice@example.com",
+		Phone:        phone,
+	}
+
+	// Wrap phone so the 3rd deletion triggers ErrSignInEnded once, forcing a mid-run refresh.
+	c := &common{
+		dataDir:    fb.StateDir,
+		backend:    fb,
+		fastTimers: true,
+	}
+	inv := scan.New()
+	if _, err := scan.Run(ctx, phone, inv, scan.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	cands := prune.Select(inv, prune.DefaultFilters())
+	if len(cands) != 3 {
+		t.Fatalf("got %d cands; want 3", len(cands))
+	}
+
+	// Inject ErrSignInEnded after 2 deletions using a thin wrapper backend.
+	var signInTriggered bool
+	c.backend = &midRunRefreshBackend{
+		FakeBackend: fb,
+		phone:       phone,
+		failAtDel:   2,
+	}
+	c.getSignIn = func(_ context.Context, midRun bool, validate func(map[string]string) error) (map[string]string, error) {
+		if !midRun {
+			t.Fatal("expected midRun=true")
+		}
+		signInTriggered = true
+		cookies := map[string]string{"SID": "fresh-sid"}
+		if err := validate(cookies); err != nil {
+			return nil, err
+		}
+		return cookies, nil
+	}
+
+	res, err := c.runPrune(ctx, zerolog.Nop(), inv, cands, pruneRun{Rules: "test"})
+	if err != nil {
+		t.Fatalf("runPrune failed: %v", err)
+	}
+	if !signInTriggered {
+		t.Fatal("expected mid-run sign-in refresh to trigger")
+	}
+	if !res.Verified || res.Deleted != 3 || res.DeletedKinds != "2 videos, 1 photo" {
+		t.Fatalf("runPrune result = %+v; want Verified=true Deleted=3 DeletedKinds=\"2 videos, 1 photo\"", res)
+	}
+}
+
+type midRunRefreshBackend struct {
+	*gm.FakeBackend
+	phone     *gm.Fake
+	failAtDel int
+	tripped   bool
+}
+
+func (b *midRunRefreshBackend) Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice gm.Notice) (gm.Source, error) {
+	src, err := b.FakeBackend.Open(ctx, sessionPath, log, notice)
+	if err != nil {
+		return nil, err
+	}
+	return &signInOnceSource{Source: src, backend: b}, nil
+}
+
+type signInOnceSource struct {
+	gm.Source
+	backend *midRunRefreshBackend
+	calls   int
+}
+
+func (s *signInOnceSource) DeleteMessage(ctx context.Context, msg gm.Message) error {
+	if !s.backend.tripped && s.calls >= s.backend.failAtDel {
+		s.backend.tripped = true
+		return gm.ErrSignInEnded
+	}
+	s.calls++
+	return s.Source.DeleteMessage(ctx, msg)
+}
+
+func TestAppConcurrentStatePollingDuringInventorySave(t *testing.T) {
+	ta := startTestApp(t, false)
+	inv := scan.New()
+	inv.Convs["c1"] = &scan.Conv{Conversation: gm.Conversation{ID: "c1", Name: "Alice"}, Complete: true}
+	if err := ta.a.c.saveInventory(inv); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+
+	// Hammer GET /api/state from multiple goroutines while rapidly rewriting inventory.json,
+	// reproducing the Windows NTFS rename-while-open-for-read race that invMu prevents.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				var st stateJSON
+				if code := ta.call("GET", "/api/state", nil, &st); code != http.StatusOK {
+					select {
+					case errCh <- fmt.Errorf("GET /api/state returned %d", code):
+					default:
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("c%d", i+1)
+		inv.Convs[id] = &scan.Conv{Conversation: gm.Conversation{ID: id, Name: fmt.Sprintf("Chat %d", i+1)}, Complete: true}
+		if err := ta.a.c.saveInventory(inv); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("saveInventory iteration %d failed under concurrent polling: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
 	}
 }
