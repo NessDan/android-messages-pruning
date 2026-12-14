@@ -26,6 +26,12 @@ export const COOKIES = [
   { name: "SAPISID", domain: "google.com", needed: true },
   { name: "OSID", domain: "messages.google.com", needed: true },
   { name: "__Secure-1PSIDTS", domain: "google.com", needed: false },
+  { name: "__Secure-3PSIDTS", domain: "google.com", needed: false },
+  { name: "__Secure-1PSID", domain: "google.com", needed: false },
+  { name: "__Secure-3PSID", domain: "google.com", needed: false },
+  { name: "SIDCC", domain: "google.com", needed: false },
+  { name: "__Secure-1PSIDCC", domain: "google.com", needed: false },
+  { name: "__Secure-3PSIDCC", domain: "google.com", needed: false },
 ];
 
 export const ALLOW_FOR = 24 * 60 * 60 * 1000; // an Allow lasts this long at most

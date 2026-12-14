@@ -10,253 +10,441 @@
 </head>
 <body>
 <header class="top">
-  <div>
-    <h1>msgprune</h1>
-    <p class="tagline">Free up space in Google Messages. Every message with text stays.</p>
+  <div class="top-row">
+    <div class="brand">
+      <h1>msgprune</h1>
+      <p class="tagline">Free up space in Google Messages. Every message with text stays.</p>
+    </div>
+    <div class="top-controls">
+      <div class="status-group">
+        <span id="status-led" class="status-led" aria-hidden="true"></span>
+        <span id="connection" class="pill">Starting…</span>
+      </div>
+      <button type="button" id="theme-toggle" class="small secondary" aria-label="Switch color theme">Light</button>
+    </div>
   </div>
-  <span id="connection" class="pill">Starting…</span>
+  <nav class="mode-bar" role="group" aria-label="Connection mode">
+    <button type="button" id="mode-wireless" class="mode-tab active" aria-pressed="true">Google Messages</button>
+    <button type="button" id="mode-usb" class="mode-tab" aria-pressed="false">USB / Other Apps</button>
+  </nav>
 </header>
 
 <main>
   <div id="alert" class="alert" role="alert" hidden></div>
   <ul id="notices" class="notices" aria-live="polite"></ul>
 
-  <section id="connect" class="card">
-    <h2><span class="step">1</span> Connect your phone</h2>
-    <div id="connect-done" hidden>
-      <p class="ok">Connected. msgprune shows up on your phone under Messages &rsaquo; Device pairing.</p>
-      <p id="keep-line" class="hint" hidden></p>
-      <div id="keep-row" class="row" hidden>
-        <button type="button" id="keep-go" class="secondary">Keep msgprune signed in</button>
-        <span id="keep-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
+  <div id="wireless-view">
+    <section id="connect" class="card">
+      <h2><span class="step">1</span> Connect your phone</h2>
+      <div id="connect-done" hidden>
+        <p class="ok">Connected. msgprune shows up on your phone under Messages &rsaquo; Device pairing.</p>
+        <p id="keep-line" class="hint" hidden></p>
+        <div id="keep-row" class="row" hidden>
+          <button type="button" id="keep-go" class="secondary">Keep msgprune signed in</button>
+          <span id="keep-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
+        </div>
+        <div class="row">
+          <button type="button" class="link" id="connect-again">Connect again</button>
+        </div>
       </div>
-      <div class="row">
-        <button type="button" class="link" id="connect-again">Connect again</button>
+      <p id="unpair-row" hidden><button type="button" class="link" id="unpair">Unpair from this phone</button></p>
+      <div id="connect-demo" hidden>
+        <p class="ok">This is the demo phone: made-up conversations, so you can try everything safely.</p>
       </div>
-    </div>
-    <p id="unpair-row" hidden><button type="button" class="link" id="unpair">Unpair from this phone</button></p>
-    <div id="connect-demo" hidden>
-      <p class="ok">This is the demo phone: made-up conversations, so you can try everything safely.</p>
-    </div>
-    <p id="connect-intro" hidden></p>
+      <p id="connect-intro" hidden></p>
 
-    <div id="helper-ready" hidden>
-      <div class="row"><button type="button" id="helper-go" class="primary">Connect</button>
-        <span id="helper-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span></div>
-      <p class="hint">The msgprune extension gives msgprune this browser's Google sign-in for Messages, once you allow
-        it in the small window that opens. It uses the Google account this browser has for Messages: for another one,
-        <a class="login-link" target="_blank" rel="noreferrer">pick it here</a> first.</p>
-    </div>
+      <div id="helper-ready" class="featured-way" hidden>
+        <div class="row">
+          <button type="button" id="helper-go" class="primary">Connect</button>
+          <span id="helper-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
+        </div>
+        <p class="hint">The msgprune extension gives msgprune this browser's Google sign-in for Messages, once you allow
+          it in the small window that opens. It uses the Google account this browser has for Messages: for another one,
+          <a class="login-link" target="_blank" rel="noreferrer">pick it here</a> first.</p>
+      </div>
 
-    <details id="helper-setup" class="way" hidden>
-      <summary><b id="helper-setup-title"></b> (once, about a minute)</summary>
-      <p>With the extension, connecting is one click and msgprune stays signed in by itself. Without it, Google ends
-        msgprune's sign-in about every 20 minutes of a long scan or clean-up, and you copy it again each time.</p>
-      <ol class="steps">
-        <li>Open a new tab and go to <code>chrome://extensions</code>
-          <button type="button" class="small" data-copy="chrome://extensions">Copy</button>
-          (pages can't link there, so paste it into the address bar).</li>
-        <li>Turn on <b>Developer mode</b>, at the top right of that page. Chrome needs it because the extension isn't in
-          the Chrome Web Store yet.</li>
-        <li>Click <b>Load unpacked</b> and choose this folder (the folder itself, not a copy: msgprune keeps a key
-          in it that ties the extension to this msgprune):
-          <div class="path"><code id="helper-dir"></code>
-            <button type="button" class="small" id="helper-copy-dir">Copy</button>
-            <button type="button" class="small" id="helper-show-dir">Show the folder</button></div>
-          <span class="hint">On a Mac, press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> in the folder dialog and paste the
-            copied path, or drag the folder in from the Finder window.</span></li>
-        <li>Come back to this tab and press
-          <button type="button" class="small" id="helper-check">I've added it</button></li>
-      </ol>
-      <p id="helper-setup-error" class="error" role="alert" hidden></p>
-      <p class="hint">The extension can read this browser's Google sign-in, the same thing you'd copy by hand, which
-        is why Chrome lists google.com and messages.google.com for it. It hands the sign-in only to this msgprune,
-        locked so that nothing else can read it, and only after you allow it each time msgprune starts.</p>
-    </details>
+      <div id="connect-quick" class="connect-options" hidden>
+        <div id="qr-way" class="option-card">
+          <div class="option-head">
+            <h3>Scan QR code</h3>
+            <span class="tag">Direct</span>
+          </div>
+          <p class="hint">Pair with your phone camera, without copying browser cookies or installing an extension.</p>
+          <div class="row">
+            <button type="button" id="qr-go" class="primary">Scan QR code</button>
+          </div>
+        </div>
+        <div id="window-way" class="option-card">
+          <div class="option-head">
+            <h3>Google sign-in window</h3>
+            <span class="tag">1-click</span>
+          </div>
+          <p class="hint">Opens a temporary browser window so you can sign in to Google once and tap the emoji.</p>
+          <div class="row">
+            <button type="button" id="window-go" class="secondary">Open sign-in window</button>
+          </div>
+        </div>
+      </div>
 
-    <details id="connect-form" class="way" hidden>
-      <summary><b id="manual-title">Copy the sign-in by hand</b></summary>
-      <ol class="steps">
-        <li>Open <a class="login-link" target="_blank" rel="noreferrer">this sign-in page</a> in Chrome and pick the Google
-          account your phone's Messages uses. It ends on a page of plain text.</li>
-        <li>Right-click anywhere on that page and choose <b>Inspect</b>.
-          <img class="shot" src="devtools-inspect.png" width="296" height="58"
-            alt="The bottom of Chrome's right-click menu: View Page Source, then Inspect, highlighted"></li>
-        <li>In the panel that opens, click the <b>Network</b> tab at the top.</li>
-        <li>Reload the page: <kbd>Cmd</kbd>+<kbd>R</kbd> on a Mac, <kbd>Ctrl</kbd>+<kbd>R</kbd> on Windows. A list of
-          requests appears in the panel.</li>
-        <li>Right-click <b>config?pli=1</b> at the top of that list, then choose <b>Copy</b> &rsaquo; <b>Copy all as
-            cURL</b>.
-          <a href="devtools-copy.webp" target="_blank" class="shot-link"><img class="shot" src="devtools-copy.webp"
-            width="560" height="669" alt="Chrome's developer tools on the Network tab: config?pli=1 right-clicked,
-            with Copy, then Copy all as cURL, highlighted"></a></li>
-        <li>Paste it here:</li>
-      </ol>
+      <details id="helper-setup" class="way" hidden>
+        <summary><b id="helper-setup-title"></b> (once, about a minute)</summary>
+        <p>With the extension, connecting is one click and msgprune stays signed in by itself. Without it, Google ends
+          msgprune's sign-in about every 20 minutes of a long scan or clean-up, and you copy it again each time.</p>
+        <ol class="steps">
+          <li>Open a new tab and go to <code>chrome://extensions</code>
+            <button type="button" class="small secondary" data-copy="chrome://extensions">Copy</button>
+            (pages can't link there, so paste it into the address bar).</li>
+          <li>Turn on <b>Developer mode</b>, at the top right of that page. Chrome needs it because the extension isn't in
+            the Chrome Web Store yet.</li>
+          <li>Click <b>Load unpacked</b> and choose this folder (the folder itself, not a copy: msgprune keeps a key
+            in it that ties the extension to this msgprune):
+            <div class="path"><code id="helper-dir"></code>
+              <button type="button" class="small secondary" id="helper-copy-dir">Copy</button>
+              <button type="button" class="small secondary" id="helper-show-dir">Show the folder</button></div>
+            <span class="hint">On a Mac, press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> in the folder dialog and paste the
+              copied path, or drag the folder in from the Finder window.</span></li>
+          <li>Come back to this tab and press
+            <button type="button" class="small secondary" id="helper-check">I've added it</button></li>
+        </ol>
+        <p id="helper-setup-error" class="error" role="alert" hidden></p>
+        <p class="hint">The extension can read this browser's Google sign-in, the same thing you'd copy by hand, which
+          is why Chrome lists google.com and messages.google.com for it. It hands the sign-in only to this msgprune,
+          locked so that nothing else can read it, and only after you allow it each time msgprune starts.</p>
+      </details>
+
+      <details id="connect-form" class="way" hidden>
+        <summary><b id="manual-title">Copy the sign-in by hand</b></summary>
+        <ol class="steps">
+          <li>Open <a class="login-link" target="_blank" rel="noreferrer">this sign-in page</a> in Chrome and pick the Google
+            account your phone's Messages uses. It ends on a page of plain text.</li>
+          <li>Right-click anywhere on that page and choose <b>Inspect</b>.
+            <img class="shot" src="devtools-inspect.png" width="296" height="58"
+              alt="The bottom of Chrome's right-click menu: View Page Source, then Inspect, highlighted"></li>
+          <li>In the panel that opens, click the <b>Network</b> tab at the top.</li>
+          <li>Reload the page: <kbd>Cmd</kbd>+<kbd>R</kbd> on a Mac, <kbd>Ctrl</kbd>+<kbd>R</kbd> on Windows. A list of
+            requests appears in the panel.</li>
+          <li>Right-click <b>config?pli=1</b> at the top of that list, then choose <b>Copy</b> &rsaquo; <b>Copy all as
+              cURL</b>.
+            <a href="devtools-copy.webp" target="_blank" class="shot-link"><img class="shot" src="devtools-copy.webp"
+              width="560" height="669" alt="Chrome's developer tools on the Network tab: config?pli=1 right-clicked,
+              with Copy, then Copy all as cURL, highlighted"></a></li>
+          <li>Paste it here:</li>
+        </ol>
+        <details class="tips">
+          <summary>Using Edge, Brave, Firefox or Safari?</summary>
+          <ul>
+            <li>Edge and Brave work just like Chrome, and the msgprune extension works in them too.</li>
+            <li>Firefox: the same steps, but the last menu is <b>Copy Value</b> &rsaquo; <b>Copy as cURL</b>.</li>
+            <li>Safari: first turn on <b>Settings</b> &rsaquo; <b>Advanced</b> &rsaquo; <b>Show features for web
+              developers</b>. Then right-click &rsaquo; <b>Inspect Element</b>, choose <b>Network</b>, reload, and
+              right-click <b>config</b> &rsaquo; <b>Copy as cURL</b>.</li>
+          </ul>
+        </details>
+        <textarea id="connect-paste" rows="3" spellcheck="false" autocomplete="off"
+          placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
+        <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
+          folder, and is only used to talk to Google Messages.</p>
+        <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
+      </details>
+
+      <p id="connect-error" class="error" role="alert" hidden></p>
+
+      <div id="connect-job" class="job-panel" hidden>
+        <p id="connect-line" class="line"></p>
+        <div id="qr-box" class="qr-box" hidden>
+          <div class="qr-frame">
+            <img id="qr-img" width="220" height="220" alt="QR code to scan in Google Messages">
+          </div>
+          <ol class="steps qr-steps">
+            <li>Open <b>Google Messages</b> on your phone.</li>
+            <li>Tap your <b>profile picture</b>, then <b>Device pairing</b>.</li>
+            <li>Tap <b>QR code scanner</b> (or tap <b>Switch to QR pairing</b> first).</li>
+          </ol>
+        </div>
+        <div id="emoji" class="emoji" hidden></div>
+        <p id="emoji-help" class="hint" hidden>Google Messages on your phone is showing a pairing request with a few emoji
+          (open Messages if you don't see it). Tap this one.</p>
+        <div class="row">
+          <button type="button" class="secondary" data-stop>Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="scan" class="card">
+      <h2><span class="step">2</span> Scan your messages</h2>
+      <p id="scan-summary">Not scanned yet. Scanning only reads: it notes which messages have a photo, video or file,
+        and when they were sent, never what your messages say.</p>
+      <div id="scan-controls" class="row">
+        <button type="button" id="scan-go" class="primary">Scan</button>
+        <label class="check"><input type="checkbox" id="scan-refresh"> Re-read everything</label>
+      </div>
+      <div id="scan-job" class="job-panel" hidden>
+        <progress id="scan-progress"></progress>
+        <p id="scan-line" class="line"></p>
+        <div class="row">
+          <button type="button" class="secondary" data-stop>Stop (keeps its place)</button>
+        </div>
+      </div>
       <details class="tips">
-        <summary>Using Edge, Brave, Firefox or Safari?</summary>
+        <summary>Tips for a big phone</summary>
         <ul>
-          <li>Edge and Brave work just like Chrome, and the msgprune extension works in them too.</li>
-          <li>Firefox: the same steps, but the last menu is <b>Copy Value</b> &rsaquo; <b>Copy as cURL</b>.</li>
-          <li>Safari: first turn on <b>Settings</b> &rsaquo; <b>Advanced</b> &rsaquo; <b>Show features for web
-            developers</b>. Then right-click &rsaquo; <b>Inspect Element</b>, choose <b>Network</b>, reload, and
-            right-click <b>config</b> &rsaquo; <b>Copy as cURL</b>.</li>
+          <li>A first scan reads every message, which can take a few hours on a busy phone. Stopping is fine: the next
+            scan picks up where it left off, and after that only new messages are read.</li>
+          <li>Keep the phone on Wi-Fi and the charger, with Google Messages open.</li>
+          <li>With the msgprune extension (step 1), msgprune stays signed in by itself for as long as this tab is
+            open, so leave it open during a long scan.</li>
+          <li>Without the extension, Google ends msgprune's sign-in about 20 minutes after you copy it, while the
+            browser you copied it from keeps running. msgprune then asks you here for a fresh copy and carries on. To
+            be asked less, quit that browser after starting the scan: msgprune keeps going without it, and you can
+            come back to this page later.</li>
+          <li>Your phone keeps one web connection at a time. Opening or pairing Messages for Web in a browser
+            disconnects msgprune.</li>
         </ul>
       </details>
-      <textarea id="connect-paste" rows="3" spellcheck="false" autocomplete="off"
-        placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
-      <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
-        folder, and is only used to talk to Google Messages.</p>
-      <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
-    </details>
-    <p id="connect-error" class="error" role="alert" hidden></p>
-    <div id="connect-job" hidden>
-      <p id="connect-line" class="line"></p>
-      <div id="emoji" class="emoji" hidden></div>
-      <p id="emoji-help" class="hint" hidden>Google Messages on your phone is showing a pairing request with a few emoji
-        (open Messages if you don't see it). Tap this one.</p>
-      <button type="button" class="secondary" data-stop>Cancel</button>
-    </div>
-  </section>
+    </section>
 
-  <section id="scan" class="card">
-    <h2><span class="step">2</span> Scan your messages</h2>
-    <p id="scan-summary">Not scanned yet. Scanning only reads: it notes which messages have a photo, video or file,
-      and when they were sent, never what your messages say.</p>
-    <div id="scan-controls" class="row">
-      <button type="button" id="scan-go" class="primary">Scan</button>
-      <label class="check"><input type="checkbox" id="scan-refresh"> Re-read everything</label>
-    </div>
-    <div id="scan-job" hidden>
-      <progress id="scan-progress"></progress>
-      <p id="scan-line" class="line"></p>
-      <button type="button" class="secondary" data-stop>Stop (keeps its place)</button>
-    </div>
-    <details class="tips">
-      <summary>Tips for a big phone</summary>
-      <ul>
-        <li>A first scan reads every message, which can take a few hours on a busy phone. Stopping is fine: the next
-          scan picks up where it left off, and after that only new messages are read.</li>
-        <li>Keep the phone on Wi-Fi and the charger, with Google Messages open.</li>
-        <li>With the msgprune extension (step 1), msgprune stays signed in by itself for as long as this tab is
-          open, so leave it open during a long scan.</li>
-        <li>Without the extension, Google ends msgprune's sign-in about 20 minutes after you copy it, while the
-          browser you copied it from keeps running. msgprune then asks you here for a fresh copy and carries on. To
-          be asked less, quit that browser after starting the scan: msgprune keeps going without it, and you can
-          come back to this page later.</li>
-        <li>Your phone keeps one web connection at a time. Opening or pairing Messages for Web in a browser
-          disconnects msgprune.</li>
-      </ul>
-    </details>
-  </section>
-
-  <section id="space" class="card" hidden>
-    <h2><span class="step">3</span> What's on your phone</h2>
-    <div id="space-totals" class="totals"></div>
-    <p class="hint">msgprune counts messages rather than sizing them: Google doesn't report sizes for most older
-      attachments. For the space they take, see Settings &rsaquo; Apps &rsaquo; Messages &rsaquo; Storage on your phone.</p>
-    <div class="columns">
-      <div>
-        <h3>By kind</h3>
-        <div id="space-kinds" class="bars"></div>
-      </div>
-      <div>
-        <h3>By year</h3>
-        <div id="space-years" class="bars"></div>
-      </div>
-    </div>
-    <h3>Most photos, videos and files</h3>
-    <div class="table-wrap"><table id="space-convs"></table></div>
-  </section>
-
-  <section id="clean" class="card" hidden>
-    <h2><span class="step">4</span> Clean up</h2>
-    <p>Pick what to delete. Only messages that are just a photo, video or file are deleted: anything with text stays, and
-      so does the rest of each conversation.</p>
-    <div class="choices">
-      <fieldset>
-        <legend>What</legend>
-        <label class="check"><input type="checkbox" name="kind" value="video" checked> Videos</label>
-        <label class="check"><input type="checkbox" name="kind" value="image"> Photos</label>
-        <label class="check"><input type="checkbox" name="kind" value="audio"> Audio and voice messages</label>
-        <label class="check"><input type="checkbox" name="kind" value="other"> Other files</label>
-      </fieldset>
-      <fieldset>
-        <legend>Older than</legend>
-        <select id="older-than">
-          <option value="">Any age</option>
-          <option value="30d">A month</option>
-          <option value="3mo">3 months</option>
-          <option value="6mo">6 months</option>
-          <option value="1y">A year</option>
-          <option value="2y">2 years</option>
-          <option value="custom">Custom date…</option>
-        </select>
-        <input type="text" id="older-than-custom" placeholder="YYYY-MM-DD or 90d" hidden aria-label="Custom cutoff">
-      </fieldset>
-      <fieldset>
-        <legend>Which messages</legend>
-        <label class="check"><input type="checkbox" id="skip-pinned"> Skip pinned conversations</label>
-        <label class="field">Groups
-          <select id="group-mode">
-            <option value="all">All conversations</option>
-            <option value="skip">Skip group chats</option>
-            <option value="only">Group chats only</option>
-          </select>
-        </label>
-        <label class="field">Direction
-          <select id="direction">
-            <option value="all">Sent &amp; received</option>
-            <option value="sent">Sent only</option>
-            <option value="received">Received only</option>
-          </select>
-        </label>
-        <label class="field">Protocol
-          <select id="protocol">
-            <option value="all">RCS &amp; MMS</option>
-            <option value="rcs">RCS only</option>
-            <option value="mms">MMS only</option>
-          </select>
-        </label>
-      </fieldset>
-    </div>
-    <details id="skip-box">
-      <summary><span id="conv-summary">Leave some conversations alone</span> <span id="skip-count"></span></summary>
-      <div class="row conv-controls">
-        <select id="conv-mode" aria-label="Conversation filter mode">
-          <option value="skip">Leave selected alone (skip)</option>
-          <option value="only">Only selected conversations</option>
-        </select>
-        <input type="search" id="conv-search" placeholder="Filter conversations…" aria-label="Filter conversations">
-        <button type="button" class="small secondary" id="conv-clear">Clear</button>
-      </div>
-      <div id="skip-list" class="skip-list"></div>
-    </details>
-    <div class="choices extra-choices">
-      <fieldset>
-        <legend>Safety limit (optional)</legend>
-        <div class="row tight">
-          <input type="number" id="limit" min="0" step="1" placeholder="No limit" aria-label="Maximum messages to delete">
-          <button type="button" class="small secondary" id="limit-5">Try 5 oldest</button>
+    <section id="space" class="card" hidden>
+      <h2><span class="step">3</span> What's on your phone</h2>
+      <div id="space-totals" class="totals"></div>
+      <p class="hint">msgprune counts messages rather than sizing them: Google doesn't report sizes for most older
+        attachments. For the space they take, see Settings &rsaquo; Apps &rsaquo; Messages &rsaquo; Storage on your phone.</p>
+      <div class="columns">
+        <div>
+          <h3>By kind</h3>
+          <div id="space-kinds" class="bars"></div>
         </div>
-        <p class="hint">Start with 5, then check them on your phone before deleting more.</p>
-      </fieldset>
-      <fieldset>
-        <legend>Save copies first (optional)</legend>
-        <input type="text" id="save-to" placeholder="Optional backup folder path" spellcheck="false" autocomplete="off" aria-label="Backup folder path">
-        <p class="hint">Downloads each photo, video or file into this folder before deleting it.</p>
-      </fieldset>
-    </div>
-    <div id="preview" class="preview" aria-live="polite"></div>
-    <div class="row">
-      <button type="button" id="delete-go" class="danger" disabled>Delete</button>
-    </div>
-    <div id="delete-job" hidden>
-      <progress id="delete-progress"></progress>
-      <p id="delete-line" class="line"></p>
-      <button type="button" class="secondary" data-stop>Stop</button>
-    </div>
-    <div id="delete-result" class="result" hidden></div>
-  </section>
+        <div>
+          <h3>By year</h3>
+          <div id="space-years" class="bars"></div>
+        </div>
+      </div>
+      <h3>Most photos, videos and files</h3>
+      <div class="table-wrap"><table id="space-convs"></table></div>
+      <div id="space-convs-footer" class="table-footer" hidden>
+        <button type="button" id="space-toggle-convs" class="small secondary">Show all</button>
+      </div>
+    </section>
+
+    <section id="clean" class="card" hidden>
+      <h2><span class="step">4</span> Clean up</h2>
+      <p>Pick what to delete. Only messages that are just a photo, video or file are deleted: anything with text stays, and
+        so does the rest of each conversation.</p>
+
+      <div id="preset-bar" class="preset-bar" role="group" aria-label="Quick presets">
+        <span class="preset-label">Quick presets</span>
+        <div class="preset-buttons">
+          <button type="button" id="preset-try5" class="preset-btn">Try 5 oldest videos</button>
+          <button type="button" id="preset-videos-1y" class="preset-btn">Videos older than 1 year</button>
+          <button type="button" id="preset-media-2y" class="preset-btn">Photos &amp; videos older than 2 years</button>
+          <button type="button" id="preset-backup-6mo" class="preset-btn">6+ months old (backup first)</button>
+        </div>
+      </div>
+
+      <div class="choices">
+        <fieldset>
+          <legend>What</legend>
+          <label class="check"><input type="checkbox" name="kind" value="video" checked> Videos</label>
+          <label class="check"><input type="checkbox" name="kind" value="image"> Photos</label>
+          <label class="check"><input type="checkbox" name="kind" value="audio"> Audio and voice messages</label>
+          <label class="check"><input type="checkbox" name="kind" value="other"> Other files</label>
+        </fieldset>
+        <fieldset>
+          <legend>Older than</legend>
+          <select id="older-than">
+            <option value="">Any age</option>
+            <option value="30d">A month</option>
+            <option value="3mo">3 months</option>
+            <option value="6mo">6 months</option>
+            <option value="1y">A year</option>
+            <option value="2y">2 years</option>
+            <option value="custom">Custom date…</option>
+          </select>
+          <input type="text" id="older-than-custom" placeholder="YYYY-MM-DD or 90d" hidden aria-label="Custom cutoff">
+        </fieldset>
+        <fieldset>
+          <legend>Which messages</legend>
+          <label class="check"><input type="checkbox" id="skip-pinned"> Skip pinned conversations</label>
+          <label class="field">Groups
+            <select id="group-mode">
+              <option value="all">All conversations</option>
+              <option value="skip">Skip group chats</option>
+              <option value="only">Group chats only</option>
+            </select>
+          </label>
+          <label class="field">Direction
+            <select id="direction">
+              <option value="all">Sent &amp; received</option>
+              <option value="sent">Sent only</option>
+              <option value="received">Received only</option>
+            </select>
+          </label>
+          <label class="field">Protocol
+            <select id="protocol">
+              <option value="all">RCS &amp; MMS</option>
+              <option value="rcs">RCS only</option>
+              <option value="mms">MMS only</option>
+            </select>
+          </label>
+        </fieldset>
+      </div>
+      <details id="skip-box" class="way">
+        <summary><span id="conv-summary">Leave some conversations alone</span> <span id="skip-count"></span></summary>
+        <div class="row conv-controls">
+          <select id="conv-mode" aria-label="Conversation filter mode">
+            <option value="skip">Leave selected alone (skip)</option>
+            <option value="only">Only selected conversations</option>
+          </select>
+          <input type="search" id="conv-search" placeholder="Filter conversations…" aria-label="Filter conversations">
+          <button type="button" class="small secondary" id="conv-clear">Clear</button>
+        </div>
+        <div id="skip-list" class="skip-list"></div>
+      </details>
+      <div class="choices extra-choices">
+        <fieldset>
+          <legend>Safety limit (optional)</legend>
+          <div class="row tight">
+            <input type="number" id="limit" min="0" step="1" placeholder="No limit" aria-label="Maximum messages to delete">
+            <button type="button" class="small secondary" id="limit-5">Try 5 oldest</button>
+          </div>
+          <p class="hint">Start with 5, then check them on your phone before deleting more.</p>
+        </fieldset>
+        <fieldset>
+          <legend>Save copies first (optional)</legend>
+          <input type="text" id="save-to" placeholder="Optional backup folder path" spellcheck="false" autocomplete="off" aria-label="Backup folder path">
+          <div class="row tight folder-actions">
+            <button type="button" class="small secondary" id="pick-folder">Choose folder…</button>
+            <button type="button" class="small secondary" id="use-default-folder">Default folder</button>
+            <button type="button" class="small secondary" id="open-save-folder">Open folder</button>
+          </div>
+          <p class="hint">Downloads each photo, video or file into this folder before deleting it.</p>
+        </fieldset>
+      </div>
+      <div id="preview" class="preview" aria-live="polite"></div>
+      <div class="row">
+        <button type="button" id="delete-go" class="danger" disabled>Delete</button>
+      </div>
+      <div id="delete-job" class="job-panel" hidden>
+        <progress id="delete-progress"></progress>
+        <p id="delete-line" class="line"></p>
+        <div class="row">
+          <button type="button" class="secondary" data-stop>Stop</button>
+        </div>
+      </div>
+      <div id="delete-result" class="result" hidden></div>
+    </section>
+  </div>
+
+  <div id="usb-panel" hidden>
+    <section id="usb-doctor" class="card">
+      <h2><span class="step">1</span> Phone Doctor (USB)</h2>
+      <p>Plug in your Android phone over USB with USB debugging enabled. Phone Doctor checks ADB, measures Google Messages storage against the Android MMS database, and recommends the fastest mode.</p>
+      <div class="row">
+        <button type="button" id="usb-doctor-go" class="primary">Check connected phone</button>
+      </div>
+      <p id="usb-doctor-error" class="error" role="alert" hidden></p>
+      <div id="usb-doctor-result" class="doctor-result" hidden>
+        <div id="usb-doctor-meta" class="totals"></div>
+        <h3>Storage breakdown</h3>
+        <div id="usb-doctor-bars" class="bars wide-labels"></div>
+        <p id="usb-doctor-disk" class="hint" hidden></p>
+        <div id="usb-doctor-rec" class="callout"></div>
+      </div>
+    </section>
+
+    <section id="usb-scan" class="card">
+      <h2><span class="step">2</span> Scan MMS over USB</h2>
+      <p id="usb-scan-summary">Reads the phone's Android MMS database over USB and measures exact attachment byte sizes.</p>
+      <div id="usb-scan-controls" class="row">
+        <button type="button" id="usb-scan-go" class="primary">Scan MMS</button>
+      </div>
+      <div id="usb-scan-job" class="job-panel" hidden>
+        <progress id="usb-scan-progress"></progress>
+        <p id="usb-scan-line" class="line"></p>
+        <div class="row">
+          <button type="button" class="secondary" data-stop>Stop</button>
+        </div>
+      </div>
+      <div id="usb-space" class="usb-space" hidden>
+        <div id="usb-space-totals" class="totals"></div>
+        <div class="columns">
+          <div>
+            <h3>By kind</h3>
+            <div id="usb-space-kinds" class="bars"></div>
+          </div>
+          <div>
+            <h3>By year</h3>
+            <div id="usb-space-years" class="bars"></div>
+          </div>
+        </div>
+        <h3>Largest conversations</h3>
+        <div class="table-wrap"><table id="usb-space-convs"></table></div>
+      </div>
+    </section>
+
+    <section id="usb-clean" class="card" hidden>
+      <h2><span class="step">3</span> Clean MMS attachments</h2>
+      <p>Removes only selected MMS media parts on the phone. Text messages, SMIL layouts, and drafts are never touched.</p>
+      <div class="choices">
+        <fieldset>
+          <legend>What</legend>
+          <label class="check"><input type="checkbox" name="usb-kind" value="video" checked> Videos</label>
+          <label class="check"><input type="checkbox" name="usb-kind" value="image" checked> Photos</label>
+          <label class="check"><input type="checkbox" name="usb-kind" value="audio"> Audio</label>
+          <label class="check"><input type="checkbox" name="usb-kind" value="other"> Other files</label>
+        </fieldset>
+        <fieldset>
+          <legend>Minimum size</legend>
+          <select id="usb-min-size" aria-label="Minimum attachment size">
+            <option value="0">Any size</option>
+            <option value="204800">200 KB or larger</option>
+            <option value="1048576">1 MB or larger</option>
+            <option value="5242880">5 MB or larger</option>
+            <option value="10485760">10 MB or larger</option>
+          </select>
+        </fieldset>
+        <fieldset>
+          <legend>Older than</legend>
+          <select id="usb-older-than" aria-label="Minimum attachment age">
+            <option value="">Any age</option>
+            <option value="30d">A month</option>
+            <option value="3mo">3 months</option>
+            <option value="6mo">6 months</option>
+            <option value="1y">A year</option>
+            <option value="2y">2 years</option>
+          </select>
+        </fieldset>
+      </div>
+      <div class="choices extra-choices">
+        <fieldset>
+          <legend>Backup and safety</legend>
+          <label class="check"><input type="checkbox" id="usb-backup" checked> Save verified copies before deleting</label>
+          <input type="text" id="usb-save-to" placeholder="Default backup folder" spellcheck="false" autocomplete="off" aria-label="USB backup folder path">
+          <div class="row tight folder-actions">
+            <button type="button" class="small secondary" id="usb-pick-folder">Choose folder…</button>
+            <button type="button" class="small secondary" id="usb-open-folder">Open folder</button>
+          </div>
+          <label class="check"><input type="checkbox" id="usb-placeholder"> Add a small text placeholder note</label>
+        </fieldset>
+        <fieldset>
+          <legend>Safety limit (optional)</legend>
+          <input type="number" id="usb-limit" min="0" step="1" placeholder="No limit" aria-label="Maximum MMS attachments to delete">
+          <p class="hint">The first message is always canary-tested alone before touching the rest.</p>
+        </fieldset>
+      </div>
+      <div id="usb-preview" class="preview" aria-live="polite"></div>
+      <div class="row">
+        <button type="button" id="usb-delete-go" class="danger" disabled>Delete MMS attachments</button>
+      </div>
+      <div id="usb-delete-job" class="job-panel" hidden>
+        <progress id="usb-delete-progress"></progress>
+        <p id="usb-delete-line" class="line"></p>
+        <div class="row">
+          <button type="button" class="secondary" data-stop>Stop</button>
+        </div>
+      </div>
+      <div id="usb-delete-result" class="result" hidden></div>
+    </section>
+  </div>
 </main>
 
 <dialog id="confirm">
@@ -273,15 +461,33 @@
   </form>
 </dialog>
 
+<dialog id="usb-confirm">
+  <form method="dialog">
+    <h2>Delete <span id="usb-confirm-what"></span>?</h2>
+    <p>This deletes selected MMS media parts from your phone over USB. Text messages are never deleted.</p>
+    <label for="usb-confirm-word">Type <b>delete</b> to go ahead:</label>
+    <input id="usb-confirm-word" autocomplete="off" spellcheck="false">
+    <div class="row end">
+      <button value="cancel" class="secondary">Cancel</button>
+      <button value="ok" id="usb-confirm-go" class="danger" disabled>Delete</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="signin">
   <form method="dialog">
     <h2 id="signin-title">Copy your sign-in again</h2>
     <p id="signin-why"></p>
     <div id="signin-helper" hidden>
       <p id="signin-helper-note"></p>
-      <div class="row"><button type="button" id="signin-helper-go" class="primary">Get it from the extension</button>
-        <span id="signin-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span></div>
-      <p class="hint">Or copy it by hand:</p>
+      <div class="row">
+        <button type="button" id="signin-helper-go" class="primary">Get it from the extension</button>
+        <span id="signin-wait" class="hint" hidden>Waiting for your answer in the extension's small window…</span>
+      </div>
+      <p class="hint">Or sign in another way:</p>
+    </div>
+    <div id="signin-window-box" class="row" hidden>
+      <button type="button" id="signin-window-go" class="secondary">Open Google sign-in window</button>
     </div>
     <ol class="steps">
       <li>Open <a href="https://messages.google.com/web/config" target="_blank" rel="noreferrer">messages.google.com/web/config</a>,

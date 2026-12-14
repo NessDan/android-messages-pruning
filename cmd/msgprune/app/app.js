@@ -26,6 +26,64 @@ window.addEventListener("hashchange", () => { if (/k=[0-9a-f]+/.test(location.ha
 
 const $ = (id) => document.getElementById(id);
 
+function reducedMotion() {
+  return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+// ----- theme & mode -------------------------------------------------------------------------------
+
+function effectiveTheme() {
+  const forced = document.documentElement.dataset.theme;
+  if (forced === "light" || forced === "dark") return forced;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+function syncThemeButton() {
+  const btn = $("theme-toggle");
+  if (!btn) return;
+  const current = effectiveTheme();
+  const next = current === "dark" ? "light" : "dark";
+  btn.textContent = next === "light" ? "Light" : "Dark";
+  btn.setAttribute("aria-label", `Switch to ${next} theme`);
+}
+
+(() => {
+  try {
+    const saved = localStorage.getItem("msgprune-theme");
+    if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+  } catch (_) { /* private mode */ }
+  syncThemeButton();
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    if (mq.addEventListener) mq.addEventListener("change", syncThemeButton);
+  }
+})();
+
+$("theme-toggle").addEventListener("click", () => {
+  const next = effectiveTheme() === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("msgprune-theme", next); } catch (_) { /* private mode */ }
+  syncThemeButton();
+});
+
+let appMode = "wireless";
+
+function setMode(mode) {
+  appMode = mode === "usb" ? "usb" : "wireless";
+  const wireless = appMode === "wireless";
+  $("mode-wireless").classList.toggle("active", wireless);
+  $("mode-wireless").setAttribute("aria-pressed", String(wireless));
+  $("mode-usb").classList.toggle("active", !wireless);
+  $("mode-usb").setAttribute("aria-pressed", String(!wireless));
+  $("wireless-view").hidden = !wireless;
+  $("usb-panel").hidden = wireless;
+}
+
+$("mode-wireless").addEventListener("click", () => setMode("wireless"));
+$("mode-usb").addEventListener("click", () => setMode("usb"));
+
+// ----- api ----------------------------------------------------------------------------------------
+
 async function api(path, body) {
   const opts = { method: body === undefined ? "GET" : "POST", headers: { "X-Msgprune-Key": key } };
   if (body !== undefined) {
@@ -46,13 +104,37 @@ async function api(path, body) {
 
 // ----- formatting ---------------------------------------------------------------------------------
 
-const count = (n) => n.toLocaleString();
+const count = (n) => Number(n || 0).toLocaleString();
 const plural = (n, one, many) => count(n) + " " + (n === 1 ? one : many);
 function when(iso) {
   const d = new Date(iso);
   return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 const day = (iso) => new Date(iso).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const digits = i === 0 ? 0 : v >= 100 ? 0 : v >= 10 ? 1 : 2;
+  return `${v.toFixed(digits)} ${units[i]}`;
+}
+
+function svgToDataUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.startsWith("data:")) return s;
+  const withNs = /^<svg(?![^>]*\bxmlns=)/i.test(s)
+    ? s.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"')
+    : s;
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(withNs);
+}
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -70,7 +152,7 @@ function showAlert(msg) {
   const changed = (msg || "") !== a.textContent;
   a.textContent = msg || "";
   a.hidden = !msg;
-  if (msg && changed) a.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (msg && changed) a.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
 }
 
 // ----- state --------------------------------------------------------------------------------------
@@ -122,10 +204,12 @@ function render() {
   for (const a of document.querySelectorAll(".login-link")) a.href = s.loginURL;
 
   const pill = $("connection");
+  const led = $("status-led");
   pill.className = "pill";
-  if (s.connection === "demo") { pill.textContent = "Demo phone"; pill.classList.add("ok"); }
-  else if (s.connection === "paired") { pill.textContent = "Phone connected"; pill.classList.add("ok"); }
-  else if (s.connection === "signin-ended") { pill.textContent = "Sign-in needs a fresh copy"; pill.classList.add("warn"); }
+  led.className = "status-led";
+  if (s.connection === "demo") { pill.textContent = "Demo phone"; pill.classList.add("ok"); led.classList.add("ok"); }
+  else if (s.connection === "paired") { pill.textContent = "Phone connected"; pill.classList.add("ok"); led.classList.add("ok"); }
+  else if (s.connection === "signin-ended") { pill.textContent = "Sign-in needs a fresh copy"; pill.classList.add("warn"); led.classList.add("warn"); }
   else { pill.textContent = "Not connected"; }
 
   const notices = $("notices");
@@ -136,16 +220,20 @@ function render() {
   renderScan(s);
   renderJobResults(s);
   renderSignIn(s);
+  renderUsb(s);
 
   const scanned = !!s.scan;
   $("space").hidden = !scanned;
   $("clean").hidden = !scanned;
   if (scanned && reportFor !== s.scan.when) loadReport();
+  $("use-default-folder").disabled = !s.defaultBackupDir;
   $("delete-go").disabled = busy() || !previewCount;
   for (const b of document.querySelectorAll("[data-stop]")) b.disabled = !busy();
 }
 
 let connectAgain = false;
+let pairSubmitting = false;
+let lastQrSvg = "";
 let opened = ""; // which way to connect was last opened for the person; after that, their own choice stays
 let wasForm = false; // whether the ways to connect were showing at the last look
 
@@ -165,12 +253,20 @@ function renderConnect(s) {
     intro.textContent = "msgprune connects the way Messages for Web does, through your Google account. Press Connect, " +
       "allow the extension to share this browser's sign-in, then tap an emoji on your phone.";
   } else {
-    intro.textContent = "msgprune connects the way Messages for Web does, through your Google account. It needs a copy " +
-      "of this browser's Google sign-in, and then you tap an emoji on your phone.";
+    intro.textContent = "msgprune connects the way Messages for Web does. Scan a QR code directly, open a Google sign-in window, " +
+      "or copy this browser's Google sign-in.";
   }
   $("helper-ready").hidden = !form || !helper.found;
   $("helper-go").disabled = busy() || helper.busy;
   $("helper-wait").hidden = !helper.asking;
+
+  // Effortless connection cards: QR code + 1-click Google sign-in window.
+  $("connect-quick").hidden = !form;
+  $("qr-way").hidden = !form;
+  $("qr-go").disabled = busy() || pairSubmitting;
+  const showWindow = form && s.browserAvailable !== false;
+  $("window-way").hidden = !showWindow;
+  $("window-go").disabled = busy() || pairSubmitting;
 
   // Offer the extension where it would work and isn't there yet.
   const offer = !job && !demo && !helper.found && canHaveHelper && !!(s.extension && s.extension.dir);
@@ -203,14 +299,24 @@ function renderConnect(s) {
   let failed = connectError;
   if (!failed && !helper.asking && last && last.error && (!connected || connectAgain)) {
     failed = `That didn't work: ${last.error.replace(/[.!?]?$/, ".")} ` + ($("connect-paste").value.trim()
-      ? "Your copied sign-in is still in the box, so press Connect to try again." : "Press Connect to try again.");
+      ? "Your copied sign-in is still in the box, so press Connect to try again." : "Try again above.");
   }
   say($("connect-error"), form ? failed : null);
   if (job) {
     $("connect-line").textContent = job.line || "Working…";
+    const hasQR = !!job.qrSvg;
+    $("qr-box").hidden = !hasQR;
+    if (hasQR && job.qrSvg !== lastQrSvg) {
+      lastQrSvg = job.qrSvg;
+      $("qr-img").src = svgToDataUrl(job.qrSvg);
+    } else if (!hasQR) {
+      lastQrSvg = "";
+    }
     $("emoji").hidden = !job.emoji;
     $("emoji").textContent = job.emoji || "";
     $("emoji-help").hidden = !job.emoji;
+  } else {
+    lastQrSvg = "";
   }
   $("scan").classList.toggle("inactive", !connected && !s.scan);
 }
@@ -257,6 +363,7 @@ function renderJobResults(s) {
   const ended = !job.running;
   const id = job.kind + job.started + ended;
   if (job.kind === "delete") renderDelete(job);
+  if (job.kind === "usb-prune") renderUsbDelete(job);
   if (ended && lastJob !== id) {
     lastJob = id;
     if (job.kind === "pair" && !job.error && !job.stopped) {
@@ -266,6 +373,14 @@ function renderJobResults(s) {
       helper.have = ""; // msgprune didn't keep that sign-in
     }
     if (job.kind === "scan" || job.kind === "delete") { reportFor = ""; schedulePreview(); }
+    if (job.kind === "usb-scan" && job.result && !job.error) {
+      usbScan = job.result;
+      renderUsbSpace();
+      scheduleUsbPreview();
+    }
+    if (job.kind === "usb-prune") {
+      scheduleUsbPreview();
+    }
   }
 }
 
@@ -323,6 +438,8 @@ function renderSignIn(s) {
   $("signin-helper").hidden = !helper.found;
   $("signin-helper-go").disabled = helper.busy || signInSubmitting;
   $("signin-wait").hidden = !helper.asking;
+  $("signin-window-box").hidden = s.browserAvailable === false;
+  $("signin-window-go").disabled = helper.busy || signInSubmitting;
   $("signin-go").disabled = signInSubmitting;
   if (helper.found) {
     $("signin-title").textContent = "msgprune needs your Google sign-in again";
@@ -580,6 +697,8 @@ async function withHelper(use) {
 
 // ----- report -------------------------------------------------------------------------------------
 
+let showAllConvs = false;
+
 async function loadReport() {
   if (quitting) return;
   reportFor = state.scan.when;
@@ -596,34 +715,93 @@ async function loadReport() {
   schedulePreview();
 }
 
-function bars(box, rows, label) {
+function bars(box, rows, label, valueText, valueOf, fillClass) {
   rows = rows || [];
-  const max = Math.max(1, ...rows.map((r) => r.count));
+  const getVal = valueOf || ((r) => r.count);
+  const getText = valueText || ((r) => count(r.count));
+  const max = Math.max(1, ...rows.map(getVal));
   box.replaceChildren(...rows.map((r) => {
-    const fill = el("div", { class: "fill" });
-    fill.style.width = (100 * r.count / max).toFixed(1) + "%";
-    return el("div", { class: "bar" }, el("span", { text: label(r) }), el("div", { class: "track" }, fill),
-      el("span", { class: "val", text: count(r.count) }));
+    const fill = el("div", { class: fillClass ? "fill " + fillClass(r) : "fill" });
+    fill.style.width = (100 * getVal(r) / max).toFixed(1) + "%";
+    return el("div", { class: "bar" },
+      el("span", { class: "bar-label", text: label(r) }),
+      el("div", { class: "track" }, fill),
+      el("span", { class: "val", text: getText(r) }));
   }));
+}
+
+function renderSpaceConvs() {
+  const t = $("space-convs");
+  const convs = (report && report.convs) || [];
+  const shown = showAllConvs ? convs : convs.slice(0, 15);
+  const mode = $("conv-mode").value;
+
+  const makeAction = (c, action, label) => {
+    const active = selectedConvs.has(c.id) && mode === action;
+    const btn = el("button", {
+      type: "button",
+      class: active ? "row-action is-active" : "row-action",
+      text: label,
+    });
+    btn.addEventListener("click", () => {
+      if ($("conv-mode").value === action && selectedConvs.has(c.id)) {
+        selectedConvs.delete(c.id);
+      } else {
+        if ($("conv-mode").value !== action) {
+          selectedConvs.clear();
+          $("conv-mode").value = action;
+        }
+        selectedConvs.add(c.id);
+      }
+      renderSkipList();
+      renderSpaceConvs();
+      schedulePreview();
+      $("clean").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+    });
+    return btn;
+  };
+
+  t.replaceChildren(
+    el("tr", {},
+      el("th", { text: "Conversation" }),
+      el("th", { class: "n", text: "Photos" }),
+      el("th", { class: "n", text: "Videos" }),
+      el("th", { class: "n", text: "Other" }),
+      el("th", { class: "actions-cell", text: "Filter" })),
+    ...shown.map((c) => el("tr", {},
+      el("td", { text: c.name + (c.group ? " (group)" : "") }),
+      el("td", { class: "n", text: count(c.photos) }),
+      el("td", { class: "n", text: count(c.videos) }),
+      el("td", { class: "n", text: count(c.other) }),
+      el("td", { class: "actions-cell" },
+        el("div", { class: "row-actions" }, makeAction(c, "skip", "Skip"), makeAction(c, "only", "Only"))))));
+
+  const footer = $("space-convs-footer");
+  const toggle = $("space-toggle-convs");
+  footer.hidden = convs.length <= 15;
+  toggle.textContent = showAllConvs
+    ? "Show top 15"
+    : `Show all ${count(convs.length)} conversations`;
 }
 
 function renderReport() {
   const r = report;
   if (!r || !r.onPhone) return;
-  const total = (num, what) => el("div", { class: "total" }, el("div", { class: "num", text: num }), el("div", { class: "what", text: what }));
+  const total = (num, what, extraClass) => el("div", { class: extraClass ? "total " + extraClass : "total" },
+    el("div", { class: "num", text: num }), el("div", { class: "what", text: what }));
   $("space-totals").replaceChildren(
     total(count(r.onPhone.count), "messages with photos, videos or files"),
-    total(count(r.deletable.count), "of them are just a photo, video or file: these can go"),
-    total(count(r.withText.count), "of them also have text: always kept"));
+    total(count(r.deletable.count), "of them are just a photo, video or file: these can go", "accent"),
+    total(count(r.withText.count), "of them also have text: always kept", "safe"));
   bars($("space-kinds"), r.byKind, (k) => k.label);
   bars($("space-years"), r.byYear, (y) => String(y.year));
-  const t = $("space-convs");
-  t.replaceChildren(el("tr", {}, el("th", { text: "Conversation" }), el("th", { class: "n", text: "Photos" }),
-    el("th", { class: "n", text: "Videos" }), el("th", { class: "n", text: "Other" })),
-    ...(r.convs || []).slice(0, 15).map((c) => el("tr", {}, el("td", { text: c.name + (c.group ? " (group)" : "") }),
-      el("td", { class: "n", text: count(c.photos) }), el("td", { class: "n", text: count(c.videos) }),
-      el("td", { class: "n", text: count(c.other) }))));
+  renderSpaceConvs();
 }
+
+$("space-toggle-convs").addEventListener("click", () => {
+  showAllConvs = !showAllConvs;
+  renderSpaceConvs();
+});
 
 // ----- clean up -----------------------------------------------------------------------------------
 
@@ -651,6 +829,7 @@ function renderSkipList() {
     cb.addEventListener("change", () => {
       if (cb.checked) selectedConvs.add(c.id); else selectedConvs.delete(c.id);
       updateConvSummary();
+      renderSpaceConvs();
       schedulePreview();
     });
     const tags = [];
@@ -660,6 +839,48 @@ function renderSkipList() {
     return el("label", { class: "check" }, cb, el("span", { text: `${c.name}${tagText} · ${count(c.count)}` }));
   }));
 }
+
+function syncPresetHighlight(activeId) {
+  for (const b of document.querySelectorAll(".preset-btn")) {
+    b.classList.toggle("active", !!activeId && b.id === activeId);
+  }
+}
+
+function applyPreset(id, { kinds, olderThan, limit, useDefaultBackup = false }) {
+  for (const input of document.querySelectorAll("input[name=kind]")) {
+    input.checked = kinds.includes(input.value);
+  }
+  $("older-than").value = olderThan;
+  $("older-than-custom").hidden = olderThan !== "custom";
+  $("limit").value = limit;
+  if (useDefaultBackup && !$("save-to").value.trim() && state && state.defaultBackupDir) {
+    $("save-to").value = state.defaultBackupDir;
+  }
+  syncPresetHighlight(id);
+  schedulePreview();
+}
+
+$("preset-try5").addEventListener("click", () => applyPreset("preset-try5", {
+  kinds: ["video"],
+  olderThan: "",
+  limit: "5",
+}));
+$("preset-videos-1y").addEventListener("click", () => applyPreset("preset-videos-1y", {
+  kinds: ["video"],
+  olderThan: "1y",
+  limit: "",
+}));
+$("preset-media-2y").addEventListener("click", () => applyPreset("preset-media-2y", {
+  kinds: ["video", "image"],
+  olderThan: "2y",
+  limit: "",
+}));
+$("preset-backup-6mo").addEventListener("click", () => applyPreset("preset-backup-6mo", {
+  kinds: ["video", "image"],
+  olderThan: "6mo",
+  limit: "",
+  useDefaultBackup: true,
+}));
 
 function filters() {
   const convMode = $("conv-mode").value;
@@ -753,12 +974,377 @@ async function updatePreview() {
   }
   if (p.backup) {
     parts.push(el("p", { class: "hint", text: `Copies of ${plural(p.backup.downloadable, "message", "messages")} will be saved to ${p.backup.saveTo} first.` }));
+    if (p.backup.phoneUpload > 0) {
+      parts.push(el("p", { class: "hint", text: `${plural(p.backup.phoneUpload, "older message", "older messages")} will be uploaded directly from your phone on demand before deleting.` }));
+    }
     if (p.backup.warning) {
       parts.push(el("p", { class: "error", text: p.backup.warning }));
     }
   }
   box.replaceChildren(...parts);
 }
+
+// ----- folder picker & folder actions -------------------------------------------------------------
+
+async function pickFolderInto(inputEl, buttonEl, onChanged) {
+  if (quitting || buttonEl.disabled) return;
+  buttonEl.disabled = true;
+  actionError = "";
+  try {
+    const res = await api("pick-folder", {});
+    if (quitting) return;
+    if (res && res.path) {
+      inputEl.value = res.path;
+      if (onChanged) onChanged();
+    }
+  } catch (e) {
+    if (quitting) return;
+    actionError = e.message;
+    showAlert(actionError);
+  } finally {
+    if (!quitting) buttonEl.disabled = false;
+  }
+}
+
+$("pick-folder").addEventListener("click", () => {
+  pickFolderInto($("save-to"), $("pick-folder"), () => {
+    syncPresetHighlight("");
+    schedulePreview();
+  });
+});
+
+$("use-default-folder").addEventListener("click", () => {
+  if (!state || !state.defaultBackupDir) return;
+  $("save-to").value = state.defaultBackupDir;
+  schedulePreview();
+});
+
+$("open-save-folder").addEventListener("click", () => {
+  const path = $("save-to").value.trim() || (state && state.defaultBackupDir) || "";
+  act(() => api("open-folder", { path }));
+});
+
+// ----- USB / Other Apps mode ----------------------------------------------------------------------
+
+let usbDoctor = null;
+let usbDoctorBusy = false;
+let usbScan = null;
+let usbScanFor = "";
+let usbPreviewCount = 0;
+let usbPreviewBytes = 0;
+let usbPreviewTimer = 0;
+let usbPreviewSeq = 0;
+
+function renderUsbDoctor() {
+  const box = $("usb-doctor-result");
+  const errBox = $("usb-doctor-error");
+  if (!usbDoctor) {
+    box.hidden = true;
+    return;
+  }
+  const d = usbDoctor;
+  say(errBox, d.error || null);
+  box.hidden = false;
+
+  const phoneText = d.selected
+    ? `${d.selected.model || d.selected.serial}` + (d.androidVersion ? ` (Android ${d.androidVersion})` : "")
+    : d.devices && d.devices.length
+      ? `${d.devices[0].model || d.devices[0].serial} (${d.devices[0].state})`
+      : "None detected";
+  const smsAppLabel = (pkg) => {
+    if (!pkg) return { title: "Unknown", note: "Default SMS app" };
+    if (pkg === "com.google.android.apps.messaging") return { title: "Google Messages", note: pkg };
+    if (pkg === "com.samsung.android.messaging") return { title: "Samsung Messages", note: pkg };
+    return { title: pkg, note: "Default SMS app" };
+  };
+  const smsApp = smsAppLabel(d.defaultSms);
+  const tile = (num, what, extra, compact) => el("div", { class: extra ? "total " + extra : "total" },
+    el("div", { class: compact ? "num compact" : "num", text: num }), el("div", { class: "what", text: what }));
+
+  $("usb-doctor-meta").replaceChildren(
+    tile(d.adbFound ? "Ready" : "Missing", d.adbPath ? `ADB: ${d.adbPath}` : "ADB platform tools", d.adbFound ? "safe" : ""),
+    tile(phoneText, d.selected ? `Serial ${d.selected.serial}` : "USB debugging status", "", true),
+    tile(smsApp.title, smsApp.note, "", true),
+    tile(count(d.mmsPhotoVideoCount), "MMS photos and videos readable over USB", "accent"));
+
+  const storageRows = [
+    { label: "Google Messages private storage", bytes: d.googleMessagesBytes || 0, alt: false },
+    { label: "Android SMS/MMS store", bytes: d.telephonyStoreBytes || 0, alt: true },
+  ];
+  bars(
+    $("usb-doctor-bars"),
+    storageRows,
+    (r) => r.label,
+    (r) => formatBytes(r.bytes),
+    (r) => r.bytes,
+    (r) => (r.alt ? "alt" : "")
+  );
+  const disk = $("usb-doctor-disk");
+  if (d.phoneTotalBytes > 0) {
+    disk.hidden = false;
+    disk.textContent = `Phone storage: ${formatBytes(d.phoneFreeBytes || 0)} free of ${formatBytes(d.phoneTotalBytes)}.`;
+  } else {
+    disk.hidden = true;
+  }
+
+  const rec = $("usb-doctor-rec");
+  rec.className = "callout";
+  let title = "Check USB connection";
+  let body = d.summary || "Connect your phone with USB debugging turned on, then check again.";
+  if (d.recommendation === "wireless") {
+    title = "Recommended: Google Messages (Wireless)";
+    body = d.summary || "Most of your storage is inside Google Messages' private RCS store. Wireless mode can clean it without root.";
+    rec.classList.add("ok");
+  } else if (d.recommendation === "usb") {
+    title = "Recommended: Clean over USB right here";
+    body = d.summary || "Your Android SMS/MMS store holds sizable attachments that can be backed up and cleaned over USB.";
+    rec.classList.add("ok");
+  } else {
+    rec.classList.add("warn");
+  }
+
+  const nodes = [el("strong", { text: title }), el("p", { text: body })];
+  if (d.recommendation === "wireless") {
+    const sw = el("button", { type: "button", class: "small primary", text: "Switch to Google Messages" });
+    sw.addEventListener("click", () => setMode("wireless"));
+    nodes.push(el("div", { class: "row" }, sw));
+  }
+  rec.replaceChildren(...nodes);
+}
+
+function renderUsbSpace() {
+  const sc = usbScan;
+  $("usb-space").hidden = !sc;
+  $("usb-clean").hidden = !sc;
+  if (!sc) return;
+
+  const model = sc.device && (sc.device.model || sc.device.serial) ? ` on ${sc.device.model || sc.device.serial}` : "";
+  const timeText = sc.scannedAt ? `Last scan ${when(sc.scannedAt)}${model}: ` : "Scan complete: ";
+  $("usb-scan-summary").textContent = `${timeText}${plural(sc.attachmentCount, "attachment", "attachments")} (${formatBytes(sc.totalBytes)}).`;
+  $("usb-scan-go").textContent = "Scan MMS again";
+
+  const tile = (num, what, extra) => el("div", { class: extra ? "total " + extra : "total" },
+    el("div", { class: "num", text: num }), el("div", { class: "what", text: what }));
+  $("usb-space-totals").replaceChildren(
+    tile(formatBytes(sc.totalBytes), "total MMS attachment size", "accent"),
+    tile(count(sc.attachmentCount), "MMS attachments found"),
+    tile(count(sc.mmsCount), "MMS messages"),
+    tile(count(sc.smsCount), "SMS text messages (never touched)", "safe"));
+
+  bars(
+    $("usb-space-kinds"),
+    sc.byKind || [],
+    (k) => k.label || k.kind,
+    (k) => `${count(k.count)} · ${formatBytes(k.bytes)}`,
+    (k) => k.bytes || k.count
+  );
+  bars(
+    $("usb-space-years"),
+    sc.byYear || [],
+    (y) => String(y.year),
+    (y) => `${count(y.count)} · ${formatBytes(y.bytes)}`,
+    (y) => y.bytes || y.count
+  );
+
+  const tbl = $("usb-space-convs");
+  tbl.replaceChildren(
+    el("tr", {},
+      el("th", { text: "Conversation" }),
+      el("th", { class: "n", text: "Attachments" }),
+      el("th", { class: "n", text: "Size" })),
+    ...(sc.convs || []).slice(0, 15).map((c) => el("tr", {},
+      el("td", { text: c.name + (c.group ? " (group)" : "") }),
+      el("td", { class: "n", text: count(c.count) }),
+      el("td", { class: "n", text: formatBytes(c.bytes) }))));
+}
+
+function renderUsb(s) {
+  const scanJob = s.job && s.job.kind === "usb-scan" ? s.job : null;
+  const scanRunning = !!(scanJob && scanJob.running);
+  $("usb-doctor-go").disabled = usbDoctorBusy || busy();
+  $("usb-scan-job").hidden = !scanRunning;
+  $("usb-scan-controls").hidden = scanRunning;
+  $("usb-scan-go").disabled = busy();
+  if (scanRunning) {
+    const p = $("usb-scan-progress");
+    if (scanJob.total > 0) { p.max = scanJob.total; p.value = scanJob.done; } else { p.removeAttribute("value"); }
+    $("usb-scan-line").textContent = scanJob.line || "Scanning MMS database…";
+  }
+
+  const incoming = s.usbScan || (scanJob && !scanJob.running && !scanJob.error && scanJob.result ? scanJob.result : null);
+  if (incoming && incoming.scannedAt !== usbScanFor) {
+    usbScan = incoming;
+    usbScanFor = incoming.scannedAt || "done";
+    renderUsbSpace();
+    scheduleUsbPreview();
+  }
+  $("usb-delete-go").disabled = busy() || !usbPreviewCount;
+}
+
+function renderUsbDelete(job) {
+  const running = job.running;
+  $("usb-delete-job").hidden = !running;
+  $("usb-delete-go").hidden = running;
+  if (running) {
+    const p = $("usb-delete-progress");
+    if (job.total > 0) { p.max = job.total; p.value = job.done; } else { p.removeAttribute("value"); }
+    $("usb-delete-line").textContent = job.line || "Starting…";
+    return;
+  }
+  const r = job.result;
+  const box = $("usb-delete-result");
+  if (!r) { box.hidden = true; return; }
+  box.hidden = false;
+  const lines = [
+    `Deleted ${plural(r.deleted, "attachment", "attachments")} across ${plural(r.messages, "message", "messages")} (${formatBytes(r.bytes)} freed). No text message was touched.`,
+  ];
+  if (r.saved) {
+    lines.push(`Copies saved: ${plural(r.saved, "file", "files")}` + (r.backupDir ? ` in ${r.backupDir}.` : "."));
+  }
+  if (r.failed) {
+    lines.push(`${plural(r.failed, "attachment", "attachments")} couldn't be deleted.`);
+  }
+  if (job.stopped) {
+    lines.push("Stopped early. Scan again before running another clean-up.");
+  }
+  if (r.journal) {
+    lines.push(`A record of what was deleted is in ${r.journal}.`);
+  }
+  box.replaceChildren(...lines.map((t) => el("p", { text: t })));
+}
+
+function usbFilters() {
+  const rawLimit = $("usb-limit").value.trim();
+  const parsedLimit = rawLimit === "" ? 0 : (/^\d+$/.test(rawLimit) ? parseInt(rawLimit, 10) : -1);
+  return {
+    kinds: [...document.querySelectorAll("input[name=usb-kind]:checked")].map((i) => i.value),
+    minSize: parseInt($("usb-min-size").value, 10) || 0,
+    olderThan: $("usb-older-than").value,
+    limit: parsedLimit,
+    backup: $("usb-backup").checked,
+    backupDir: $("usb-save-to").value.trim(),
+    placeholder: $("usb-placeholder").checked,
+  };
+}
+
+function scheduleUsbPreview() {
+  clearTimeout(usbPreviewTimer);
+  usbPreviewTimer = setTimeout(updateUsbPreview, 150);
+}
+
+async function updateUsbPreview() {
+  if (quitting || !usbScan) return;
+  const seq = ++usbPreviewSeq;
+  const box = $("usb-preview");
+  const go = $("usb-delete-go");
+  const f = usbFilters();
+  const fail = (msg) => {
+    usbPreviewCount = 0;
+    usbPreviewBytes = 0;
+    box.replaceChildren(el("p", { text: msg }));
+    go.disabled = true;
+    go.textContent = "Delete MMS attachments";
+  };
+  if (!f.kinds.length) {
+    fail("Pick at least one kind of attachment.");
+    return;
+  }
+  if (f.limit < 0) {
+    fail("Safety limit must be a whole number 0 or greater.");
+    return;
+  }
+  let p;
+  try {
+    p = await api("usb/preview", f);
+  } catch (e) {
+    if (quitting || seq !== usbPreviewSeq) return;
+    usbPreviewCount = 0;
+    usbPreviewBytes = 0;
+    go.disabled = true;
+    go.textContent = "Delete MMS attachments";
+    box.replaceChildren(el("p", { class: "error", text: e.message }));
+    return;
+  }
+  if (quitting || seq !== usbPreviewSeq) return;
+  usbPreviewCount = p.count || 0;
+  usbPreviewBytes = p.bytes || 0;
+  go.disabled = busy() || !usbPreviewCount;
+  if (!usbPreviewCount) {
+    go.textContent = "Delete MMS attachments";
+    box.replaceChildren(el("p", { class: "big", text: "Nothing matches." }),
+      el("p", { class: "hint", text: "Try lowering the minimum size or picking more attachment kinds." }));
+    return;
+  }
+  go.textContent = `Delete ${plural(usbPreviewCount, "attachment", "attachments")} (${formatBytes(usbPreviewBytes)})`;
+  const parts = [
+    el("p", { class: "big", text: `${plural(usbPreviewCount, "attachment", "attachments")} (${formatBytes(usbPreviewBytes)})` }),
+    el("p", { text: `Across ${plural(p.messages, "MMS message", "MMS messages")}.` }),
+  ];
+  if (p.convs && p.convs.length) {
+    parts.push(el("p", { class: "hint", text: "Most from: " +
+      p.convs.slice(0, 5).map((c) => `${c.name} (${formatBytes(c.bytes)})`).join(", ") + "." }));
+  }
+  if (f.backup) {
+    const dest = f.backupDir || (state && state.defaultBackupDir) || "msgprune's backup folder";
+    parts.push(el("p", { class: "hint", text: `Verified SHA-256 copies will be saved to ${dest} before deleting.` }));
+  }
+  box.replaceChildren(...parts);
+}
+
+$("usb-doctor-go").addEventListener("click", async () => {
+  if (quitting || usbDoctorBusy || busy()) return;
+  usbDoctorBusy = true;
+  $("usb-doctor-go").disabled = true;
+  say($("usb-doctor-error"), null);
+  try {
+    usbDoctor = await api("usb/doctor", {});
+    if (quitting) return;
+    renderUsbDoctor();
+  } catch (e) {
+    if (quitting) return;
+    say($("usb-doctor-error"), e.message);
+  } finally {
+    usbDoctorBusy = false;
+    if (!quitting) $("usb-doctor-go").disabled = busy();
+  }
+});
+
+$("usb-scan-go").addEventListener("click", () => act(() => api("usb/scan", {})));
+
+for (const i of document.querySelectorAll("input[name=usb-kind], #usb-min-size, #usb-older-than, #usb-backup, #usb-placeholder")) {
+  i.addEventListener("change", scheduleUsbPreview);
+}
+for (const ev of ["input", "change"]) {
+  $("usb-limit").addEventListener(ev, scheduleUsbPreview);
+  $("usb-save-to").addEventListener(ev, scheduleUsbPreview);
+}
+
+$("usb-pick-folder").addEventListener("click", () => {
+  pickFolderInto($("usb-save-to"), $("usb-pick-folder"), scheduleUsbPreview);
+});
+
+$("usb-open-folder").addEventListener("click", () => {
+  const path = $("usb-save-to").value.trim() || (state && state.defaultBackupDir) || "";
+  act(() => api("open-folder", { path }));
+});
+
+$("usb-delete-go").addEventListener("click", () => {
+  $("usb-confirm-what").textContent = `${plural(usbPreviewCount, "attachment", "attachments")} (${formatBytes(usbPreviewBytes)})`;
+  $("usb-confirm-word").value = "";
+  $("usb-confirm-go").disabled = true;
+  $("usb-confirm").showModal();
+});
+
+$("usb-confirm-word").addEventListener("input", (e) => {
+  $("usb-confirm-go").disabled = e.target.value.trim().toLowerCase() !== "delete";
+});
+
+$("usb-confirm").addEventListener("close", () => {
+  if ($("usb-confirm").returnValue !== "ok") return;
+  const word = $("usb-confirm-word").value;
+  $("usb-delete-result").hidden = true;
+  act(() => api("usb/prune", { ...usbFilters(), confirm: word }));
+});
 
 // ----- actions ------------------------------------------------------------------------------------
 
@@ -800,6 +1386,34 @@ $("signin-helper-go").addEventListener("click", async () => {
   }
   refresh();
 });
+$("signin-window-go").addEventListener("click", async () => {
+  if (signInSubmitting || quitting) return;
+  signInSubmitting = true;
+  $("signin-window-go").disabled = true;
+  $("signin-go").disabled = true;
+  $("signin-helper-go").disabled = true;
+  $("signin-error").hidden = true;
+  try {
+    await api("signin/window", {});
+    if (quitting) return;
+    $("signin-error").textContent = "";
+    $("signin-error").hidden = true;
+    signInShown = false;
+    if ($("signin").open) $("signin").close("done");
+  } catch (e) {
+    if (quitting) return;
+    $("signin-error").textContent = e.message;
+    $("signin-error").hidden = false;
+  } finally {
+    signInSubmitting = false;
+    if (!quitting) {
+      $("signin-window-go").disabled = helper.busy;
+      $("signin-go").disabled = false;
+      $("signin-helper-go").disabled = helper.busy;
+    }
+  }
+  if (!quitting) refresh();
+});
 $("helper-check").addEventListener("click", () => {
   // The browser only lets a page reach an extension that was there when the page loaded.
   try { sessionStorage.setItem("msgprune-helper-check", "1"); } catch (_) { /* private mode */ }
@@ -817,6 +1431,40 @@ async function copyText(button, text) {
   button.textContent = done;
   setTimeout(() => { if (!quitting) button.textContent = button.dataset.label; }, 1500);
 }
+
+$("qr-go").addEventListener("click", async () => {
+  if (quitting || pairSubmitting || busy()) return;
+  connectError = null;
+  pairSubmitting = true;
+  render();
+  try {
+    await api("connect/qr", {});
+  } catch (e) {
+    if (quitting) return;
+    connectError = e.message;
+  } finally {
+    pairSubmitting = false;
+  }
+  if (quitting) return;
+  refresh();
+});
+
+$("window-go").addEventListener("click", async () => {
+  if (quitting || pairSubmitting || busy()) return;
+  connectError = null;
+  pairSubmitting = true;
+  render();
+  try {
+    await api("connect/window", { again: connectAgain });
+  } catch (e) {
+    if (quitting) return;
+    connectError = e.message;
+  } finally {
+    pairSubmitting = false;
+  }
+  if (quitting) return;
+  refresh();
+});
 
 $("connect-go").addEventListener("click", async () => {
   connectError = null;
@@ -849,23 +1497,29 @@ $("scan-go").addEventListener("click", () => act(() => api("scan", { refresh: $(
 for (const b of document.querySelectorAll("[data-stop]")) b.addEventListener("click", () => act(() => api("stop", {})));
 
 for (const i of document.querySelectorAll("input[name=kind], #skip-pinned, #group-mode, #direction, #protocol")) {
-  i.addEventListener("change", schedulePreview);
+  i.addEventListener("change", () => {
+    syncPresetHighlight("");
+    schedulePreview();
+  });
 }
 $("older-than").addEventListener("change", () => {
   $("older-than-custom").hidden = $("older-than").value !== "custom";
+  syncPresetHighlight("");
   schedulePreview();
 });
 for (const ev of ["input", "change"]) {
-  $("older-than-custom").addEventListener(ev, schedulePreview);
-  $("limit").addEventListener(ev, schedulePreview);
-  $("save-to").addEventListener(ev, schedulePreview);
+  $("older-than-custom").addEventListener(ev, () => { syncPresetHighlight(""); schedulePreview(); });
+  $("limit").addEventListener(ev, () => { syncPresetHighlight(""); schedulePreview(); });
+  $("save-to").addEventListener(ev, () => { syncPresetHighlight(""); schedulePreview(); });
 }
 $("limit-5").addEventListener("click", () => {
   $("limit").value = "5";
+  syncPresetHighlight("");
   schedulePreview();
 });
 $("conv-mode").addEventListener("change", () => {
   updateConvSummary();
+  renderSpaceConvs();
   schedulePreview();
 });
 for (const ev of ["input", "search"]) {
@@ -874,6 +1528,7 @@ for (const ev of ["input", "search"]) {
 $("conv-clear").addEventListener("click", () => {
   selectedConvs.clear();
   renderSkipList();
+  renderSpaceConvs();
   schedulePreview();
 });
 
@@ -946,6 +1601,7 @@ $("quit").addEventListener("click", async () => {
   quitting = true;
   clearTimeout(timer);
   clearTimeout(previewTimer);
+  clearTimeout(usbPreviewTimer);
   helperForget(); // the extension stops sharing the sign-in with this run
   document.body.replaceChildren(el("main", {}, el("section", { class: "card" },
     el("h2", { text: "msgprune has stopped" }), el("p", { text: "You can close this tab. Run msgprune again whenever you like." }))));

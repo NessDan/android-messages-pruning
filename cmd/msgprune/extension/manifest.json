@@ -19,6 +19,7 @@
   ],
   "host_permissions": [
     "*://google.com/*",
+    "*://*.google.com/*",
     "https://messages.google.com/*"
   ],
   "background": {
