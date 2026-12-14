@@ -35,36 +35,61 @@ type cookieSpec struct{ name, domain string }
 var (
 	required = []cookieSpec{{"SID", ".google.com"}, {"HSID", ".google.com"}, {"SSID", ".google.com"},
 		{"APISID", ".google.com"}, {"SAPISID", ".google.com"}, {"OSID", "messages.google.com"}}
-	optional = []cookieSpec{{"__Secure-1PSIDTS", ".google.com"}}
+	optional = []cookieSpec{
+		{"__Secure-1PSIDTS", ".google.com"},
+		{"__Secure-3PSIDTS", ".google.com"},
+		{"__Secure-1PSID", ".google.com"},
+		{"__Secure-3PSID", ".google.com"},
+		{"SIDCC", ".google.com"},
+		{"__Secure-1PSIDCC", ".google.com"},
+		{"__Secure-3PSIDCC", ".google.com"},
+	}
 )
+
+type browserCandidate struct{ path, name string }
+
+func windowsBrowserCandidates(getenv func(string) string) []browserCandidate {
+	var cands []browserCandidate
+	seen := map[string]bool{}
+	for _, base := range []string{
+		getenv("ProgramFiles"),
+		getenv("ProgramW6432"),
+		getenv("ProgramFiles(x86)"),
+		getenv("LocalAppData"),
+	} {
+		if base == "" || seen[base] {
+			continue
+		}
+		seen[base] = true
+		cands = append(cands,
+			browserCandidate{filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"), "Google Chrome"},
+			browserCandidate{filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"), "Microsoft Edge"},
+			browserCandidate{filepath.Join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"), "Brave"},
+			browserCandidate{filepath.Join(base, "Chromium", "Application", "chrome.exe"), "Chromium"},
+			browserCandidate{filepath.Join(base, "Vivaldi", "Application", "vivaldi.exe"), "Vivaldi"},
+		)
+	}
+	return cands
+}
 
 // FindBrowser returns a Chromium-based browser to open the sign-in window in.
 func FindBrowser() (path, name string, ok bool) {
-	type cand struct{ path, name string }
-	var cands []cand
+	var cands []browserCandidate
 	switch runtime.GOOS {
 	case "darwin":
 		for _, n := range []string{"Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"} {
-			cands = append(cands, cand{"/Applications/" + n + ".app/Contents/MacOS/" + n, n})
+			cands = append(cands, browserCandidate{"/Applications/" + n + ".app/Contents/MacOS/" + n, n})
 			if home, err := os.UserHomeDir(); err == nil {
-				cands = append(cands, cand{filepath.Join(home, "Applications", n+".app", "Contents", "MacOS", n), n})
+				cands = append(cands, browserCandidate{filepath.Join(home, "Applications", n+".app", "Contents", "MacOS", n), n})
 			}
 		}
 	case "windows":
-		for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LocalAppData")} {
-			if base == "" {
-				continue
-			}
-			cands = append(cands,
-				cand{filepath.Join(base, `Google\Chrome\Application\chrome.exe`), "Google Chrome"},
-				cand{filepath.Join(base, `Microsoft\Edge\Application\msedge.exe`), "Microsoft Edge"},
-				cand{filepath.Join(base, `BraveSoftware\Brave-Browser\Application\brave.exe`), "Brave"})
-		}
+		cands = windowsBrowserCandidates(os.Getenv)
 	default:
 		for _, n := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
 			"microsoft-edge", "brave-browser"} {
 			if p, err := exec.LookPath(n); err == nil {
-				cands = append(cands, cand{p, n})
+				cands = append(cands, browserCandidate{p, n})
 			}
 		}
 	}
@@ -76,6 +101,17 @@ func FindBrowser() (path, name string, ok bool) {
 	return "", "", false
 }
 
+func browserLaunchArgs(profile string) []string {
+	return []string{
+		"--user-data-dir=" + profile,
+		"--remote-debugging-port=0",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--new-window",
+		"--app=" + LoginURL,
+	}
+}
+
 // WithBrowser opens a temporary browser window for the person to sign in and returns the
 // cookies once they have. waiting is called once the window is open.
 func WithBrowser(ctx context.Context, browser string, waiting func()) (map[string]string, error) {
@@ -85,14 +121,7 @@ func WithBrowser(ctx context.Context, browser string, waiting func()) (map[strin
 		return nil, err
 	}
 	defer removeProfile(profile)
-	cmd := exec.Command(browser,
-		"--user-data-dir="+profile,
-		"--remote-debugging-port=0",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--new-window",
-		LoginURL,
-	)
+	cmd := exec.Command(browser, browserLaunchArgs(profile)...)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("couldn't open %s: %w", browser, err)
 	}

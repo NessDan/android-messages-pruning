@@ -28,7 +28,8 @@ type Conversation struct {
 // Media is one photo, video, audio clip or file attached to a message.
 type Media struct {
 	ID       string `json:"id"`
-	Key      []byte `json:"key,omitempty"` // decryption key, only needed to download a copy
+	PartID   string `json:"part_id,omitempty"` // message part / ActionMessageID for requesting an attachment from the phone
+	Key      []byte `json:"key,omitempty"`     // decryption key, only needed to download a copy
 	Name     string `json:"name,omitempty"`
 	MimeType string `json:"mime,omitempty"`
 	Size     int64  `json:"size"`
@@ -109,7 +110,7 @@ type Notice func(string)
 
 // Source is a phone msgprune can read and delete from.
 type Source interface {
-	// Conversations lists every conversation (inbox and archive).
+	// Conversations lists every conversation (inbox, archive and spam).
 	Conversations(ctx context.Context) ([]Conversation, error)
 	// Messages pages through a conversation from newest to oldest, starting at from: "" for the
 	// newest message, or a resume point that came with an earlier page. Each page comes with the
@@ -133,6 +134,12 @@ type Source interface {
 	// SetPageSize sets how many messages to ask for per request (<=0 uses default).
 	SetPageSize(n int64)
 	Close() error
+}
+
+// MessageMediaDownloader is optionally implemented by a Source that can retrieve an attachment
+// on demand from the phone (via GetFullSizeImage) when the cached inventory doesn't have a key.
+type MessageMediaDownloader interface {
+	DownloadMessageMedia(ctx context.Context, msg Message, mediaIndex int, m Media) (io.ReadCloser, error)
 }
 
 // Inspector is optionally implemented by a Source that can provide anonymized attachment debug info.
@@ -181,6 +188,7 @@ var (
 	ErrSignInNotRecognised = errors.New("Google didn't recognise the sign-in (it may have expired)")
 	ErrWrongAccount        = errors.New("that sign-in is for a different Google account")
 	ErrNetwork             = errors.New("couldn't reach Google Messages")
+	ErrSwitchedToGoogle    = errors.New("your phone is set to Google Account pairing; connect with Google Sign-In, or tap 'Switch to QR pairing' under Device pairing on your phone")
 
 	// Canonical aliases.
 	ErrNoPairing      = ErrNotPaired

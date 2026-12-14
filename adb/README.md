@@ -43,16 +43,14 @@ this page matters to you.
 
 ## Install
 
-You need a Mac or Linux computer with Python 3.9+ (macOS already has it) and a USB cable
+You need a Mac, Linux, or Windows computer with Python 3.9+ (macOS already has it) and a USB cable
 that carries data.
 
 **1. Install adb**, Android's USB debugging tool:
 
-```bash
-brew install --cask android-platform-tools
-```
-
-(On Debian/Ubuntu: `sudo apt install adb`.)
+- **macOS:** `brew install --cask android-platform-tools`
+- **Debian/Ubuntu:** `sudo apt install adb`
+- **Windows:** `winget install Google.PlatformTools`
 
 **2. Download msgprune-adb:**
 
@@ -61,7 +59,8 @@ git clone https://github.com/NessDan/android-messages-pruning.git
 cd android-messages-pruning/adb
 ```
 
-There's nothing else to install: no `pip`, no packages.
+There's nothing else to install: no `pip`, no packages. On Windows, run `.\msgprune-adb.cmd` in
+place of `./msgprune-adb` below.
 
 **3. Turn on USB debugging** on the phone:
 
@@ -211,8 +210,10 @@ or keep them. Putting them back into the phone isn't automated yet.
 phones with USB debugging. It was built for Google Messages on Pixel. Samsung Messages keeps
 RCS chats in its own storage too, so the same MMS-only rule applies.
 
-**Windows?** Untested. The Python code should run with `python -m msgprune` (with `src` on
-`PYTHONPATH`) or inside WSL.
+**Windows?** Supported. Install adb (`winget install Google.PlatformTools`) and run
+`.\msgprune-adb.cmd doctor`, `.\msgprune-adb.cmd scan`, and `.\msgprune-adb.cmd prune` (or use
+`python -m msgprune` with `src` on `PYTHONPATH`). Backups and data go under
+`%LOCALAPPDATA%\msgprune-adb\`.
 
 **Where's my data going?** Nowhere. Everything stays between your phone and your computer.
 msgprune-adb never connects to the internet.

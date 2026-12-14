@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -1213,5 +1214,148 @@ func TestSaveCopiesPartialMultiAttachmentCountsSaved(t *testing.T) {
 	}
 	if still, _ := phone.StillThere(context.Background(), msgs[0]); !still {
 		t.Fatal("message with partial backup failure must not be deleted")
+	}
+}
+
+type slowSecondDownload struct {
+	*gm.Fake
+	delay time.Duration
+	calls int
+}
+
+func (s *slowSecondDownload) DownloadMessageMedia(ctx context.Context, msg gm.Message, mediaIndex int, m gm.Media) (io.ReadCloser, error) {
+	s.calls++
+	if s.calls == 2 {
+		time.Sleep(s.delay)
+	}
+	return s.Fake.DownloadMessageMedia(ctx, msg, mediaIndex, m)
+}
+
+func TestSlowBackupDoesNotTriggerSilenceStop(t *testing.T) {
+	// Pacer unit check: a gap longer than silenceStop while outstanding is empty must not trigger silent().
+	cfg := defaultPacing(true)
+	cfg.silenceStop = 40 * time.Millisecond
+	p := newPacer(make(chan string, 4), cfg)
+	p.sent("m1", pending{sent: time.Now()})
+	if !p.got("m1") {
+		t.Fatal("expected m1 confirmed")
+	}
+	if !p.waitingSince.IsZero() {
+		t.Fatal("waitingSince must clear when outstanding becomes empty")
+	}
+	time.Sleep(cfg.silenceStop + 20*time.Millisecond)
+	p.sent("m2", pending{sent: time.Now()})
+	if p.silent() {
+		t.Fatal("silent() fired immediately after an idle gap while outstanding was empty")
+	}
+	time.Sleep(cfg.silenceStop + 20*time.Millisecond)
+	if !p.silent() {
+		t.Fatal("silent() must fire once an unconfirmed deletion waits >= silenceStop")
+	}
+	p.forget("m2")
+	if !p.waitingSince.IsZero() || p.silent() {
+		t.Fatal("forget() must clear waitingSince when outstanding becomes empty")
+	}
+
+	// End-to-end Apply check: deletion 1 confirms (outstanding empty), backup 2 takes longer than
+	// silenceStop (and notice for deletion 2 lags past noticeWait so deletion 3 checks p.silent()).
+	oldSilence, oldNoticeWait := silenceStop, noticeWait
+	silenceStop = 60 * time.Millisecond
+	noticeWait = 10 * time.Millisecond
+	t.Cleanup(func() { silenceStop, noticeWait = oldSilence, oldNoticeWait })
+
+	convs := []gm.Conversation{{ID: "c", Name: "Alice"}}
+	msgs := []gm.Message{
+		{ID: "m1", ConversationID: "c", Time: day("2024-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "med1", MimeType: "video/mp4", Size: 10, Key: []byte{1}}}},
+		{ID: "m2", ConversationID: "c", Time: day("2024-01-02"), OnPhone: true,
+			Media: []gm.Media{{ID: "med2", MimeType: "video/mp4", Size: 10, Key: []byte{1}}}},
+		{ID: "m3", ConversationID: "c", Time: day("2024-01-03"), OnPhone: true,
+			Media: []gm.Media{{ID: "med3", MimeType: "video/mp4", Size: 10, Key: []byte{1}}}},
+	}
+	phone := gm.NewFake(convs, msgs)
+	phone.NoticeEvery = 25 * time.Millisecond
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.Source = &slowSecondDownload{Fake: phone, delay: silenceStop + 40*time.Millisecond}
+	opts.SaveTo = filepath.Join(t.TempDir(), "backups")
+
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil || res.Deleted != 3 || res.Confirmed != 3 || res.Saved != 3 {
+		t.Fatalf("slow backup falsely aborted prune: err=%v res=%+v", err, res)
+	}
+}
+
+func TestCheckBackupAndApplyOnDemandPhoneUpload(t *testing.T) {
+	cDirect := Candidate{
+		Msg: gm.Message{ID: "direct", Time: day("2024-01-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "m1", Key: []byte{1}, MimeType: "image/jpeg", Size: 100}}},
+		Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}},
+	}
+	cOnDemand := Candidate{
+		Msg: gm.Message{ID: "ondemand", Time: day("2024-01-02"), OnPhone: true,
+			Media: []gm.Media{{PartID: "part-ondemand-0", MimeType: "video/mp4", Size: 200}}},
+		Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}},
+	}
+	cMixedOnDemand := Candidate{
+		Msg: gm.Message{ID: "mixed", Time: day("2024-01-03"), OnPhone: true,
+			Media: []gm.Media{
+				{ID: "m3a", Key: []byte{1}, MimeType: "image/jpeg", Size: 50},
+				{PartID: "part-mixed-1", MimeType: "image/jpeg", Size: 50},
+			}},
+		Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}},
+	}
+	cMissing := Candidate{
+		Msg: gm.Message{ID: "missing", Time: day("2024-01-04"), OnPhone: true,
+			Media: []gm.Media{{ID: "m4", MimeType: "image/jpeg", Size: 300}}},
+		Conv: &scan.Conv{Conversation: gm.Conversation{ID: "c", Name: "C"}},
+	}
+
+	bp := CheckBackup([]Candidate{cDirect, cOnDemand, cMixedOnDemand, cMissing})
+	if bp.Downloadable != 3 || bp.PhoneUpload != 2 || bp.MissingKey != 1 || bp.KnownBytes != 700 {
+		t.Fatalf("CheckBackup = %+v; want Downloadable=3 PhoneUpload=2 MissingKey=1 KnownBytes=700", bp)
+	}
+	var buf bytes.Buffer
+	PrintPlan(&buf, []Candidate{cDirect, cOnDemand, cMissing}, DefaultFilters(), false, "/tmp/backups")
+	if out := buf.String(); !strings.Contains(out, "requested from your phone on demand") {
+		t.Fatalf("PrintPlan missing on-demand note:\n%s", out)
+	}
+
+	// End-to-end Apply with BuildFakePhone + OnDemandMsgIDs.
+	phone, err := gm.BuildFakePhone("", gm.FakeConfig{
+		Convs: []gm.Conversation{{ID: "c1", Name: "Alice"}},
+		Msgs: []gm.Message{{
+			ID: "m-od", ConversationID: "c1", Time: day("2024-02-01"), OnPhone: true,
+			Media: []gm.Media{{ID: "med-od", Key: []byte{1}, MimeType: "video/mp4", Size: 128}},
+		}},
+		OnDemandMsgIDs: []string{"m-od"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := scanned(t, phone)
+	cands := Select(inv, DefaultFilters())
+	if bp2 := CheckBackup(cands); bp2.Downloadable != 1 || bp2.PhoneUpload != 1 || bp2.MissingKey != 0 {
+		t.Fatalf("scanned on-demand CheckBackup = %+v", bp2)
+	}
+	opts := applyOpts(t, phone, inv)
+	opts.SaveTo = filepath.Join(t.TempDir(), "od-backups")
+	res, err := Apply(context.Background(), cands, opts)
+	if err != nil || res.Saved != 1 || res.Deleted != 1 || phone.OnDemandFetches != 1 {
+		t.Fatalf("on-demand Apply = (%+v, %v) fetches=%d", res, err, phone.OnDemandFetches)
+	}
+}
+
+func TestResultDeletedKindsPartialRun(t *testing.T) {
+	f := testPhone()
+	f.FailAfter = 2 // vid-old (video) and photo-small (photo) succeed; remaining 3 are refused
+	inv := scanned(t, f)
+	cands := Select(inv, DefaultFilters()) // 3 videos, 2 photos
+	res, err := Apply(context.Background(), cands, applyOpts(t, f, inv))
+	if err != nil || res.Deleted != 2 || res.Failed != 3 {
+		t.Fatalf("Apply = (%+v, %v)", res, err)
+	}
+	if res.DeletedKinds != "1 video, 1 photo" {
+		t.Fatalf("DeletedKinds = %q; want %q", res.DeletedKinds, "1 video, 1 photo")
 	}
 }

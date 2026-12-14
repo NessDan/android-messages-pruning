@@ -21,11 +21,11 @@ from .util import fmt_size, parse_cutoff, parse_size, safe_name, show_path
 def default_app_dir() -> str:
     """Return the user-scoped directory for msgprune-adb data and backups."""
     if sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support")
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
     elif sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
     else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     return os.path.join(base, "msgprune-adb")
 
 

@@ -84,18 +84,24 @@ type pending struct {
 }
 
 type pacer struct {
-	notices     <-chan string
-	cfg         pacing
-	outstanding map[string]pending
-	lastConfirm time.Time // when a notice last confirmed one of this run's deletions
-	lost        int       // deletions whose notice never came (see lostAfter)
+	notices      <-chan string
+	cfg          pacing
+	outstanding  map[string]pending
+	lastConfirm  time.Time // when a notice last confirmed one of this run's deletions
+	waitingSince time.Time // when outstanding became non-empty, or last confirmation while still waiting
+	lost         int       // deletions whose notice never came (see lostAfter)
 }
 
 func newPacer(notices <-chan string, cfg pacing) *pacer {
 	return &pacer{notices: notices, cfg: cfg, outstanding: map[string]pending{}}
 }
 
-func (p *pacer) sent(id string, d pending) { p.outstanding[id] = d }
+func (p *pacer) sent(id string, d pending) {
+	if len(p.outstanding) == 0 {
+		p.waitingSince = time.Now()
+	}
+	p.outstanding[id] = d
+}
 
 // got handles one notice and reports whether it confirms one of this run's deletions. Notices for
 // anything else (deletions elsewhere, older runs) are ignored.
@@ -105,7 +111,20 @@ func (p *pacer) got(id string) bool {
 	}
 	delete(p.outstanding, id)
 	p.lastConfirm = time.Now()
+	if len(p.outstanding) == 0 {
+		p.waitingSince = time.Time{}
+	} else {
+		p.waitingSince = p.lastConfirm
+	}
 	return true
+}
+
+// forget drops an outstanding entry without counting it as confirmed or lost (used when leaving learning mode).
+func (p *pacer) forget(id string) {
+	delete(p.outstanding, id)
+	if len(p.outstanding) == 0 {
+		p.waitingSince = time.Time{}
+	}
 }
 
 // expire gives up on notices older than lostAfter and returns those deletions.
@@ -118,13 +137,16 @@ func (p *pacer) expire() []pending {
 			p.lost++
 		}
 	}
+	if len(p.outstanding) == 0 {
+		p.waitingSince = time.Time{}
+	}
 	return gone
 }
 
 // silent reports whether the phone has stopped confirming: deletions are waiting, and no notice
-// has come for silenceStop.
+// has come for silenceStop since we began waiting for them.
 func (p *pacer) silent() bool {
-	return len(p.outstanding) > 0 && time.Since(p.lastConfirm) >= p.cfg.silenceStop
+	return len(p.outstanding) > 0 && !p.waitingSince.IsZero() && time.Since(p.waitingSince) >= p.cfg.silenceStop
 }
 
 // take handles the notices that have arrived and returns how many deletions they confirm.

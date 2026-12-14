@@ -4,6 +4,7 @@ Run from the project folder:   python3 -m unittest discover -s tests -v
 """
 import csv
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -92,15 +93,15 @@ class UtilTests(unittest.TestCase):
 
     def test_default_app_dir_across_platforms(self):
         with mock.patch.object(climod.sys, "platform", "darwin"):
-            with mock.patch.dict(os.environ, {"HOME": "/Users/tester"}, clear=True):
+            with mock.patch.dict(os.environ, {"HOME": "/Users/tester", "USERPROFILE": "/Users/tester"}, clear=True):
                 self.assertEqual(
                     climod.default_app_dir(),
                     os.path.join("/Users/tester", "Library", "Application Support", "msgprune-adb"),
                 )
         with mock.patch.object(climod.sys, "platform", "linux"):
-            with mock.patch.dict(os.environ, {"HOME": "/home/tester", "XDG_DATA_HOME": "/xdg/data"}, clear=True):
+            with mock.patch.dict(os.environ, {"HOME": "/home/tester", "USERPROFILE": "/home/tester", "XDG_DATA_HOME": "/xdg/data"}, clear=True):
                 self.assertEqual(climod.default_app_dir(), os.path.join("/xdg/data", "msgprune-adb"))
-            with mock.patch.dict(os.environ, {"HOME": "/home/tester"}, clear=True):
+            with mock.patch.dict(os.environ, {"HOME": "/home/tester", "USERPROFILE": "/home/tester"}, clear=True):
                 self.assertEqual(
                     climod.default_app_dir(),
                     os.path.join("/home/tester", ".local", "share", "msgprune-adb"),
@@ -110,8 +111,143 @@ class UtilTests(unittest.TestCase):
                 self.assertEqual(climod.default_app_dir(), os.path.join(r"C:\Users\t\AppData\Local", "msgprune-adb"))
             with mock.patch.dict(os.environ, {"APPDATA": r"C:\Users\t\AppData\Roaming"}, clear=True):
                 self.assertEqual(climod.default_app_dir(), os.path.join(r"C:\Users\t\AppData\Roaming", "msgprune-adb"))
-            with mock.patch.dict(os.environ, {"HOME": "/home/winuser"}, clear=True):
+            with mock.patch.dict(os.environ, {"HOME": "/home/winuser", "USERPROFILE": "/home/winuser"}, clear=True):
                 self.assertEqual(climod.default_app_dir(), os.path.join("/home/winuser", "msgprune-adb"))
+
+
+class AdbCrossPlatformTests(unittest.TestCase):
+    def test_push_text_writes_lf_only(self):
+        dev = adbmod.Device("adb", "SER1", "Pixel")
+        pushed: list[tuple[str, bytes]] = []
+
+        def fake_push(local: str, remote: str) -> None:
+            with open(local, "rb") as fh:
+                pushed.append((remote, fh.read()))
+
+        with mock.patch.object(dev, "shell", return_value=""), mock.patch.object(dev, "push", side_effect=fake_push):
+            remote = dev.push_text("10\n20\n30\n", "sizes_ids_0.txt")
+
+        self.assertEqual(remote, f"{adbmod.REMOTE_DIR}/sizes_ids_0.txt")
+        self.assertEqual(len(pushed), 1)
+        raw = pushed[0][1]
+        self.assertNotIn(b"\r\n", raw)
+        self.assertEqual(raw, b"10\n20\n30\n")
+
+    def test_run_parallel_writes_lf_only_scripts(self):
+        dev = adbmod.Device("adb", "SER1", "Pixel")
+        pushed: dict[str, bytes] = {}
+
+        def fake_push(local: str, remote: str) -> None:
+            with open(local, "rb") as fh:
+                pushed[remote] = fh.read()
+
+        fake_proc = mock.Mock()
+        fake_proc.stdout = io.BytesIO(b"R 1 123\nR 2 456\n")
+        fake_proc.wait.return_value = 0
+        lines: list[str] = []
+
+        with (
+            mock.patch.object(dev, "shell", return_value=""),
+            mock.patch.object(dev, "push", side_effect=fake_push),
+            mock.patch.object(adbmod.subprocess, "Popen", return_value=fake_proc),
+        ):
+            stray = dev.run_parallel(["echo a\necho b\n", "echo c\n"], lines.append, tag="t")
+
+        self.assertEqual(stray, [])
+        self.assertEqual(lines, ["R 1 123", "R 2 456"])
+        expected_remotes = {
+            f"{adbmod.REMOTE_DIR}/t_w0.sh",
+            f"{adbmod.REMOTE_DIR}/t_w1.sh",
+            f"{adbmod.REMOTE_DIR}/t_main.sh",
+        }
+        self.assertEqual(set(pushed), expected_remotes)
+        for remote, raw in pushed.items():
+            self.assertIn(b"\n", raw, f"expected LF in {remote}")
+            self.assertNotIn(b"\r\n", raw, f"unexpected CRLF in {remote}")
+
+    def test_find_adb_windows_discovery_and_install_hints(self):
+        with tempfile.TemporaryDirectory(prefix="msgprune-winadb-") as tmp:
+            # 1. %LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe (no POSIX X_OK bit)
+            local_dir = os.path.join(tmp, "local")
+            local_adb = os.path.join(local_dir, "Android", "Sdk", "platform-tools", "adb.exe")
+            os.makedirs(os.path.dirname(local_adb), exist_ok=True)
+            with open(local_adb, "wb") as fh:
+                fh.write(b"MZ")
+            os.chmod(local_adb, 0o644)
+
+            with (
+                mock.patch.object(adbmod.os, "name", "nt"),
+                mock.patch.object(adbmod.sys, "platform", "win32"),
+                mock.patch.object(adbmod.shutil, "which", return_value=None),
+                mock.patch.object(adbmod, "_COMMON_ADB_PATHS", []),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": local_dir, "USERPROFILE": os.path.join(tmp, "u1")}, clear=True),
+            ):
+                self.assertEqual(adbmod.find_adb(), local_adb)
+
+            # 2. %USERPROFILE%\AppData\Local\Android\Sdk\platform-tools\adb.exe
+            user_dir = os.path.join(tmp, "user2")
+            user_adb = os.path.join(user_dir, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe")
+            os.makedirs(os.path.dirname(user_adb), exist_ok=True)
+            with open(user_adb, "wb") as fh:
+                fh.write(b"MZ")
+
+            with (
+                mock.patch.object(adbmod.os, "name", "nt"),
+                mock.patch.object(adbmod.sys, "platform", "win32"),
+                mock.patch.object(adbmod.shutil, "which", return_value=None),
+                mock.patch.object(adbmod, "_COMMON_ADB_PATHS", []),
+                mock.patch.dict(os.environ, {"USERPROFILE": user_dir}, clear=True),
+            ):
+                self.assertEqual(adbmod.find_adb(), user_adb)
+
+            # 3. %USERPROFILE%\Downloads\platform-tools*\platform-tools\adb.exe glob
+            user_dl = os.path.join(tmp, "user3")
+            dl_adb = os.path.join(user_dl, "Downloads", "platform-tools-latest", "platform-tools", "adb.exe")
+            os.makedirs(os.path.dirname(dl_adb), exist_ok=True)
+            with open(dl_adb, "wb") as fh:
+                fh.write(b"MZ")
+
+            with (
+                mock.patch.object(adbmod.os, "name", "nt"),
+                mock.patch.object(adbmod.sys, "platform", "win32"),
+                mock.patch.object(adbmod.shutil, "which", return_value=None),
+                mock.patch.object(adbmod, "_COMMON_ADB_PATHS", []),
+                mock.patch.dict(os.environ, {"USERPROFILE": user_dl}, clear=True),
+            ):
+                self.assertEqual(adbmod.find_adb(), dl_adb)
+
+            # 4. Explicit .cmd wrapper accepted on Windows without POSIX os.X_OK
+            cmd_adb = os.path.join(tmp, "adb.cmd")
+            with open(cmd_adb, "w", encoding="utf-8") as fh:
+                fh.write("@echo off\n")
+            os.chmod(cmd_adb, 0o644)
+
+            with (
+                mock.patch.object(adbmod.os, "name", "nt"),
+                mock.patch.object(adbmod.os, "access", return_value=False),
+                mock.patch.object(adbmod.shutil, "which", return_value=None),
+                mock.patch.object(adbmod, "_COMMON_ADB_PATHS", []),
+            ):
+                self.assertEqual(adbmod.find_adb(cmd_adb), cmd_adb)
+
+            # 5. OS-appropriate install instructions when missing
+            empty_env = {"USERPROFILE": os.path.join(tmp, "empty"), "HOME": os.path.join(tmp, "empty")}
+            for os_name, plat, expected in (
+                ("nt", "win32", "winget install Google.PlatformTools"),
+                ("posix", "darwin", "brew install --cask android-platform-tools"),
+                ("posix", "linux", "sudo apt install adb"),
+            ):
+                with (
+                    mock.patch.object(adbmod.os, "name", os_name),
+                    mock.patch.object(adbmod.sys, "platform", plat),
+                    mock.patch.object(adbmod.os.path, "isfile", return_value=False),
+                    mock.patch.object(adbmod.shutil, "which", return_value=None),
+                    mock.patch.object(adbmod, "_COMMON_ADB_PATHS", []),
+                    mock.patch.dict(os.environ, empty_env, clear=True),
+                ):
+                    with self.assertRaises(adbmod.AdbError) as ctx:
+                        adbmod.find_adb()
+                    self.assertIn(expected, str(ctx.exception))
 
 
 class FakePhoneCase(unittest.TestCase):

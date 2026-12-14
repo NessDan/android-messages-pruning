@@ -16,6 +16,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/util/exhttp"
 	"google.golang.org/protobuf/proto"
@@ -414,4 +415,514 @@ func TestUnpairRemovesCorruptAndEndedSessionFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConvertMessagePopulatesPartID(t *testing.T) {
+	part1, part2 := "act-part-1", "act-part-2"
+	pm := &gmproto.Message{
+		MessageID:      "msg-1",
+		ConversationID: "conv-1",
+		Timestamp:      time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC).UnixMicro(),
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		Type:           4,
+		MessageInfo: []*gmproto.MessageInfo{
+			{
+				ActionMessageID: &part1,
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MediaID:       "mid-1",
+						DecryptionKey: []byte{1, 2, 3},
+						MimeType:      "image/jpeg",
+						Size:          1234,
+					},
+				},
+			},
+			{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: ""},
+				},
+			},
+			{
+				ActionMessageID: &part2,
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MimeType: "video/mp4",
+						Size:     5678,
+					},
+				},
+			},
+		},
+	}
+	got := convertMessage(pm, "conv-1")
+	if len(got.Media) != 2 {
+		t.Fatalf("len(Media) = %d, want 2", len(got.Media))
+	}
+	if got.Media[0].PartID != "act-part-1" || got.Media[0].ID != "mid-1" {
+		t.Fatalf("Media[0] = %+v", got.Media[0])
+	}
+	if got.Media[1].PartID != "act-part-2" || got.Media[1].ID != "" || len(got.Media[1].Key) != 0 {
+		t.Fatalf("Media[1] = %+v", got.Media[1])
+	}
+}
+
+func TestClientDownloadMessageMedia(t *testing.T) {
+	oldTimeout, oldPoll := fullSizeWaitTimeout, fullSizePollInterval
+	fullSizeWaitTimeout = 200 * time.Millisecond
+	fullSizePollInterval = 30 * time.Millisecond
+	t.Cleanup(func() {
+		fullSizeWaitTimeout, fullSizePollInterval = oldTimeout, oldPoll
+	})
+
+	msgTime := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("direct_key", func(t *testing.T) {
+		calledGetFull := false
+		c := &Client{
+			log:   zerolog.Nop(),
+			fatal: make(chan error, 4),
+			getFullSizeImageFn: func(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error) {
+				calledGetFull = true
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			downloadMediaFn: func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				if mediaID != "m-direct" || !bytes.Equal(key, []byte{9}) {
+					return nil, fmt.Errorf("unexpected download args %q %v", mediaID, key)
+				}
+				return io.NopCloser(strings.NewReader("direct-bytes")), nil
+			},
+		}
+		msg := Message{ID: "msg1", ConversationID: "c1", Time: msgTime}
+		rc, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{ID: "m-direct", Key: []byte{9}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(data) != "direct-bytes" || calledGetFull {
+			t.Fatalf("got %q calledGetFull=%v", data, calledGetFull)
+		}
+	})
+
+	t.Run("on_demand_push_event", func(t *testing.T) {
+		partID := "part-42"
+		var c *Client
+		c = &Client{
+			log:          zerolog.Nop(),
+			fatal:        make(chan error, 4),
+			mediaWaiters: map[string][]chan *gmproto.Message{},
+			getFullSizeImageFn: func(_ context.Context, msgID, gotPartID string) (*gmproto.GetFullSizeImageResponse, error) {
+				if msgID != "msg42" || gotPartID != partID {
+					return nil, fmt.Errorf("unexpected GetFullSizeImage(%q, %q)", msgID, gotPartID)
+				}
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					c.handleEvent(&libgm.WrappedMessage{
+						Message: &gmproto.Message{
+							MessageID: "msg42",
+							MessageInfo: []*gmproto.MessageInfo{{
+								ActionMessageID: &partID,
+								Data: &gmproto.MessageInfo_MediaContent{
+									MediaContent: &gmproto.MediaContent{
+										MediaID:       "uploaded-42",
+										DecryptionKey: []byte{7, 8},
+									},
+								},
+							}},
+						},
+					})
+				}()
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			downloadMediaFn: func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				if mediaID != "uploaded-42" || !bytes.Equal(key, []byte{7, 8}) {
+					return nil, fmt.Errorf("unexpected download args %q %v", mediaID, key)
+				}
+				return io.NopCloser(strings.NewReader("phone-uploaded-bytes")), nil
+			},
+		}
+		msg := Message{ID: "msg42", ConversationID: "c1", Time: msgTime}
+		rc, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{PartID: partID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(data) != "phone-uploaded-bytes" {
+			t.Fatalf("got %q", data)
+		}
+		c.mediaMu.Lock()
+		remaining := len(c.mediaWaiters)
+		c.mediaMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("waiter leaked: %d entries left", remaining)
+		}
+	})
+
+	t.Run("on_demand_fallback_poll", func(t *testing.T) {
+		partID := "part-poll"
+		polls := 0
+		c := &Client{
+			log:          zerolog.Nop(),
+			fatal:        make(chan error, 4),
+			mediaWaiters: map[string][]chan *gmproto.Message{},
+			getFullSizeImageFn: func(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error) {
+				// Push event is dropped; fallback poll must pick it up.
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			fetchMessagesFn: func(_ context.Context, convID string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				polls++
+				if polls < 2 {
+					return &gmproto.ListMessagesResponse{}, nil
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{{
+						MessageID:      "msg-poll",
+						ConversationID: convID,
+						MessageInfo: []*gmproto.MessageInfo{{
+							ActionMessageID: &partID,
+							Data: &gmproto.MessageInfo_MediaContent{
+								MediaContent: &gmproto.MediaContent{
+									MediaID:       "polled-media",
+									DecryptionKey: []byte{4, 5},
+								},
+							},
+						}},
+					}},
+				}, nil
+			},
+			downloadMediaFn: func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				if mediaID != "polled-media" || !bytes.Equal(key, []byte{4, 5}) {
+					return nil, fmt.Errorf("unexpected download args %q %v", mediaID, key)
+				}
+				return io.NopCloser(strings.NewReader("polled-bytes")), nil
+			},
+		}
+		msg := Message{ID: "msg-poll", ConversationID: "c1", Time: msgTime}
+		rc, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{PartID: partID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(data) != "polled-bytes" || polls < 2 {
+			t.Fatalf("got %q polls=%d", data, polls)
+		}
+	})
+
+	t.Run("legacy_inventory_already_has_key", func(t *testing.T) {
+		calledGetFull := false
+		c := &Client{
+			log:   zerolog.Nop(),
+			fatal: make(chan error, 4),
+			fetchMessagesFn: func(_ context.Context, convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				if convID != "c1" || count != 10 || cursor.GetLastItemTimestamp() != msgTime.UnixMilli()+1 {
+					return nil, fmt.Errorf("unexpected fetch args: conv=%q count=%d ts=%d", convID, count, cursor.GetLastItemTimestamp())
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{{
+						MessageID: "legacy-1",
+						MessageInfo: []*gmproto.MessageInfo{{
+							Data: &gmproto.MessageInfo_MediaContent{
+								MediaContent: &gmproto.MediaContent{
+									MediaID:       "fresh-id",
+									DecryptionKey: []byte{3},
+								},
+							},
+						}},
+					}},
+				}, nil
+			},
+			getFullSizeImageFn: func(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error) {
+				calledGetFull = true
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			downloadMediaFn: func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				if mediaID != "fresh-id" || !bytes.Equal(key, []byte{3}) {
+					return nil, fmt.Errorf("unexpected download args %q %v", mediaID, key)
+				}
+				return io.NopCloser(strings.NewReader("legacy-direct")), nil
+			},
+		}
+		msg := Message{ID: "legacy-1", ConversationID: "c1", Time: msgTime}
+		rc, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(data) != "legacy-direct" || calledGetFull {
+			t.Fatalf("got %q calledGetFull=%v", data, calledGetFull)
+		}
+	})
+
+	t.Run("legacy_inventory_resolves_part_id", func(t *testing.T) {
+		partID := "legacy-part-9"
+		var c *Client
+		c = &Client{
+			log:          zerolog.Nop(),
+			fatal:        make(chan error, 4),
+			mediaWaiters: map[string][]chan *gmproto.Message{},
+			fetchMessagesFn: func(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{{
+						MessageID: "legacy-2",
+						MessageInfo: []*gmproto.MessageInfo{{
+							ActionMessageID: &partID,
+							Data: &gmproto.MessageInfo_MediaContent{
+								MediaContent: &gmproto.MediaContent{MimeType: "image/jpeg"},
+							},
+						}},
+					}},
+				}, nil
+			},
+			getFullSizeImageFn: func(_ context.Context, msgID, gotPartID string) (*gmproto.GetFullSizeImageResponse, error) {
+				if msgID != "legacy-2" || gotPartID != partID {
+					return nil, fmt.Errorf("unexpected GetFullSizeImage(%q, %q)", msgID, gotPartID)
+				}
+				go func() {
+					c.handleEvent(&libgm.WrappedMessage{
+						Message: &gmproto.Message{
+							MessageID: "legacy-2",
+							MessageInfo: []*gmproto.MessageInfo{{
+								ActionMessageID: &partID,
+								Data: &gmproto.MessageInfo_MediaContent{
+									MediaContent: &gmproto.MediaContent{
+										MediaID:       "legacy-uploaded",
+										DecryptionKey: []byte{6},
+									},
+								},
+							}},
+						},
+					})
+				}()
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			downloadMediaFn: func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				if mediaID != "legacy-uploaded" || !bytes.Equal(key, []byte{6}) {
+					return nil, fmt.Errorf("unexpected download args %q %v", mediaID, key)
+				}
+				return io.NopCloser(strings.NewReader("legacy-uploaded-bytes")), nil
+			},
+		}
+		msg := Message{ID: "legacy-2", ConversationID: "c1", Time: msgTime}
+		rc, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		if string(data) != "legacy-uploaded-bytes" {
+			t.Fatalf("got %q", data)
+		}
+	})
+
+	t.Run("no_key_no_part_id", func(t *testing.T) {
+		c := &Client{
+			log:   zerolog.Nop(),
+			fatal: make(chan error, 4),
+			fetchMessagesFn: func(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				return &gmproto.ListMessagesResponse{}, nil
+			},
+		}
+		msg := Message{ID: "missing", ConversationID: "c1", Time: msgTime}
+		if _, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{}); err == nil || !strings.Contains(err.Error(), "no download key") {
+			t.Fatalf("got err=%v; want no download key", err)
+		}
+	})
+
+	t.Run("timeout_waiting_for_phone", func(t *testing.T) {
+		c := &Client{
+			log:          zerolog.Nop(),
+			fatal:        make(chan error, 4),
+			mediaWaiters: map[string][]chan *gmproto.Message{},
+			getFullSizeImageFn: func(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error) {
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			},
+			fetchMessagesFn: func(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				return &gmproto.ListMessagesResponse{}, nil
+			},
+		}
+		msg := Message{ID: "slow", ConversationID: "c1", Time: msgTime}
+		if _, err := c.DownloadMessageMedia(context.Background(), msg, 0, Media{PartID: "part-slow"}); !errors.Is(err, ErrNoResponse) {
+			t.Fatalf("got err=%v; want ErrNoResponse", err)
+		}
+	})
+}
+
+func TestClientConversationsIncludesSpamFolder(t *testing.T) {
+	var requested []gmproto.ListConversationsRequest_Folder
+	c := &Client{
+		log:   zerolog.Nop(),
+		fatal: make(chan error, 4),
+		listConvsFn: func(_ context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+			requested = append(requested, req.Folder)
+			switch req.Folder {
+			case gmproto.ListConversationsRequest_INBOX:
+				return &gmproto.ListConversationsResponse{
+					Conversations: []*gmproto.Conversation{{ConversationID: "c-in", Name: "Inbox Chat"}},
+				}, nil
+			case gmproto.ListConversationsRequest_ARCHIVE:
+				return &gmproto.ListConversationsResponse{
+					Conversations: []*gmproto.Conversation{{ConversationID: "c-ar", Name: "Archive Chat"}},
+				}, nil
+			case gmproto.ListConversationsRequest_SPAM_BLOCKED:
+				return &gmproto.ListConversationsResponse{
+					Conversations: []*gmproto.Conversation{
+						{ConversationID: "c-in", Name: "Duplicate"},
+						{ConversationID: "c-sp", Name: "Spam Chat"},
+					},
+				}, nil
+			default:
+				return &gmproto.ListConversationsResponse{}, nil
+			}
+		},
+	}
+	convs, err := c.Conversations(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requested) != 3 ||
+		requested[0] != gmproto.ListConversationsRequest_INBOX ||
+		requested[1] != gmproto.ListConversationsRequest_ARCHIVE ||
+		requested[2] != gmproto.ListConversationsRequest_SPAM_BLOCKED {
+		t.Fatalf("folders requested = %v", requested)
+	}
+	if len(convs) != 3 || convs[0].Folder != "inbox" || convs[1].Folder != "archive" || convs[2].Folder != "spam" || convs[2].ID != "c-sp" {
+		t.Fatalf("convs = %+v", convs)
+	}
+}
+
+func TestHandleEventAccountChange(t *testing.T) {
+	t.Run("qr_session_enabled_triggers_switched_to_google", func(t *testing.T) {
+		qrAuth := libgm.NewAuthData()
+		c := &Client{auth: qrAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
+		c.handleEvent(&events.AccountChange{
+			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Account: "user@example.com", Enabled: true},
+			IsFake:                        false,
+		})
+		select {
+		case err := <-c.fatal:
+			if !errors.Is(err, ErrSwitchedToGoogle) {
+				t.Fatalf("fatal = %v; want ErrSwitchedToGoogle", err)
+			}
+			if IsTransient(err) {
+				t.Fatal("ErrSwitchedToGoogle must not be transient")
+			}
+		default:
+			t.Fatal("expected ErrSwitchedToGoogle on fatal channel")
+		}
+	})
+
+	t.Run("fake_or_disabled_or_google_session_ignored", func(t *testing.T) {
+		qrAuth := libgm.NewAuthData()
+		cQR := &Client{auth: qrAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
+		cQR.handleEvent(&events.AccountChange{
+			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: true},
+			IsFake:                        true,
+		})
+		cQR.handleEvent(&events.AccountChange{
+			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: false},
+			IsFake:                        false,
+		})
+		select {
+		case err := <-cQR.fatal:
+			t.Fatalf("unexpected fatal error on QR session: %v", err)
+		default:
+		}
+
+		googleAuth := libgm.NewAuthData()
+		googleAuth.DestRegID[0] = 1
+		cGoogle := &Client{auth: googleAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
+		cGoogle.handleEvent(&events.AccountChange{
+			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: true},
+			IsFake:                        false,
+		})
+		select {
+		case err := <-cGoogle.fatal:
+			t.Fatalf("unexpected fatal error on Google session: %v", err)
+		default:
+		}
+	})
+}
+
+func TestClassifyFetchConfigErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"deadline_exceeded", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), ErrNetwork},
+		{"net_error", &net.OpError{Op: "dial", Err: errors.New("refused")}, ErrNetwork},
+		{"http_500", events.HTTPError{Action: "config", Resp: &http.Response{StatusCode: http.StatusInternalServerError}}, ErrNetwork},
+		{"http_503", events.HTTPError{Action: "config", Resp: &http.Response{StatusCode: http.StatusServiceUnavailable}}, ErrNetwork},
+		{"http_429", events.HTTPError{Action: "config", Resp: &http.Response{StatusCode: http.StatusTooManyRequests}}, ErrNetwork},
+		{"http_401", events.HTTPError{Action: "config", Resp: &http.Response{StatusCode: http.StatusUnauthorized}}, ErrSignInRejected},
+		{"http_403", events.HTTPError{Action: "config", Resp: &http.Response{StatusCode: http.StatusForbidden}}, ErrSignInRejected},
+		{"other", errors.New("unexpected"), ErrSignInRejected},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyFetchConfigErr(tc.err); !errors.Is(got, tc.want) {
+				t.Fatalf("classifyFetchConfigErr(%v) = %v; want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGaiaPairingRetryAndErrorClassification(t *testing.T) {
+	t.Run("retries_multiple_devices_up_to_attempt_2", func(t *testing.T) {
+		var attempts []int
+		disconnects := 0
+		emoji, _, cancel, err := startGaiaPairingWithRetry(
+			context.Background(),
+			zerolog.Nop(),
+			func(_ context.Context, _ context.Context, attempt int) (string, *libgm.PairingSession, error) {
+				attempts = append(attempts, attempt)
+				if attempt < 2 {
+					return "", nil, fmt.Errorf("%w (%w)", libgm.ErrPairingInitTimeout, libgm.ErrHadMultipleDevices)
+				}
+				return "🐙", nil, nil
+			},
+			func() { disconnects++ },
+		)
+		defer cancel()
+		if err != nil || emoji != "🐙" || disconnects != 2 || len(attempts) != 3 || attempts[0] != 0 || attempts[1] != 1 || attempts[2] != 2 {
+			t.Fatalf("got emoji=%q err=%v attempts=%v disconnects=%d", emoji, err, attempts, disconnects)
+		}
+	})
+
+	t.Run("stops_after_2_retries_and_classifies_errors", func(t *testing.T) {
+		var attempts []int
+		_, _, cancel, err := startGaiaPairingWithRetry(
+			context.Background(),
+			zerolog.Nop(),
+			func(_ context.Context, _ context.Context, attempt int) (string, *libgm.PairingSession, error) {
+				attempts = append(attempts, attempt)
+				return "", nil, fmt.Errorf("%w (%w)", libgm.ErrPairingInitTimeout, libgm.ErrHadMultipleDevices)
+			},
+			func() {},
+		)
+		defer cancel()
+		if len(attempts) != 3 || !errors.Is(err, libgm.ErrHadMultipleDevices) {
+			t.Fatalf("attempts=%v err=%v", attempts, err)
+		}
+		if msg := classifyGaiaStartErr("alice@example.com", err).Error(); !strings.Contains(msg, "multiple phones") {
+			t.Fatalf("ErrHadMultipleDevices msg = %q", msg)
+		}
+
+		// ErrPhoneInactive is wrapped with ErrPairingInitTimeout by libgm and must still get the inactive message.
+		inactiveErr := fmt.Errorf("%w (%w)", libgm.ErrPairingInitTimeout, libgm.ErrPhoneInactive)
+		if msg := classifyGaiaStartErr("alice@example.com", inactiveErr).Error(); !strings.Contains(msg, "hasn't been active") {
+			t.Fatalf("ErrPhoneInactive msg = %q", msg)
+		}
+		if msg := classifyGaiaStartErr("alice@example.com", libgm.ErrPhoneNotFound).Error(); !strings.Contains(msg, "couldn't find your phone") {
+			t.Fatalf("ErrPhoneNotFound msg = %q", msg)
+		}
+		if msg := classifyGaiaStartErr("alice@example.com", events.ErrCallerNoPermission).Error(); !strings.Contains(msg, "Google didn't allow pairing") {
+			t.Fatalf("ErrCallerNoPermission msg = %q", msg)
+		}
+		if msg := classifyGaiaFinishErr("alice@example.com", events.ErrCallerNoPermission).Error(); !strings.Contains(msg, "Google didn't allow pairing") {
+			t.Fatalf("Finish ErrCallerNoPermission msg = %q", msg)
+		}
+	})
 }

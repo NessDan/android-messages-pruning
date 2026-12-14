@@ -528,3 +528,193 @@ func TestBuildFakePhoneZeroByteAfterCustomScan(t *testing.T) {
 		t.Fatalf("zeroByte DownloadMedia = (%d, %v); want (0, nil)", n, err)
 	}
 }
+
+func TestFakeOnDemandPartIDAndMissingKey(t *testing.T) {
+	ctx := context.Background()
+
+	// DemoPhone sets PartID on every media attachment.
+	demo, err := DemoPhone("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoConvs, _ := demo.Conversations(ctx)
+	var demoSample Message
+	for _, c := range demoConvs {
+		_ = demo.Messages(ctx, c, "", func(batch []Message, _ string) error {
+			for _, m := range batch {
+				if len(m.Media) > 0 && m.Media[0].Size == 0 && demoSample.ID == "" {
+					demoSample = m
+				}
+			}
+			return nil
+		})
+		if demoSample.ID != "" {
+			break
+		}
+	}
+	if demoSample.ID == "" || demoSample.Media[0].PartID != fmt.Sprintf("part-%s-0", demoSample.ID) {
+		t.Fatalf("demo sample PartID = %+v", demoSample)
+	}
+
+	// OnDemandMsgIDs on DemoPhone strips Key/ID, keeps PartID, and downloads full real size via DownloadMessageMedia.
+	onDemandDemo, err := BuildFakePhone("", FakeConfig{
+		OnDemandMsgIDs: []string{demoSample.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stripped Message
+	for _, c := range demoConvs {
+		if c.ID != demoSample.ConversationID {
+			continue
+		}
+		_ = onDemandDemo.Messages(ctx, c, "", func(batch []Message, _ string) error {
+			for _, m := range batch {
+				if m.ID == demoSample.ID {
+					stripped = m
+				}
+			}
+			return nil
+		})
+	}
+	if stripped.ID == "" || len(stripped.Media[0].Key) != 0 || stripped.Media[0].ID != "" || stripped.Media[0].PartID == "" {
+		t.Fatalf("expected stripped Key/ID with non-empty PartID, got %+v", stripped.Media)
+	}
+	rc, err := onDemandDemo.DownloadMessageMedia(ctx, stripped, 0, stripped.Media[0])
+	if err != nil {
+		t.Fatalf("DownloadMessageMedia on-demand demo: %v", err)
+	}
+	gotBytes, _ := io.Copy(io.Discard, rc)
+	rc.Close()
+	wantBytes := demo.FileSizes[demoSample.Media[0].ID]
+	if gotBytes != wantBytes || gotBytes <= 0 || onDemandDemo.OnDemandFetches != 1 {
+		t.Fatalf("on-demand demo bytes=%d want=%d fetches=%d", gotBytes, wantBytes, onDemandDemo.OnDemandFetches)
+	}
+
+	// Custom BuildFakePhone: missingKeyMsgIds clears BOTH Key and PartID; onDemandMsgIds serves MediaData/Size.
+	convs := []Conversation{{ID: "c1", Name: "Alice"}}
+	msgs := []Message{
+		{
+			ID: "m-nokey", ConversationID: "c1", Time: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), OnPhone: true,
+			Media: []Media{{ID: "med1", PartID: "part-custom", Key: []byte{1}, MimeType: "image/jpeg", Size: 100}},
+		},
+		{
+			ID: "m-ondemand", ConversationID: "c1", Time: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC), OnPhone: true,
+			Media: []Media{{ID: "med2", Key: []byte{1}, MimeType: "video/mp4", Size: 256}},
+		},
+	}
+	f, err := BuildFakePhone("", FakeConfig{
+		Convs:            convs,
+		Msgs:             msgs,
+		MissingKeyMsgIDs: []string{"m-nokey"},
+		OnDemandMsgIDs:   []string{"m-ondemand"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Message
+	_ = f.Messages(ctx, convs[0], "", func(batch []Message, _ string) error {
+		got = append(got, batch...)
+		return nil
+	})
+	for _, m := range got {
+		switch m.ID {
+		case "m-nokey":
+			if len(m.Media[0].Key) != 0 || m.Media[0].PartID != "" {
+				t.Fatalf("m-nokey must clear both Key and PartID, got %+v", m.Media[0])
+			}
+			if _, err := f.DownloadMessageMedia(ctx, m, 0, m.Media[0]); err == nil {
+				t.Fatal("m-nokey DownloadMessageMedia should fail")
+			}
+		case "m-ondemand":
+			if len(m.Media[0].Key) != 0 || m.Media[0].PartID != "part-m-ondemand-0" {
+				t.Fatalf("m-ondemand media = %+v", m.Media[0])
+			}
+			rc, err := f.DownloadMessageMedia(ctx, m, 0, m.Media[0])
+			if err != nil {
+				t.Fatalf("m-ondemand DownloadMessageMedia: %v", err)
+			}
+			n, _ := io.Copy(io.Discard, rc)
+			rc.Close()
+			if n != 256 {
+				t.Fatalf("m-ondemand bytes = %d, want 256", n)
+			}
+		}
+	}
+}
+
+func TestFakeBackendPairWithQRAndWindowSignInCookies(t *testing.T) {
+	ctx := context.Background()
+	log := zerolog.Nop()
+	dir := t.TempDir()
+	session := filepath.Join(dir, "session.json")
+
+	// Default WindowSignInCookies returns standard valid fake cookies.
+	bDefault, err := NewFakeBackend(dir, FakeConfig{ConfirmDelayMs: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defCookies := bDefault.WindowSignInCookies()
+	for _, k := range []string{"SID", "HSID", "SSID", "APISID", "SAPISID", "OSID"} {
+		if defCookies[k] == "" {
+			t.Fatalf("default WindowSignInCookies missing %s: %v", k, defCookies)
+		}
+	}
+
+	// Custom WindowCookies from FakeConfig.
+	bCustom, err := NewFakeBackend(dir, FakeConfig{
+		WindowCookies: map[string]string{"SID": "custom-sid", "OSID": "custom-osid"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCustom := bCustom.WindowSignInCookies()
+	if gotCustom["SID"] != "custom-sid" || gotCustom["OSID"] != "custom-osid" {
+		t.Fatalf("custom WindowSignInCookies = %v", gotCustom)
+	}
+
+	// PairWithQR emits expected URL, respects confirmDelayMs, and writes a valid non-Google session.json.
+	var gotCode string
+	var gotAttempt int
+	start := time.Now()
+	if err := bDefault.PairWithQR(ctx, session, log, func(code string, attempt int) {
+		gotCode, gotAttempt = code, attempt
+	}, 3); err != nil {
+		t.Fatalf("PairWithQR: %v", err)
+	}
+	if time.Since(start) < 10*time.Millisecond {
+		t.Fatalf("PairWithQR returned too quickly; confirmDelayMs not honoured")
+	}
+	if gotCode != "https://support.google.com/messages/?p=web_computer#?c=FAKE_QR_CODE" || gotAttempt != 1 {
+		t.Fatalf("showQR got (%q, %d)", gotCode, gotAttempt)
+	}
+	if !bDefault.HasPairing(session) || !bDefault.HasActiveSignIn(session) {
+		t.Fatal("FakeBackend should report HasPairing and HasActiveSignIn after PairWithQR")
+	}
+	if !HasPairing(session) || !HasActiveSignIn(session) {
+		t.Fatal("session.json on disk should report HasPairing and HasActiveSignIn")
+	}
+	auth, err := loadAuth(session)
+	if err != nil {
+		t.Fatalf("loadAuth(session): %v", err)
+	}
+	if auth.IsGoogleAccount() {
+		t.Fatal("QR session.json must have IsGoogleAccount() == false")
+	}
+
+	// PairWithQR respects ctx cancellation while waiting.
+	cancelCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	bSlow := &FakeBackend{ConfirmDelay: time.Second}
+	if err := bSlow.PairWithQR(cancelCtx, "", log, nil, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled PairWithQR = %v; want DeadlineExceeded", err)
+	}
+
+	// Unpair cleans up session.json.
+	if err := bDefault.Unpair(ctx, session, log); err != nil {
+		t.Fatalf("Unpair: %v", err)
+	}
+	if _, err := os.Stat(session); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected session.json removed after Unpair, stat=%v", err)
+	}
+}

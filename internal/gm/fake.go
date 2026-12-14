@@ -20,7 +20,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
+
+var _ MessageMediaDownloader = (*Fake)(nil)
 
 const fakeStateFlushInterval = 500 * time.Millisecond
 
@@ -53,10 +57,12 @@ type Fake struct {
 	FailMessagesAfter int
 	// FileSizes gives the real size of attachments whose size the phone doesn't report, by media
 	// ID: what DownloadMedia returns for them. MediaData overrides with exact bytes.
-	FileSizes      map[string]int64
-	MediaData      map[string][]byte
-	DownloadErr    error
-	DownloadErrIDs map[string]error
+	FileSizes       map[string]int64
+	MediaData       map[string][]byte
+	DownloadErr     error
+	DownloadErrIDs  map[string]error
+	onDemandOrigID  map[string]string
+	OnDemandFetches int
 	// A busy phone: StillThere fails with ErrNoResponse for the next SilentReads calls, and for
 	// every call once SilentAfter (if > 0) deletions were made. The next SlowReads calls take
 	// ReadDelay to answer.
@@ -346,6 +352,54 @@ func (f *Fake) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error
 	return io.NopCloser(io.LimitReader(zeros{}, n)), nil
 }
 
+// DownloadMessageMedia downloads an attachment directly when a key is present, or simulates
+// on-demand retrieval from the phone when m.PartID is set.
+func (f *Fake) DownloadMessageMedia(ctx context.Context, _ Message, _ int, m Media) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.ID != "" && len(m.Key) > 0 {
+		return f.DownloadMedia(ctx, m)
+	}
+	if m.PartID == "" {
+		return nil, errors.New("no download key for this attachment")
+	}
+	f.mu.Lock()
+	f.OnDemandFetches++
+	lookupID := m.ID
+	if lookupID == "" && f.onDemandOrigID != nil {
+		lookupID = f.onDemandOrigID[m.PartID]
+	}
+	dlErr := f.DownloadErr
+	if lookupID != "" {
+		if e, ok := f.DownloadErrIDs[lookupID]; ok {
+			dlErr = e
+		}
+	}
+	var (
+		data     []byte
+		hasData  bool
+		realSize int64
+		hasSize  bool
+	)
+	if lookupID != "" {
+		data, hasData = f.MediaData[lookupID]
+		realSize, hasSize = f.FileSizes[lookupID]
+	}
+	f.mu.Unlock()
+	if dlErr != nil {
+		return nil, dlErr
+	}
+	if hasData {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	n := m.Size
+	if hasSize {
+		n = realSize
+	}
+	return io.NopCloser(io.LimitReader(zeros{}, n)), nil
+}
+
 func (f *Fake) UseSignIn(cookies map[string]string) bool {
 	if f.closed.Load() {
 		return false
@@ -463,6 +517,7 @@ type FakeBackend struct {
 	OpenErr          error
 	UnpairErr        error
 	RestoringFlag    bool
+	WindowCookies    map[string]string
 }
 
 type persistedFakeBackend struct {
@@ -567,9 +622,11 @@ type FakeConfig struct {
 	AlreadyGoneMsgIDs []string          `json:"alreadyGoneMsgIds"`
 	FastTimers        bool              `json:"fastTimers"`
 	MissingKeyMsgIDs  []string          `json:"missingKeyMsgIds"`
+	OnDemandMsgIDs    []string          `json:"onDemandMsgIds,omitempty"`
 	ZeroByteMsgIDs    []string          `json:"zeroByteMsgIds"`
 	DownloadErr       string            `json:"downloadErr"`
 	PinnedConvIDs     []string          `json:"pinnedConvIds"`
+	WindowCookies     map[string]string `json:"windowCookies,omitempty"`
 
 	ConfirmDelayMs   int            `json:"confirmDelayMs"`
 	Restoring        bool           `json:"restoring"`
@@ -689,33 +746,56 @@ func BuildFakePhone(statePath string, cfg FakeConfig) (*Fake, error) {
 	for _, id := range cfg.MissingKeyMsgIDs {
 		missingKey[id] = true
 	}
+	onDemand := make(map[string]bool, len(cfg.OnDemandMsgIDs))
+	for _, id := range cfg.OnDemandMsgIDs {
+		onDemand[id] = true
+	}
 	zeroByte := make(map[string]bool, len(cfg.ZeroByteMsgIDs))
 	for _, id := range cfg.ZeroByteMsgIDs {
 		zeroByte[id] = true
 	}
-	if len(missingKey) > 0 || len(zeroByte) > 0 {
-		for convID, list := range f.msgs {
-			for i := range list {
-				id := list[i].ID
-				if missingKey[id] {
-					for j := range list[i].Media {
-						list[i].Media[j].Key = nil
-					}
-				}
+	for convID, list := range f.msgs {
+		for i := range list {
+			if len(list[i].Media) == 0 {
+				continue
+			}
+			id := list[i].ID
+			mediaCopy := append([]Media(nil), list[i].Media...)
+			for j := range mediaCopy {
+				med := &mediaCopy[j]
 				if zeroByte[id] {
 					if f.FileSizes == nil {
 						f.FileSizes = map[string]int64{}
 					}
-					for j := range list[i].Media {
-						med := &list[i].Media[j]
-						med.Size = 0
-						f.FileSizes[med.ID] = 0
-						delete(f.MediaData, med.ID)
+					med.Size = 0
+					f.FileSizes[med.ID] = 0
+					delete(f.MediaData, med.ID)
+				}
+				switch {
+				case missingKey[id]:
+					med.Key = nil
+					med.PartID = ""
+				case onDemand[id]:
+					if med.PartID == "" {
+						med.PartID = fmt.Sprintf("part-%s-%d", id, j)
+					}
+					if med.ID != "" {
+						if f.onDemandOrigID == nil {
+							f.onDemandOrigID = map[string]string{}
+						}
+						f.onDemandOrigID[med.PartID] = med.ID
+					}
+					med.Key = nil
+					med.ID = ""
+				default:
+					if med.PartID == "" && len(med.Key) > 0 {
+						med.PartID = fmt.Sprintf("part-%s-%d", id, j)
 					}
 				}
 			}
-			f.msgs[convID] = list
+			list[i].Media = mediaCopy
 		}
+		f.msgs[convID] = list
 	}
 
 	for _, id := range cfg.AlreadyGoneMsgIDs {
@@ -800,6 +880,9 @@ func NewFakeBackend(stateDir string, cfg FakeConfig) (*FakeBackend, error) {
 	if cfg.NetworkErr != "" {
 		b.NetworkErr = errors.New(cfg.NetworkErr)
 	}
+	if cfg.WindowCookies != nil {
+		b.WindowCookies = maps.Clone(cfg.WindowCookies)
+	}
 	statePath := ""
 	if stateDir != "" {
 		statePath = filepath.Join(stateDir, "fake-state.json")
@@ -836,6 +919,25 @@ func (b *FakeBackend) mergeCookies(cookies map[string]string) {
 		b.Cookies[k] = v
 	}
 	_ = b.saveBackendLocked()
+}
+
+// WindowSignInCookies returns the cookies simulated for a 1-click Google Sign-In browser window
+// in offline tests. When WindowCookies is unset, standard valid fake cookies are returned.
+func (b *FakeBackend) WindowSignInCookies() map[string]string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.WindowCookies) > 0 {
+		return maps.Clone(b.WindowCookies)
+	}
+	return map[string]string{
+		"SID":              "fake-window-sid",
+		"HSID":             "fake-window-hsid",
+		"SSID":             "fake-window-ssid",
+		"APISID":           "fake-window-apisid",
+		"SAPISID":          "fake-window-sapisid",
+		"OSID":             "fake-window-osid",
+		"__Secure-1PSIDTS": "fake-window-1psidts",
+	}
 }
 
 func (b *FakeBackend) HasPairing(_ string) bool {
@@ -983,7 +1085,7 @@ func (b *FakeBackend) PairWithGoogle(ctx context.Context, _ string, _ zerolog.Lo
 	return err
 }
 
-func (b *FakeBackend) PairWithQR(ctx context.Context, _ string, _ zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
+func (b *FakeBackend) PairWithQR(ctx context.Context, sessionPath string, _ zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -995,7 +1097,7 @@ func (b *FakeBackend) PairWithQR(ctx context.Context, _ string, _ zerolog.Logger
 	}
 	code := b.QRCode
 	if code == "" {
-		code = "https://messages.google.com/web/authentication?fake=1"
+		code = "https://support.google.com/messages/?p=web_computer#?c=FAKE_QR_CODE"
 	}
 	confirmCh := b.ConfirmCh
 	confirmDelay := b.ConfirmDelay
@@ -1034,6 +1136,16 @@ func (b *FakeBackend) PairWithQR(ctx context.Context, _ string, _ zerolog.Logger
 		return errors.New("timed out waiting for the QR code to be scanned; run `msgprune pair` to try again")
 	}
 
+	if sessionPath != "" {
+		auth := libgm.NewAuthData()
+		auth.Browser = &gmproto.Device{}
+		auth.TachyonAuthToken = []byte("fake-qr-token")
+		if err := saveAuth(sessionPath, auth); err != nil {
+			return err
+		}
+		_ = os.Remove(sessionPath + ".ended")
+	}
+
 	b.mu.Lock()
 	b.Paired = true
 	b.ActiveSignIn = true
@@ -1041,6 +1153,8 @@ func (b *FakeBackend) PairWithQR(ctx context.Context, _ string, _ zerolog.Logger
 	b.PairingGone = false
 	b.PairingReplaced = false
 	b.QRMode = true
+	b.Account = ""
+	b.Cookies = nil
 	err := b.saveBackendLocked()
 	b.mu.Unlock()
 	return err
@@ -1134,7 +1248,7 @@ func (b *FakeBackend) Unpair(ctx context.Context, sessionPath string, _ zerolog.
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.StateDir != "" && sessionPath != "" {
+	if sessionPath != "" {
 		_ = removeSessionFiles(sessionPath)
 	}
 	if !b.Paired {
@@ -1227,6 +1341,9 @@ func DemoPhone(statePath string) (*Fake, error) {
 				msg.OnPhone = false // never downloaded / expired
 			}
 			if len(msg.Media) > 0 {
+				for j := range msg.Media {
+					msg.Media[j].PartID = fmt.Sprintf("part-%s-%d", msg.ID, j)
+				}
 				fileSizes[msg.Media[0].ID] = msg.Media[0].Size
 				if end.Sub(when) > 30*24*time.Hour {
 					// Like the real thing: Google only reports sizes for recent attachments.

@@ -309,29 +309,40 @@ func Kinds(cands []Candidate) string {
 // BackupPlan summarizes how many candidates can be downloaded by --save-to.
 type BackupPlan struct {
 	Downloadable int
+	PhoneUpload  int
 	MissingKey   int
 	KnownBytes   int64
 }
 
-// CheckBackup inspects candidates for --save-to: attachments need a non-empty ID and decryption key.
+// CheckBackup inspects candidates for --save-to: attachments need either a cached ID + decryption
+// key, or a PartID so msgprune can ask the phone to upload them on demand.
 func CheckBackup(cands []Candidate) BackupPlan {
 	var bp BackupPlan
 	for _, c := range cands {
 		if len(c.Msg.Media) == 0 {
 			continue
 		}
-		ok := true
+		allDirect := true
+		allRetrievable := true
 		for _, m := range c.Msg.Media {
-			if m.ID == "" || len(m.Key) == 0 {
-				ok = false
+			direct := m.ID != "" && len(m.Key) > 0
+			if !direct {
+				allDirect = false
+				if m.PartID == "" {
+					allRetrievable = false
+				}
 			}
 			if m.Size > 0 {
 				bp.KnownBytes += m.Size
 			}
 		}
-		if ok {
+		switch {
+		case allDirect:
 			bp.Downloadable++
-		} else {
+		case allRetrievable:
+			bp.Downloadable++
+			bp.PhoneUpload++
+		default:
 			bp.MissingKey++
 		}
 	}
@@ -395,6 +406,10 @@ func PrintPlan(w io.Writer, cands []Candidate, f Filters, apply bool, saveTo str
 	if saveTo != "" {
 		fmt.Fprintf(w, "  A copy of each is downloaded to %s first.\n", ui.Home(saveTo))
 		bp := CheckBackup(cands)
+		if bp.PhoneUpload > 0 {
+			fmt.Fprintf(w, "  Note: %s will be requested from your phone on demand before deleting.\n",
+				ui.Plural(bp.PhoneUpload, "older message", "older messages"))
+		}
 		if bp.MissingKey > 0 {
 			fmt.Fprintf(w, "  Warning: %s missing a download key and cannot be saved (%s downloadable).\n",
 				ui.Plural(bp.MissingKey, "message is", "messages are"),
@@ -439,17 +454,18 @@ var checkedPace = time.Second
 
 // Result of Apply.
 type Result struct {
-	Deleted     int // accepted by the phone, and taken out of the inventory
-	Confirmed   int // of those, confirmed by the phone's deletion notice
-	Unconfirmed int // accepted, but no notice by the end of the run
-	Failed      int
-	Saved       int
-	Journal     string
-	Verified    bool // deletions could be confirmed, by notices or by reading back
-	Interrupted bool
-	AlreadyGone int     // no longer on the phone, e.g. deleted by a run that stopped before confirming it
-	CheckedBy   string  // "notices", "read-back" or "nothing"
-	PerSecond   float64 // average pace while waiting for notices
+	Deleted      int    // accepted by the phone, and taken out of the inventory
+	DeletedKinds string // kinds actually accepted, e.g. "3 videos, 2 photos"
+	Confirmed    int    // of those, confirmed by the phone's deletion notice
+	Unconfirmed  int    // accepted, but no notice by the end of the run
+	Failed       int
+	Saved        int
+	Journal      string
+	Verified     bool // deletions could be confirmed, by notices or by reading back
+	Interrupted  bool
+	AlreadyGone  int     // no longer on the phone, e.g. deleted by a run that stopped before confirming it
+	CheckedBy    string  // "notices", "read-back" or "nothing"
+	PerSecond    float64 // average pace while waiting for notices
 }
 
 // ErrStopped is returned when the run stops early because something looked wrong.
@@ -634,10 +650,12 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 	mode := learning
 	var pacedSince time.Time // when deletions started waiting for notices
 	pacedCount := 0
+	var accepted []Candidate
 	defer func() {
 		for _, d := range p.outstanding {
 			journal("unconfirmed", d.info)
 		}
+		res.DeletedKinds = Kinds(accepted)
 		res.Unconfirmed = p.lost + len(p.outstanding)
 		res.CheckedBy = checkedBy[mode]
 		if took := time.Since(pacedSince); mode == byNotices && pacedCount > 1 && took > 0 {
@@ -666,6 +684,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 
 	accept := func(c Candidate, info map[string]any) {
 		res.Deleted++
+		accepted = append(accepted, c)
 		c.Conv.RemoveItem(c.Msg.ID)
 		journal("deleted", info)
 		if o.SaveInv != nil && res.Deleted%25 == 0 && time.Since(lastInvSave) >= 5*time.Second {
@@ -918,7 +937,7 @@ loop:
 				journal("checking", map[string]any{"by": "notices"})
 				continue
 			}
-			delete(p.outstanding, c.Msg.ID)
+			p.forget(c.Msg.ID)
 			if ctx.Err() != nil {
 				res.Interrupted = true
 				break loop
@@ -1266,7 +1285,12 @@ func saveCopies(ctx context.Context, src gm.Source, c Candidate, root string, st
 			files = append(files, path) // saved on an earlier run (a copy gets its name only once complete)
 			continue
 		}
-		body, err := src.DownloadMedia(ctx, m)
+		var body io.ReadCloser
+		if md, ok := src.(gm.MessageMediaDownloader); ok {
+			body, err = md.DownloadMessageMedia(ctx, c.Msg, n, m)
+		} else {
+			body, err = src.DownloadMedia(ctx, m)
+		}
 		if err != nil {
 			return files, fmt.Errorf("downloading: %w", err)
 		}

@@ -6,11 +6,13 @@ Everything the phone-side runs is a stock Android shell command (`content`, `app
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -22,7 +24,60 @@ _COMMON_ADB_PATHS = [
     "/usr/local/bin/adb",
     os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
     os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+    *(
+        [
+            p
+            for p in (
+                os.path.join(os.environ["LOCALAPPDATA"], "Android", "Sdk", "platform-tools", "adb.exe")
+                if os.environ.get("LOCALAPPDATA")
+                else "",
+                os.path.join(
+                    os.environ.get("USERPROFILE") or os.path.expanduser("~"),
+                    "AppData",
+                    "Local",
+                    "Android",
+                    "Sdk",
+                    "platform-tools",
+                    "adb.exe",
+                ),
+                r"C:\Android\platform-tools\adb.exe",
+            )
+            if p
+        ]
+        if os.name == "nt"
+        else []
+    ),
 ]
+
+
+def _windows_adb_paths() -> list[str]:
+    paths: list[str] = []
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        paths.append(os.path.join(local_appdata, "Android", "Sdk", "platform-tools", "adb.exe"))
+    userprofile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    if userprofile:
+        paths.append(os.path.join(userprofile, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe"))
+        dl_glob = os.path.join(userprofile, "Downloads", "platform-tools*", "platform-tools", "adb.exe")
+        paths.extend(sorted(glob.glob(dl_glob)))
+    paths.append(r"C:\Android\platform-tools\adb.exe")
+    return paths
+
+
+def _is_usable_adb(path: str | None) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK)
+
+
+def _install_adb_hint() -> str:
+    if os.name == "nt" or sys.platform == "win32":
+        return "  Install it with:  winget install Google.PlatformTools"
+    if sys.platform == "darwin":
+        return "  Install it with:  brew install --cask android-platform-tools"
+    return "  Install it with:  sudo apt install adb"
 
 
 class AdbError(RuntimeError):
@@ -38,12 +93,21 @@ def quote(args: Iterable[str]) -> str:
 
 
 def find_adb(explicit: str | None = None) -> str:
-    for cand in [explicit, os.environ.get("MSGPRUNE_ADB"), shutil.which("adb"), *_COMMON_ADB_PATHS]:
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+    candidates: list[str | None] = [explicit, os.environ.get("MSGPRUNE_ADB"), shutil.which("adb")]
+    if os.name == "nt":
+        candidates.append(shutil.which("adb.exe"))
+        candidates.extend(_windows_adb_paths())
+    candidates.extend(_COMMON_ADB_PATHS)
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        if _is_usable_adb(cand):
             return cand
     raise AdbError(
         "adb (Android platform-tools) isn't installed.\n"
-        "  Install it with:  brew install --cask android-platform-tools"
+        + _install_adb_hint()
     )
 
 
@@ -56,7 +120,8 @@ class DeviceEntry:
 
 def list_devices(adb: str) -> list[DeviceEntry]:
     cp = subprocess.run(
-        [adb, "devices", "-l"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
+        [adb, "devices", "-l"], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL,
     )
     if cp.returncode != 0:
         raise AdbError(f"`adb devices` failed: {cp.stderr.strip()}")
@@ -178,7 +243,7 @@ class Device:
     def push(self, local: str, remote: str) -> None:
         cp = subprocess.run(
             self._adb("push", local, remote), capture_output=True, text=True,
-            timeout=600, stdin=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL,
         )
         if cp.returncode != 0:
             raise AdbError(f"adb push failed: {cp.stderr.strip() or cp.stdout.strip()}")
@@ -227,11 +292,11 @@ class Device:
             names = []
             for i, body in enumerate(worker_scripts):
                 name = f"{tag}_w{i}.sh"
-                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                with open(os.path.join(tmp, name), "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(body)
                 names.append(name)
             main = "".join(f"sh {REMOTE_DIR}/{n} &\n" for n in names) + "wait\n"
-            with open(os.path.join(tmp, f"{tag}_main.sh"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(tmp, f"{tag}_main.sh"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(main)
             for name in names + [f"{tag}_main.sh"]:
                 self.push(os.path.join(tmp, name), f"{REMOTE_DIR}/{name}")
@@ -259,7 +324,7 @@ class Device:
 
     def push_text(self, text: str, remote_name: str) -> str:
         self._ensure_remote_dir()
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
             local = fh.name
         try:

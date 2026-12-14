@@ -42,9 +42,13 @@ const (
 )
 
 var (
-	readyTimeout       = 90 * time.Second
-	httpClientSettings = exhttp.SensibleClientSettings
+	readyTimeout         = 90 * time.Second
+	fullSizeWaitTimeout  = 60 * time.Second
+	fullSizePollInterval = 12 * time.Second
+	httpClientSettings   = exhttp.SensibleClientSettings
 )
+
+var _ MessageMediaDownloader = (*Client)(nil)
 
 // LiveBackend implements Backend using Google Messages' real web relay via libgm.
 type LiveBackend struct{}
@@ -96,11 +100,27 @@ type Client struct {
 	revoked       atomic.Bool  // the phone dropped the pairing: the session file is useless now
 	slowRun       atomic.Int32 // requests in a row that took longer than slowReply
 	closed        atomic.Bool
+	mediaMu       sync.Mutex
+	mediaWaiters  map[string][]chan *gmproto.Message
+
+	// Optional test hooks; nil in production (delegates to c.cli).
+	fetchMessagesFn    func(ctx context.Context, convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+	getFullSizeImageFn func(ctx context.Context, msgID, partID string) (*gmproto.GetFullSizeImageResponse, error)
+	downloadMediaFn    func(ctx context.Context, mediaID string, key []byte) (io.ReadCloser, error)
+	listConvsFn        func(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
 }
 
 func classifyFetchConfigErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrNetwork, err)
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
+		return fmt.Errorf("%w: %w", ErrNetwork, err)
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil &&
+		(httpErr.Resp.StatusCode >= 500 || httpErr.Resp.StatusCode == http.StatusTooManyRequests) {
 		return fmt.Errorf("%w: %w", ErrNetwork, err)
 	}
 	return fmt.Errorf("%w: %w", ErrSignInRejected, err)
@@ -190,30 +210,25 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 	if account != nil {
 		account(email)
 	}
-	pollCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer cli.Disconnect()
-	emoji, sess, err := cli.StartGaiaPairing(ctx, pollCtx)
-	switch {
-	case errors.Is(err, libgm.ErrNoDevicesFound):
-		return fmt.Errorf("no phone is linked to %s in Google Messages. On your phone, open Messages, tap your "+
-			"profile picture and make sure Device pairing uses this same Google account", email)
-	case errors.Is(err, libgm.ErrPairingInitTimeout):
-		return fmt.Errorf("your phone didn't answer (%w). Check it's on and online, then run `msgprune pair` again", err)
-	case err != nil:
-		return fmt.Errorf("couldn't start pairing: %w", err)
+	emoji, sess, pollCancel, err := startGaiaPairingWithRetry(ctx, log,
+		func(ctx, pollCtx context.Context, attempt int) (string, *libgm.PairingSession, error) {
+			cli.GaiaHackyDeviceSwitcher = attempt
+			return cli.StartGaiaPairing(ctx, pollCtx)
+		},
+		cli.Disconnect,
+	)
+	defer func() {
+		if pollCancel != nil {
+			pollCancel()
+		}
+		cli.Disconnect()
+	}()
+	if err != nil {
+		return classifyGaiaStartErr(email, err)
 	}
 	showEmoji(emoji)
 	if _, err := cli.FinishGaiaPairing(ctx, sess); err != nil {
-		switch {
-		case errors.Is(err, libgm.ErrIncorrectEmoji):
-			return errors.New("a different emoji was tapped on the phone; run `msgprune pair` to try again")
-		case errors.Is(err, libgm.ErrPairingCancelled):
-			return errors.New("pairing was cancelled on the phone")
-		case errors.Is(err, libgm.ErrPairingTimeout):
-			return errors.New("the phone wasn't confirmed in time; run `msgprune pair` to try again")
-		}
-		return fmt.Errorf("pairing didn't finish: %w", err)
+		return classifyGaiaFinishErr(email, err)
 	}
 	if confirmed != nil {
 		confirmed()
@@ -224,6 +239,71 @@ func PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger,
 	// Give the phone a moment to store the pairing before anything reconnects.
 	time.Sleep(3 * time.Second)
 	return nil
+}
+
+func startGaiaPairingWithRetry(
+	ctx context.Context,
+	log zerolog.Logger,
+	start func(ctx, pollCtx context.Context, attempt int) (string, *libgm.PairingSession, error),
+	disconnect func(),
+) (string, *libgm.PairingSession, context.CancelFunc, error) {
+	for attempt := 0; attempt <= 2; attempt++ {
+		pollCtx, cancel := context.WithCancel(ctx)
+		emoji, sess, err := start(ctx, pollCtx, attempt)
+		if err == nil {
+			return emoji, sess, cancel, nil
+		}
+		if !errors.Is(err, libgm.ErrHadMultipleDevices) || attempt == 2 || ctx.Err() != nil {
+			return "", nil, cancel, err
+		}
+		log.Info().Int("attempt", attempt+1).Msg("Multiple devices on Google account; trying next device")
+		cancel()
+		disconnect()
+	}
+	return "", nil, func() {}, libgm.ErrHadMultipleDevices
+}
+
+func classifyGaiaStartErr(email string, err error) error {
+	switch {
+	case errors.Is(err, libgm.ErrNoDevicesFound):
+		return fmt.Errorf("no phone is linked to %s in Google Messages. On your phone, open Messages, tap your "+
+			"profile picture and make sure Device pairing uses this same Google account", email)
+	case errors.Is(err, libgm.ErrPhoneNotFound):
+		return fmt.Errorf("couldn't find your phone linked to %s in Google Messages (%w). Open Google Messages on your "+
+			"phone, check Device pairing, and try again", email, err)
+	case errors.Is(err, libgm.ErrPhoneInactive):
+		return fmt.Errorf("your phone hasn't been active in Google Messages recently (%w). Unlock your phone, open "+
+			"Google Messages while online, and try again", err)
+	case errors.Is(err, libgm.ErrHadMultipleDevices):
+		return fmt.Errorf("multiple phones are linked to %s in Google Messages and none answered in time (%w). "+
+			"Remove old devices under Messages > Device pairing or try QR pairing", email, err)
+	case errors.Is(err, events.ErrCallerNoPermission):
+		return fmt.Errorf("Google didn't allow pairing for %s (%w). Sign in again with the Google account your phone's "+
+			"Messages uses, or try QR pairing", email, err)
+	case errors.Is(err, libgm.ErrPairingInitTimeout):
+		return fmt.Errorf("your phone didn't answer (%w). Check it's on and online, then run `msgprune pair` again", err)
+	default:
+		return fmt.Errorf("couldn't start pairing: %w", err)
+	}
+}
+
+func classifyGaiaFinishErr(email string, err error) error {
+	switch {
+	case errors.Is(err, libgm.ErrIncorrectEmoji):
+		return errors.New("a different emoji was tapped on the phone; run `msgprune pair` to try again")
+	case errors.Is(err, libgm.ErrPairingCancelled):
+		return errors.New("pairing was cancelled on the phone")
+	case errors.Is(err, libgm.ErrPairingTimeout):
+		return errors.New("the phone wasn't confirmed in time; run `msgprune pair` to try again")
+	case errors.Is(err, libgm.ErrPhoneInactive):
+		return fmt.Errorf("your phone went inactive while pairing (%w). Unlock your phone, open Google Messages, and try again", err)
+	case errors.Is(err, libgm.ErrPhoneNotFound):
+		return fmt.Errorf("couldn't find your phone linked to %s in Google Messages (%w)", email, err)
+	case errors.Is(err, events.ErrCallerNoPermission):
+		return fmt.Errorf("Google didn't allow pairing for %s (%w). Sign in again or try QR pairing", email, err)
+	default:
+		return fmt.Errorf("pairing didn't finish: %w", err)
+	}
 }
 
 func removeSessionFiles(sessionPath string) error {
@@ -267,7 +347,8 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 		notice = func(string) {}
 	}
 	c := &Client{auth: auth, path: sessionPath, log: log, notice: notice,
-		ready: make(chan struct{}), fatal: make(chan error, 4), deleted: make(chan string, 4096)}
+		ready: make(chan struct{}), fatal: make(chan error, 4), deleted: make(chan string, 4096),
+		mediaWaiters: map[string][]chan *gmproto.Message{}}
 	c.cli = libgm.NewClient(auth, nil, log.Hook(&decodeFailures{c: c}), httpClientSettings)
 	c.cli.SetEventHandler(c.handleEvent)
 	if err := c.cli.FetchConfig(ctx); err != nil {
@@ -392,9 +473,14 @@ func (c *Client) handleEvent(evt any) {
 		c.fail(ErrUnpaired)
 	case *events.GaiaLoggedOut:
 		c.fail(ErrSignInEnded)
+	case *events.AccountChange:
+		if c.auth != nil && !c.auth.IsGoogleAccount() && e.GetEnabled() && !e.IsFake {
+			c.fail(ErrSwitchedToGoogle)
+		}
 	case *events.AuthTokenRefreshed:
 		c.save()
 	case *libgm.WrappedMessage:
+		c.notifyMediaWaiters(e.Message)
 		// The phone sends these for new or changed messages, including (it seems) attachments it
 		// uploads after msgprune lists them. Only what kind of update it was is logged, never content.
 		media, withID, withThumb := 0, 0, 0
@@ -463,13 +549,17 @@ func (c *Client) Conversations(ctx context.Context) ([]Conversation, error) {
 	folders := []struct {
 		id   gmproto.ListConversationsRequest_Folder
 		name string
-	}{{gmproto.ListConversationsRequest_INBOX, "inbox"}, {gmproto.ListConversationsRequest_ARCHIVE, "archive"}}
+	}{
+		{gmproto.ListConversationsRequest_INBOX, "inbox"},
+		{gmproto.ListConversationsRequest_ARCHIVE, "archive"},
+		{gmproto.ListConversationsRequest_SPAM_BLOCKED, "spam"},
+	}
 	for _, folder := range folders {
 		var cursor *gmproto.Cursor
 		for page := 0; page < 10_000; page++ {
 			var resp *gmproto.ListConversationsResponse
 			err := c.retry(ctx, "listing conversations", func(ctx context.Context) (err error) {
-				resp, err = c.cli.ListConversations(ctx, &gmproto.ListConversationsRequest{
+				resp, err = c.listConversations(ctx, &gmproto.ListConversationsRequest{
 					Count: conversationPageSize, Folder: folder.id, Cursor: cursor,
 				})
 				return err
@@ -600,10 +690,200 @@ func (c *Client) StillThere(ctx context.Context, msg Message) (bool, error) {
 func (c *Client) DeletedNotices() <-chan string { return c.deleted }
 
 func (c *Client) DownloadMedia(ctx context.Context, m Media) (io.ReadCloser, error) {
-	if len(m.Key) == 0 {
+	if m.ID == "" || len(m.Key) == 0 {
 		return nil, errors.New("no download key for this attachment")
 	}
-	return c.cli.DownloadMedia(ctx, m.ID, m.Key)
+	return c.downloadMediaRaw(ctx, m.ID, m.Key)
+}
+
+func (c *Client) fetchMessages(ctx context.Context, convID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+	if c.fetchMessagesFn != nil {
+		return c.fetchMessagesFn(ctx, convID, count, cursor)
+	}
+	return c.cli.FetchMessages(ctx, convID, count, cursor)
+}
+
+func (c *Client) getFullSizeImage(ctx context.Context, msgID, partID string) (*gmproto.GetFullSizeImageResponse, error) {
+	if c.getFullSizeImageFn != nil {
+		return c.getFullSizeImageFn(ctx, msgID, partID)
+	}
+	return c.cli.GetFullSizeImage(ctx, msgID, partID)
+}
+
+func (c *Client) downloadMediaRaw(ctx context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+	if c.downloadMediaFn != nil {
+		return c.downloadMediaFn(ctx, mediaID, key)
+	}
+	return c.cli.DownloadMedia(ctx, mediaID, key)
+}
+
+func (c *Client) listConversations(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	if c.listConvsFn != nil {
+		return c.listConvsFn(ctx, req)
+	}
+	return c.cli.ListConversations(ctx, req)
+}
+
+func (c *Client) registerMediaWaiter(msgID string) (chan *gmproto.Message, func()) {
+	ch := make(chan *gmproto.Message, 8)
+	c.mediaMu.Lock()
+	if c.mediaWaiters == nil {
+		c.mediaWaiters = map[string][]chan *gmproto.Message{}
+	}
+	c.mediaWaiters[msgID] = append(c.mediaWaiters[msgID], ch)
+	c.mediaMu.Unlock()
+	return ch, func() {
+		c.mediaMu.Lock()
+		defer c.mediaMu.Unlock()
+		list := c.mediaWaiters[msgID]
+		for i, w := range list {
+			if w == ch {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(c.mediaWaiters, msgID)
+		} else {
+			c.mediaWaiters[msgID] = list
+		}
+	}
+}
+
+func (c *Client) notifyMediaWaiters(pm *gmproto.Message) {
+	if pm == nil {
+		return
+	}
+	id := pm.GetMessageID()
+	if id == "" {
+		return
+	}
+	c.mediaMu.Lock()
+	waiters := c.mediaWaiters[id]
+	for _, ch := range waiters {
+		select {
+		case ch <- pm:
+		default:
+		}
+	}
+	c.mediaMu.Unlock()
+}
+
+func findMediaInProto(pm *gmproto.Message, partID string, mediaIndex int) (mediaID string, key []byte, resolvedPartID string) {
+	if pm == nil {
+		return "", nil, ""
+	}
+	var byIndex *gmproto.MessageInfo
+	slot := 0
+	for _, info := range pm.GetMessageInfo() {
+		mc, ok := info.GetData().(*gmproto.MessageInfo_MediaContent)
+		if !ok || mc.MediaContent == nil {
+			continue
+		}
+		if partID != "" && info.GetActionMessageID() == partID {
+			return mc.MediaContent.GetMediaID(), mc.MediaContent.GetDecryptionKey(), info.GetActionMessageID()
+		}
+		if slot == mediaIndex {
+			byIndex = info
+		}
+		slot++
+	}
+	if byIndex != nil {
+		mc := byIndex.GetMediaContent()
+		return mc.GetMediaID(), mc.GetDecryptionKey(), byIndex.GetActionMessageID()
+	}
+	return "", nil, ""
+}
+
+func (c *Client) fetchMessageByID(ctx context.Context, convID, msgID string, msgTime time.Time, attempts int) (*gmproto.Message, error) {
+	cursor := &gmproto.Cursor{LastItemTimestamp: msgTime.UnixMilli() + 1}
+	var resp *gmproto.ListMessagesResponse
+	err := c.try(ctx, "checking attachment", attempts, func(rctx context.Context) (err error) {
+		resp, err = c.fetchMessages(rctx, convID, 10, cursor)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, pm := range resp.GetMessages() {
+		if pm.GetMessageID() == msgID {
+			return pm, nil
+		}
+	}
+	return nil, nil
+}
+
+// DownloadMessageMedia downloads an attachment, asking the phone to upload it on demand via
+// GetFullSizeImage when the cached inventory does not already have a MediaID and decryption key.
+func (c *Client) DownloadMessageMedia(ctx context.Context, msg Message, mediaIndex int, m Media) (io.ReadCloser, error) {
+	if m.ID != "" && len(m.Key) > 0 {
+		return c.DownloadMedia(ctx, m)
+	}
+	partID := m.PartID
+	if partID == "" {
+		pm, err := c.fetchMessageByID(ctx, msg.ConversationID, msg.ID, msg.Time, 3)
+		if err != nil {
+			return nil, err
+		}
+		mediaID, key, resolvedPartID := findMediaInProto(pm, "", mediaIndex)
+		if mediaID != "" && len(key) > 0 {
+			return c.downloadMediaRaw(ctx, mediaID, key)
+		}
+		partID = resolvedPartID
+	}
+	if partID == "" {
+		return nil, errors.New("no download key for this attachment")
+	}
+
+	ch, unregister := c.registerMediaWaiter(msg.ID)
+	defer unregister()
+
+	err := c.retry(ctx, "requesting attachment from phone", func(rctx context.Context) error {
+		_, err := c.getFullSizeImage(rctx, msg.ID, partID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	deadline := time.NewTimer(fullSizeWaitTimeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(fullSizePollInterval)
+	defer poll.Stop()
+
+	for {
+		select {
+		case pm := <-ch:
+			mediaID, key, _ := findMediaInProto(pm, partID, mediaIndex)
+			if mediaID != "" && len(key) > 0 {
+				return c.downloadMediaRaw(ctx, mediaID, key)
+			}
+		case <-poll.C:
+			pm, err := c.fetchMessageByID(ctx, msg.ConversationID, msg.ID, msg.Time, 1)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) ||
+					errors.Is(err, ErrSwitchedToGoogle) || errors.Is(err, ErrConnectionLost) {
+					return nil, err
+				}
+				c.log.Debug().Err(err).Str("msg", msg.ID).Msg("Fallback attachment poll failed; continuing to wait")
+				continue
+			}
+			mediaID, key, _ := findMediaInProto(pm, partID, mediaIndex)
+			if mediaID != "" && len(key) > 0 {
+				return c.downloadMediaRaw(ctx, mediaID, key)
+			}
+		case fatal := <-c.fatal:
+			c.fail(fatal)
+			return nil, fatal
+		case <-deadline.C:
+			return nil, fmt.Errorf("timed out waiting for phone to upload attachment: %w", ErrNoResponse)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (c *Client) Close() error {
@@ -858,7 +1138,7 @@ func writeAuth(path string, auth *libgm.AuthData) error {
 func IsTransient(err error) bool {
 	if err == nil || errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) || errors.Is(err, ErrNotPaired) ||
 		errors.Is(err, ErrSignInRejected) || errors.Is(err, ErrWrongAccount) || errors.Is(err, ErrPairingReplaced) ||
-		errors.Is(err, context.Canceled) {
+		errors.Is(err, ErrSwitchedToGoogle) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, libgm.ErrPhoneNotResponding) || errors.Is(err, ErrNoResponse) || errors.Is(err, ErrConnectionLost) ||
@@ -976,6 +1256,7 @@ func convertMessage(m *gmproto.Message, convID string) Message {
 			mc := d.MediaContent
 			msg.Media = append(msg.Media, Media{
 				ID:       mc.GetMediaID(),
+				PartID:   info.GetActionMessageID(),
 				Key:      mc.GetDecryptionKey(),
 				Name:     mc.GetMediaName(),
 				MimeType: mimeOf(mc),

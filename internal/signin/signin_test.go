@@ -1,6 +1,7 @@
 package signin
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -102,5 +103,81 @@ func TestFromCookiesKeepsOnlyWhatPairingUses(t *testing.T) {
 	all["OSID"] = "line\nbreak"
 	if _, err = FromCookies(all); err == nil {
 		t.Fatal("accepted a value with a line break")
+	}
+}
+
+func TestOptionalCookiesAccepted(t *testing.T) {
+	wantExtra := []string{
+		"__Secure-1PSIDTS",
+		"__Secure-3PSIDTS",
+		"__Secure-1PSID",
+		"__Secure-3PSID",
+		"SIDCC",
+		"__Secure-1PSIDCC",
+		"__Secure-3PSIDCC",
+	}
+	_, extra := Names()
+	for _, name := range wantExtra {
+		if !slices.Contains(extra, name) {
+			t.Fatalf("Names() extra %v missing %s", extra, name)
+		}
+	}
+
+	all := map[string]string{
+		"SID": "s", "HSID": "h", "SSID": "ss", "APISID": "a", "SAPISID": "sa", "OSID": "o",
+		"__Secure-1PSIDTS": "v1", "__Secure-3PSIDTS": "v2", "__Secure-1PSID": "v3",
+		"__Secure-3PSID": "v4", "SIDCC": "v5", "__Secure-1PSIDCC": "v6", "__Secure-3PSIDCC": "v7",
+		"NID": "ignored",
+	}
+	got, err := FromCookies(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 6+len(wantExtra) {
+		t.Fatalf("got %d cookies (%v), want %d", len(got), got, 6+len(wantExtra))
+	}
+	if _, ok := got["NID"]; ok {
+		t.Fatal("NID should not be kept")
+	}
+	for _, name := range wantExtra {
+		if got[name] != all[name] {
+			t.Fatalf("got[%s] = %q, want %q", name, got[name], all[name])
+		}
+	}
+}
+
+func TestWindowsBrowserCandidatesAndAppFlag(t *testing.T) {
+	env := map[string]string{
+		"ProgramFiles":      `C:\Program Files (x86)`,
+		"ProgramW6432":      `C:\Program Files`,
+		"ProgramFiles(x86)": `C:\Program Files (x86)`, // duplicate should be skipped
+		"LocalAppData":      `C:\Users\alice\AppData\Local`,
+	}
+	cands := windowsBrowserCandidates(func(k string) string { return env[k] })
+	if len(cands) != 15 { // 3 unique bases * 5 browsers
+		t.Fatalf("len(cands) = %d, want 15", len(cands))
+	}
+	var hasW6432Chrome, hasChromium, hasVivaldi bool
+	for _, c := range cands {
+		if strings.HasPrefix(c.path, `C:\Program Files`) && !strings.HasPrefix(c.path, `C:\Program Files (x86)`) && c.name == "Google Chrome" {
+			hasW6432Chrome = true
+		}
+		if c.name == "Chromium" && strings.HasSuffix(c.path, "chrome.exe") {
+			hasChromium = true
+		}
+		if c.name == "Vivaldi" && strings.HasSuffix(c.path, "vivaldi.exe") {
+			hasVivaldi = true
+		}
+	}
+	if !hasW6432Chrome || !hasChromium || !hasVivaldi {
+		t.Fatalf("missing expected browser candidates: w6432=%v chromium=%v vivaldi=%v", hasW6432Chrome, hasChromium, hasVivaldi)
+	}
+
+	args := browserLaunchArgs("/tmp/profile")
+	if !slices.Contains(args, "--app="+LoginURL) {
+		t.Fatalf("browserLaunchArgs missing --app=%s: %v", LoginURL, args)
+	}
+	if slices.Contains(args, LoginURL) {
+		t.Fatalf("browserLaunchArgs should not include bare LoginURL: %v", args)
 	}
 }
