@@ -10,11 +10,11 @@ Every component was reviewed against the core problem (freeing Android Messages 
 
 | Component | Decision | Findings & Fixes |
 |---|---|---|
-| **Go `msgprune` + `libgm` (`internal/gm`)** | **Keep & Harden** | RCS media lives inside Google Messages' private storage, unreachable over ADB without root. `libgm` speaks the Messages for Web relay and surfaces `MESSAGE_DELETED` notices. Fixed: added `SPAM_BLOCKED` (`"spam"`) to `Conversations()` alongside `INBOX` and `ARCHIVE`, handled `*events.AccountChange` -> non-transient `ErrSwitchedToGoogle`, retried `libgm.ErrHadMultipleDevices` with `GaiaHackyDeviceSwitcher` 1..2 (disconnecting between attempts), classified `ErrPhoneInactive` / `ErrPhoneNotFound` / `ErrCallerNoPermission`, and fixed `classifyFetchConfigErr` so `context.DeadlineExceeded`, `net.Error`, and HTTP `5xx`/`429` map to `ErrNetwork` instead of `ErrSignInRejected`. |
+| **Go `msgprune` + `libgm` (`internal/gm`)** | **Keep & Harden** | RCS media lives inside Google Messages' private storage, unreachable over ADB without root. `libgm` speaks the Messages for Web relay and surfaces `MESSAGE_DELETED` notices. Fixed: removed dead QR pairing (`PairWithQR`, retired by Google), added `SPAM_BLOCKED` (`"spam"`) to `Conversations()` alongside `INBOX` and `ARCHIVE`, retried `libgm.ErrHadMultipleDevices` with `GaiaHackyDeviceSwitcher` 1..2 (disconnecting between attempts), classified `ErrPhoneInactive` / `ErrPhoneNotFound` / `ErrCallerNoPermission`, and fixed `classifyFetchConfigErr` so `context.DeadlineExceeded`, `net.Error`, and HTTP `5xx`/`429` map to `ErrNetwork` instead of `ErrSignInRejected`. |
 | **On-Demand Media Backup (`GetFullSizeImage`)** | **Fix (Major Gap Closed)** | Older attachments often lack cached `MediaID` + `Key` in the initial scan, which previously prevented backing them up before deletion. Added `Media.PartID` (`ActionMessageID`), `gm.MessageMediaDownloader`, `Client.DownloadMessageMedia` (direct download when cached, legacy-inventory `FetchMessages` lookup if `PartID` is absent, then `GetFullSizeImage` + 60s waiter notified by `*libgm.WrappedMessage` with a 12s fallback `FetchMessages` poll), and `BackupPlan.PhoneUpload` in `prune.CheckBackup`. |
 | **Pacing, Eligibility & Run Integrity (`internal/prune`, `internal/scan`, `cmd/msgprune/run.go`)** | **Fix (Critical Safety)** | Fixed `pacer.silent()` to track `waitingSince` across `sent`/`got`/`expire`/`forget` so slow on-demand backups with empty `outstanding` never false-trigger `silenceStop`. Kept strict `isOnPhoneStatus` allowlist (`1, 2, 11, 100, 108, 109`) + `Type != 3`, `lostAfter` (`10m`) > `silenceStop` (`5m`), `StillThere` checks on `ErrDeleteRefused`, 5 GB disk guard, `.partial` atomic writes, 0-byte rejection, SHA-256 `index.csv`, 5-failure circuit breaker, and `.corrupt-<timestamp>` inventory preservation. Fixed `run.go` to propagate `Verified` and aggregate `DeletedKinds` across mid-run sign-in refreshes, and updated `handleDelete` to report `res.DeletedKinds` on partial runs. |
-| **Sign-In & Browser Extension (`internal/signin`, `cmd/msgprune/extension`)** | **Expand & Polish** | Expanded Google auth cookies from 7 to 13 (6 required: `SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `OSID` plus 7 optional: `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `__Secure-1PSID`, `__Secure-3PSID`, `SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`) in both `internal/signin/signin.go` and `cmd/msgprune/extension/helper.js`, with `*://*.google.com/*` added to `manifest.json`. Added `ProgramW6432`, Chromium, and Vivaldi to Windows `FindBrowser()`, and switched `WithBrowser` to `--app=` + `LoginURL` for a clean popup window. |
-| **Embedded Local Web App & Server (`cmd/msgprune/`)** | **Upgrade** | Added inline QR code pairing (`POST /api/connect/qr`, `qr_svg.go` using `rsc.io/qr` rendered via CSP-safe `data:image/svg+xml`), 1-click Google Sign-In popup (`POST /api/connect/window`, `POST /api/signin/window`), Smart Cleanup Presets, native OS folder picker (`POST /api/pick-folder`) and allowlisted folder opener (`POST /api/open-folder`, `dialogs*.go`), built-in USB mode UI (`#usb-panel` wired to `/api/usb/*`), single-instance browser re-open (`singleinstance.go`, `running.json`), warm obsidian dark + studio paper light themes, and full `Show all` + per-row `Skip`/`Only` conversation actions. Fixed Windows URL launching via `ShellExecuteW` (preserving `#k=`) and Explorer quoting via `SysProcAttr.CmdLine`. |
+| **Sign-In & Browser Extension (`internal/signin`, `cmd/msgprune/extension`)** | **Expand & Polish** | Expanded Google auth cookies from 7 to 13 (6 required: `SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `OSID` plus 7 optional: `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `__Secure-1PSID`, `__Secure-3PSID`, `SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`) in both `internal/signin/signin.go` and `cmd/msgprune/extension/helper.js`, with `*://*.google.com/*` added to `manifest.json`. Added `ProgramW6432`, Chromium, and Vivaldi to Windows `FindBrowser()`, and hardened `WithBrowser` (`--window-size=560,720` with visible HTTPS URL bar + 400ms post-redirect cookie settle). |
+| **Embedded Local Web App & Server (`cmd/msgprune/`)** | **Upgrade** | Made the MV3 browser extension the #1 recommended connect path, with a temporary Google Sign-In window (`POST /api/connect/window`, `POST /api/signin/window`) and manual cURL/clipboard paste as fallbacks (dead QR pairing removed). Added Smart Cleanup Presets, native OS folder picker (`POST /api/pick-folder`) and allowlisted folder opener (`POST /api/open-folder`, `dialogs*.go`), built-in USB mode UI (`#usb-panel` wired to `/api/usb/*`), single-instance browser re-open (`singleinstance.go`, `running.json`), warm obsidian dark + studio paper light themes, and full `Show all` + per-row `Skip`/`Only` conversation actions. Fixed Windows URL launching via `ShellExecuteW` (preserving `#k=`) and Explorer quoting via `SysProcAttr.CmdLine`. |
 | **Built-In Pure-Go USB Engine (`internal/adb`)** | **Add** | Implemented zero-external-dependency Go package `internal/adb` (Go stdlib only) providing `FindADB`, `Doctor`, `Scan`, `LoadScan`/`SaveScan`, `Preview`, `Prune`, and an injectable `Runner` interface. Wired into `/api/usb/{status,doctor,scan,preview,prune}` so non-technical users get Phone Doctor, MMS scanning, and caption-safe MMS part pruning right in the browser UI without installing Python. |
 | **Companion Python CLI (`adb/`) & Cross-Platform E2E (`e2e/`)** | **Keep & Fix Windows** | Fixed Windows CRLF bugs breaking Android/WSL scripts by forcing `newline="\n"` on remote scripts and text pushed to the phone in `adb/src/msgprune/adb.py` and pinning `eol=lf` in `adb/.gitattributes`. Added Windows `adb.exe` search paths and `adb/msgprune-adb.cmd`. Updated `e2e/` and `cmd/msgprune/testdata/extension/e2e.mjs` for Windows (`findChrome`, `findGo`, `findPython`, case-insensitive `APPDATA`/`USERPROFILE` stripping, pure-Python `ctypes` ConPTY for TTY tests, and WSL execution for the POSIX ADB fakephone suite). |
 | **Packaging & Installers (`scripts/`, `.github/workflows/`)** | **Add** | Added SHA-256 verified 1-line installers (`scripts/install.ps1` for Windows, `scripts/install.sh` for macOS/Linux) and macOS `.app` bundle packaging (`msgprune-<tag>-darwin-<arch>-app.zip`) in `.github/workflows/release.yml`. |
@@ -26,7 +26,7 @@ Every component was reviewed against the core problem (freeing Android Messages 
 Android stores message attachments in two separate places depending on transport and app:
 
 1. **Google Messages Wireless Mode (`msgprune` root Go CLI & Web App - AGPL-3.0)**
-   - Connects to Google Messages through Google's Messages for Web relay (`libgm`), via QR code, 1-click sign-in window, optional MV3 browser extension, or pasted cURL.
+   - Connects to Google Messages through Google's Messages for Web relay (`libgm`), via the recommended MV3 browser extension, a temporary Google sign-in window, or pasted cURL.
    - Handles **both RCS and MMS** media-only messages inside Google Messages' private storage (no cable, no root, no phone app).
    - Leaves MMS messages that combine text and an attachment in the same message untouched.
 2. **Built-In USB Cable Mode (`internal/adb` + Web UI USB tab - AGPL-3.0 as part of `msgprune`) & Standalone `msgprune-adb` (`adb/` Python 3.9+ CLI - MIT)**
@@ -40,7 +40,6 @@ Android stores message attachments in two separate places depending on transport
 cmd/msgprune/
 ├── main.go, run.go, keeper.go   # CLI subcommands (app, pair, scan, prune, status, unpair, inspect, version)
 ├── app.go, app/                 # Local 127.0.0.1 HTTP server & zero-build embedded Web UI (Wireless + USB)
-├── qr_svg.go                    # Inline SVG QR code encoder (rsc.io/qr, 4-module quiet zone)
 ├── dialogs.go                   # /api/pick-folder & allowlisted /api/open-folder (canonicalPath)
 ├── dialogs_windows.go           # Windows ShellExecuteW browser open, Explorer quoting, STA FolderBrowserDialog
 ├── dialogs_other.go             # macOS osascript / open & Linux zenity / kdialog / xdg-open
@@ -56,7 +55,7 @@ internal/
 ├── scan/                        # Incremental resumable scanner & atomic inventory.json persistence
 ├── prune/                       # Selection filters, CheckBackup (with PhoneUpload), backupStore, waitingSince pacer, journals
 ├── report/                      # Scan summary formatting & category labels
-├── signin/                      # 13-cookie parser, clipboard, hidden paste, temporary --app= CDP sign-in window
+├── signin/                      # 13-cookie parser, clipboard, hidden paste, temporary CDP sign-in window
 └── ui/                          # Terminal formatting, age/date cutoff parsing, typed confirmation
 
 adb/
@@ -76,7 +75,7 @@ scripts/
 
 - **Wireless (`gm.Backend` + `gm.Source` + `gm.MessageMediaDownloader`):** All application logic in `cmd/msgprune`, `internal/scan`, and `internal/prune` depends only on interfaces in `internal/gm/model.go`. `libgm` is isolated inside `internal/gm/client.go`.
   - `--demo` runs against a synthetic demo phone in `<data-dir>/demo/`.
-  - `--fake-backend` / `--fake-config` (or `MSGPRUNE_FAKE_CONFIG`) runs the full CLI and Web App against stateful `FakeBackend`, simulating QR pairing, 1-click window sign-in cookies, emoji confirmation, cookie expiry, wrong-account errors, pairing replacement, on-demand `GetFullSizeImage` uploads (`OnDemandMsgIDs`), silent-drop vs notice-emitting phones, `ErrDeleteRefused`, and download failures.
+  - `--fake-backend` / `--fake-config` (or `MSGPRUNE_FAKE_CONFIG`) runs the full CLI and Web App against stateful `FakeBackend`, simulating Google Account pairing, window sign-in cookies, emoji confirmation, cookie expiry, wrong-account errors, pairing replacement, on-demand `GetFullSizeImage` uploads (`OnDemandMsgIDs`), silent-drop vs notice-emitting phones, `ErrDeleteRefused`, and download failures.
 - **USB (`adb.Runner` + `adb.Client`):** `internal/adb` takes an injectable `Runner` and `FreeSpace` hook so all 12 Go test suites run 100% offline with zero device attached. `adb/` runs its full CLI against a SQLite-backed shell `fakephone` harness.
 - **Native dialogs (`MSGPRUNE_FAKE_PICK_FOLDER`):** `/api/pick-folder` returns `MSGPRUNE_FAKE_PICK_FOLDER` when set, allowing deterministic offline E2E tests without popping OS dialogs.
 
@@ -110,7 +109,7 @@ scripts/
 ```
   Wireless Mode (Google Messages)
   -------------------------------
-  Connect (QR SVG | 1-Click CDP Window | Extension AES-GCM | cURL Paste)
+  Connect (Extension AES-GCM | Temporary CDP Window | cURL/Clipboard Paste)
         |
         v
   Incremental Scan  -->  INBOX + ARCHIVE + SPAM_BLOCKED -> inventory.json (0600)

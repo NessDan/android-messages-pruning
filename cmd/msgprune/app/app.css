@@ -590,7 +590,7 @@ code {
   margin: 3px 0;
 }
 
-/* ----- Step 1: Connect Options, QR & Jobs ----------------------------------------------------- */
+/* ----- Step 1: Connect Options & Jobs --------------------------------------------------------- */
 
 .featured-way {
   background: var(--well);
@@ -602,43 +602,6 @@ code {
 
 .featured-way .row:first-child {
   margin-top: 0;
-}
-
-.connect-options {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-  margin: 14px 0;
-}
-
-.option-card {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  background: var(--well);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 16px;
-  transition: border-color var(--t) var(--ease);
-}
-
-.option-card:hover {
-  border-color: var(--line-strong);
-}
-
-.option-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.option-head h3 {
-  margin: 0;
-  font-size: 0.96rem;
-  text-transform: none;
-  letter-spacing: -0.02em;
-  color: var(--text);
 }
 
 .tag {
@@ -662,10 +625,18 @@ details.way {
   margin: 12px 0;
 }
 
+details.way.featured {
+  border-color: var(--accent-line);
+}
+
 details.way > summary {
   cursor: pointer;
   font-size: 0.94rem;
   user-select: none;
+}
+
+details.way > summary .tag {
+  margin-left: 6px;
 }
 
 details.way[open] > summary {
@@ -720,37 +691,6 @@ img.shot {
 
 .job-panel .line {
   margin-top: 8px;
-}
-
-.qr-box {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  flex-wrap: wrap;
-  margin: 14px 0;
-}
-
-.qr-frame {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: #FFFFFF;
-  padding: 14px;
-  border-radius: 10px;
-  border: 1px solid rgba(20, 20, 18, 0.14);
-  flex: none;
-}
-
-.qr-frame img {
-  display: block;
-  width: 200px;
-  height: 200px;
-  max-width: 100%;
-}
-
-.qr-steps {
-  flex: 1 1 220px;
-  margin: 0;
 }
 
 .emoji {
@@ -1305,11 +1245,6 @@ footer {
   .bars.wide-labels .bar {
     grid-template-columns: minmax(70px, 8.5em) 1fr minmax(46px, auto);
     gap: 8px;
-  }
-
-  .qr-box {
-    flex-direction: column;
-    align-items: flex-start;
   }
 
   label.field {

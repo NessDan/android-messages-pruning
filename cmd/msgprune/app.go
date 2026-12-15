@@ -144,20 +144,18 @@ type app struct {
 
 // job is one long task: connecting, scanning or deleting. One runs at a time.
 type job struct {
-	Kind      string    `json:"kind"` // pair, scan, delete, usb-scan, usb-prune
-	Running   bool      `json:"running"`
-	Stopped   bool      `json:"stopped,omitempty"`
-	Started   time.Time `json:"started"`
-	Done      int       `json:"done"`
-	Total     int       `json:"total"`
-	Line      string    `json:"line,omitempty"`
-	Email     string    `json:"email,omitempty"`
-	Emoji     string    `json:"emoji,omitempty"`
-	QRSVG     string    `json:"qrSvg,omitempty"`
-	QRAttempt int       `json:"qrAttempt,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	Result    any       `json:"result,omitempty"`
-	cancel    context.CancelFunc
+	Kind    string    `json:"kind"` // pair, scan, delete, usb-scan, usb-prune
+	Running bool      `json:"running"`
+	Stopped bool      `json:"stopped,omitempty"`
+	Started time.Time `json:"started"`
+	Done    int       `json:"done"`
+	Total   int       `json:"total"`
+	Line    string    `json:"line,omitempty"`
+	Email   string    `json:"email,omitempty"`
+	Emoji   string    `json:"emoji,omitempty"`
+	Error   string    `json:"error,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	cancel  context.CancelFunc
 }
 
 type signInAttempt struct {
@@ -198,7 +196,6 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/state", a.handleState)
 	mux.HandleFunc("GET /api/report", a.handleReport)
 	mux.HandleFunc("POST /api/connect", a.handleConnect)
-	mux.HandleFunc("POST /api/connect/qr", a.handleConnectQR)
 	mux.HandleFunc("POST /api/connect/window", a.handleConnectWindow)
 	mux.HandleFunc("POST /api/signin", a.handleSignIn)
 	mux.HandleFunc("POST /api/signin/window", a.handleSignInWindow)
@@ -538,9 +535,6 @@ func friendly(err error) string {
 	case errors.Is(err, gm.ErrNoResponse):
 		return err.Error() + ". If you paired or opened Messages for Web in a browser since, that may have replaced " +
 			"msgprune's connection: use \"Connect again\" in step 1."
-	case errors.Is(err, gm.ErrSwitchedToGoogle):
-		return "Your phone is set to Google Account pairing. Connect with Google Sign-In in step 1, or tap " +
-			"\"Switch to QR pairing\" under Messages > Device pairing on your phone."
 	}
 	return err.Error()
 }
@@ -598,7 +592,7 @@ func (a *app) browserSignIn(ctx context.Context) (map[string]string, error) {
 	}
 	browser, _, ok := findBrowser()
 	if !ok {
-		return nil, errors.New("Couldn't find Chrome, Edge, Brave, Chromium or Vivaldi to open a sign-in window. Use QR pairing or copy the sign-in by hand instead.")
+		return nil, errors.New("Couldn't find Chrome, Edge, Brave, Chromium or Vivaldi to open a sign-in window. Add the msgprune extension or copy the sign-in by hand instead.")
 	}
 	return withBrowser(ctx, browser, nil)
 }
@@ -666,38 +660,6 @@ func (a *app) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	err = a.start("pair", func(ctx context.Context, j *job) (any, error) {
 		return a.pairWithCookies(ctx, j, cookies, req.Again)
-	})
-	if err != nil {
-		jsonError(w, http.StatusConflict, err.Error())
-		return
-	}
-	writeJSON(w, map[string]bool{"ok": true})
-}
-
-func (a *app) handleConnectQR(w http.ResponseWriter, r *http.Request) {
-	if a.c.demo {
-		a.addNotice("The demo phone doesn't need connecting.")
-		writeJSON(w, map[string]bool{"ok": true})
-		return
-	}
-	b := a.c.gmBackend()
-	session := a.c.path("session.json")
-	err := a.start("pair", func(ctx context.Context, j *job) (any, error) {
-		a.update(func() { j.Line = "Generating QR code…" })
-		defer a.update(func() { j.QRSVG = "" })
-		err := b.PairWithQR(ctx, session, a.log, func(code string, attempt int) {
-			svg := qrToSVG(code)
-			a.update(func() {
-				j.QRSVG = svg
-				j.QRAttempt = attempt
-				j.Line = "Scan this QR code with Google Messages on your phone."
-			})
-		}, 10)
-		if err != nil {
-			return nil, err
-		}
-		a.c.signIn.clear()
-		return map[string]string{"mode": "qr"}, nil
 	})
 	if err != nil {
 		jsonError(w, http.StatusConflict, err.Error())

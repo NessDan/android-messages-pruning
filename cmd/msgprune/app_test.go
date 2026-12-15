@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1259,83 +1258,6 @@ func TestAppHandleStateSurfacesCorruptInventoryNoticeOnce(t *testing.T) {
 	}
 }
 
-func TestAppConnectQRGeneratesSVGAndClearsOnCompletion(t *testing.T) {
-	svg := qrToSVG("https://support.google.com/messages/?p=web_computer#?c=TEST_QR")
-	if !strings.HasPrefix(svg, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `) ||
-		!strings.Contains(svg, `shape-rendering="crispEdges"`) ||
-		!strings.Contains(svg, `fill="#ffffff"`) ||
-		!strings.Contains(svg, `<rect x="`) ||
-		!strings.HasSuffix(svg, `</svg>`) {
-		t.Fatalf("unexpected QR SVG: %q", svg[:min(len(svg), 200)])
-	}
-	if qrToSVG("") != "" {
-		t.Fatal("empty code should return empty SVG")
-	}
-	// Verify 4-module quiet zone: no dark rect starts at x < 4 or y < 4.
-	reRect := regexp.MustCompile(`<rect x="(\d+)" y="(\d+)" width="(\d+)" height="1"/>`)
-	matches := reRect.FindAllStringSubmatch(svg, -1)
-	if len(matches) == 0 {
-		t.Fatal("QR SVG has no dark rects")
-	}
-	for _, m := range matches {
-		x, _ := strconv.Atoi(m[1])
-		y, _ := strconv.Atoi(m[2])
-		if x < 4 || y < 4 {
-			t.Fatalf("QR dark rect violated 4-module quiet zone: %v", m[0])
-		}
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	confirm := make(chan struct{})
-	fb, err := gm.NewFakeBackend(t.TempDir(), gm.FakeConfig{FastTimers: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fb.ConfirmCh = confirm
-	c := &common{dataDir: fb.StateDir, fakeBackend: true, backend: fb, fastTimers: true}
-	a, err := newApp(ctx, c, zerolog.Nop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.routes())
-	a.hosts = []string{strings.TrimPrefix(srv.URL, "http://")}
-	t.Cleanup(func() { cancel(); a.jobs.Wait(); srv.Close() })
-	ta := &testApp{T: t, a: a, srv: srv}
-
-	if code := ta.call("POST", "/api/connect/qr", map[string]any{}, nil); code != http.StatusOK {
-		t.Fatalf("POST /api/connect/qr = %d; want 200", code)
-	}
-	var st stateJSON
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ta.call("GET", "/api/state", nil, &st)
-		if st.Job != nil && st.Job.QRSVG != "" && st.Job.QRAttempt == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("QR SVG never appeared in job state: %+v", st.Job)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !strings.HasPrefix(st.Job.QRSVG, `<svg xmlns="http://www.w3.org/2000/svg"`) {
-		t.Fatalf("unexpected job.qrSvg: %q", st.Job.QRSVG)
-	}
-	close(confirm)
-	st = ta.finish()
-	if st.Job.Error != "" {
-		t.Fatalf("QR pair failed: %+v", st.Job)
-	}
-	if st.Job.QRSVG != "" {
-		t.Fatalf("QR SVG was not cleared after completion: len=%d", len(st.Job.QRSVG))
-	}
-	if st.Connection != "paired" {
-		t.Fatalf("connection after QR pair = %q; want paired", st.Connection)
-	}
-	if _, err := os.Stat(c.path("session.json")); err != nil {
-		t.Fatalf("QR session.json missing: %v", err)
-	}
-}
-
 func TestAppConnectWindowAndSignInWindowAndBrowserAvailability(t *testing.T) {
 	oldFind := findBrowser
 	findBrowser = func() (string, string, bool) { return "", "", false }
@@ -1871,13 +1793,6 @@ func TestSingleInstanceReopenProbe(t *testing.T) {
 	removeRunningInstance(dir, info.Instance)
 	if _, err := os.Stat(runningFilePath(dir)); !os.IsNotExist(err) {
 		t.Fatalf("removeRunningInstance failed to remove own file: %v", err)
-	}
-}
-
-func TestFriendlyErrSwitchedToGoogle(t *testing.T) {
-	msg := friendly(fmt.Errorf("wrapped: %w", gm.ErrSwitchedToGoogle))
-	if !strings.Contains(msg, "Google Account pairing") || !strings.Contains(msg, "Switch to QR pairing") {
-		t.Fatalf("unexpected friendly message for ErrSwitchedToGoogle: %q", msg)
 	}
 }
 

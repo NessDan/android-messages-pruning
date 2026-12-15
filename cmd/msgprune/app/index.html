@@ -63,40 +63,19 @@
           <a class="login-link" target="_blank" rel="noreferrer">pick it here</a> first.</p>
       </div>
 
-      <div id="connect-quick" class="connect-options" hidden>
-        <div id="qr-way" class="option-card">
-          <div class="option-head">
-            <h3>Scan QR code</h3>
-            <span class="tag">Direct</span>
-          </div>
-          <p class="hint">Pair with your phone camera, without copying browser cookies or installing an extension.</p>
-          <div class="row">
-            <button type="button" id="qr-go" class="primary">Scan QR code</button>
-          </div>
-        </div>
-        <div id="window-way" class="option-card">
-          <div class="option-head">
-            <h3>Google sign-in window</h3>
-            <span class="tag">1-click</span>
-          </div>
-          <p class="hint">Opens a temporary browser window so you can sign in to Google once and tap the emoji.</p>
-          <div class="row">
-            <button type="button" id="window-go" class="secondary">Open sign-in window</button>
-          </div>
-        </div>
-      </div>
-
-      <details id="helper-setup" class="way" hidden>
-        <summary><b id="helper-setup-title"></b> (once, about a minute)</summary>
-        <p>With the extension, connecting is one click and msgprune stays signed in by itself. Without it, Google ends
-          msgprune's sign-in about every 20 minutes of a long scan or clean-up, and you copy it again each time.</p>
+      <details id="helper-setup" class="way featured" hidden>
+        <summary><b id="helper-setup-title"></b> <span class="tag">Recommended</span></summary>
+        <p>One-minute setup, once. Connecting becomes one click using the Google sign-in this browser already has, and
+          msgprune stays signed in automatically throughout long scans and clean-ups. Without it, Google ends msgprune's
+          sign-in about every 20 minutes while your browser stays open.</p>
         <ol class="steps">
           <li>Open a new tab and go to <code>chrome://extensions</code>
             <button type="button" class="small secondary" data-copy="chrome://extensions">Copy</button>
             (pages can't link there, so paste it into the address bar).</li>
           <li>Turn on <b>Developer mode</b>, at the top right of that page. Chrome needs it because the extension isn't in
             the Chrome Web Store yet.</li>
-          <li>Click <b>Load unpacked</b> and choose this folder (the folder itself, not a copy: msgprune keeps a key
+          <li>Click <b>Show the folder</b> and drag the <code>extension</code> folder onto that <code>chrome://extensions</code>
+            tab — or click <b>Load unpacked</b> and choose this folder (the folder itself, not a copy: msgprune keeps a key
             in it that ties the extension to this msgprune):
             <div class="path"><code id="helper-dir"></code>
               <button type="button" class="small secondary" id="helper-copy-dir">Copy</button>
@@ -104,12 +83,21 @@
             <span class="hint">On a Mac, press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> in the folder dialog and paste the
               copied path, or drag the folder in from the Finder window.</span></li>
           <li>Come back to this tab and press
-            <button type="button" class="small secondary" id="helper-check">I've added it</button></li>
+            <button type="button" class="small primary" id="helper-check">I've added it</button></li>
         </ol>
         <p id="helper-setup-error" class="error" role="alert" hidden></p>
         <p class="hint">The extension can read this browser's Google sign-in, the same thing you'd copy by hand, which
           is why Chrome lists google.com and messages.google.com for it. It hands the sign-in only to this msgprune,
           locked so that nothing else can read it, and only after you allow it each time msgprune starts.</p>
+      </details>
+
+      <details id="window-way" class="way" hidden>
+        <summary><b id="window-title">Or sign in in a separate Google window</b></summary>
+        <p class="hint">Opens a temporary browser window where you sign in to Google once, closes itself automatically,
+          and shows the emoji to tap on your phone. Good for quick runs without installing the extension.</p>
+        <div class="row">
+          <button type="button" id="window-go" class="secondary">Open Google sign-in window</button>
+        </div>
       </details>
 
       <details id="connect-form" class="way" hidden>
@@ -144,23 +132,16 @@
           placeholder="curl 'https://messages.google.com/web/config' …"></textarea>
         <p class="hint">The copied request carries your Google sign-in. It stays on this computer, in msgprune's own
           folder, and is only used to talk to Google Messages.</p>
-        <div class="row"><button type="button" id="connect-go" class="primary">Connect</button></div>
+        <div class="row">
+          <button type="button" id="connect-go" class="primary">Connect</button>
+          <button type="button" id="connect-clipboard" class="secondary">Paste from clipboard &amp; connect</button>
+        </div>
       </details>
 
       <p id="connect-error" class="error" role="alert" hidden></p>
 
       <div id="connect-job" class="job-panel" hidden>
         <p id="connect-line" class="line"></p>
-        <div id="qr-box" class="qr-box" hidden>
-          <div class="qr-frame">
-            <img id="qr-img" width="220" height="220" alt="QR code to scan in Google Messages">
-          </div>
-          <ol class="steps qr-steps">
-            <li>Open <b>Google Messages</b> on your phone.</li>
-            <li>Tap your <b>profile picture</b>, then <b>Device pairing</b>.</li>
-            <li>Tap <b>QR code scanner</b> (or tap <b>Switch to QR pairing</b> first).</li>
-          </ol>
-        </div>
         <div id="emoji" class="emoji" hidden></div>
         <p id="emoji-help" class="hint" hidden>Google Messages on your phone is showing a pairing request with a few emoji
           (open Messages if you don't see it). Tap this one.</p>

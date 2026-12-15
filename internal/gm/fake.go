@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/mautrix-gmessages/pkg/libgm"
-	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
 var _ MessageMediaDownloader = (*Fake)(nil)
@@ -499,10 +497,8 @@ type FakeBackend struct {
 	PairingGone     bool
 	PairingReplaced bool
 	SignInEnded     bool
-	QRMode          bool
 
 	Emoji            string
-	QRCode           string
 	ConfirmCh        <-chan struct{}
 	ConfirmDelay     time.Duration
 	PairErr          error
@@ -528,7 +524,6 @@ type persistedFakeBackend struct {
 	PairingGone     bool              `json:"pairing_gone,omitempty"`
 	PairingReplaced bool              `json:"pairing_replaced,omitempty"`
 	SignInEnded     bool              `json:"sign_in_ended,omitempty"`
-	QRMode          bool              `json:"qr_mode,omitempty"`
 }
 
 func (b *FakeBackend) backendStatePath() string {
@@ -561,7 +556,6 @@ func (b *FakeBackend) loadBackendLocked() error {
 	b.PairingGone = st.PairingGone
 	b.PairingReplaced = st.PairingReplaced
 	b.SignInEnded = st.SignInEnded
-	b.QRMode = st.QRMode
 	return nil
 }
 
@@ -587,7 +581,6 @@ func (b *FakeBackend) saveBackendLocked() error {
 		PairingGone:     b.PairingGone,
 		PairingReplaced: b.PairingReplaced,
 		SignInEnded:     b.SignInEnded,
-		QRMode:          b.QRMode,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -1077,85 +1070,9 @@ func (b *FakeBackend) PairWithGoogle(ctx context.Context, _ string, _ zerolog.Lo
 	b.SignInEnded = false
 	b.PairingGone = false
 	b.PairingReplaced = false
-	b.QRMode = false
 	b.Account = email
 	b.Cookies = maps.Clone(cookies)
 	err = b.saveBackendLocked()
-	b.mu.Unlock()
-	return err
-}
-
-func (b *FakeBackend) PairWithQR(ctx context.Context, sessionPath string, _ zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	if b.NetworkErr != nil {
-		err := fmt.Errorf("%w: %w", ErrNetwork, b.NetworkErr)
-		b.mu.Unlock()
-		return err
-	}
-	code := b.QRCode
-	if code == "" {
-		code = "https://support.google.com/messages/?p=web_computer#?c=FAKE_QR_CODE"
-	}
-	confirmCh := b.ConfirmCh
-	confirmDelay := b.ConfirmDelay
-	pairErr := b.PairErr
-	timeout := b.PairingTimeout
-	cancelled := b.PairingCancelled
-	b.mu.Unlock()
-
-	if maxAttempts <= 0 {
-		maxAttempts = 1
-	}
-	if showQR != nil {
-		showQR(code, 1)
-	}
-	if confirmCh != nil {
-		select {
-		case <-confirmCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	} else if confirmDelay > 0 {
-		t := time.NewTimer(confirmDelay)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		}
-	}
-	switch {
-	case pairErr != nil:
-		return pairErr
-	case cancelled:
-		return errors.New("pairing was cancelled on the phone")
-	case timeout:
-		return errors.New("timed out waiting for the QR code to be scanned; run `msgprune pair` to try again")
-	}
-
-	if sessionPath != "" {
-		auth := libgm.NewAuthData()
-		auth.Browser = &gmproto.Device{}
-		auth.TachyonAuthToken = []byte("fake-qr-token")
-		if err := saveAuth(sessionPath, auth); err != nil {
-			return err
-		}
-		_ = os.Remove(sessionPath + ".ended")
-	}
-
-	b.mu.Lock()
-	b.Paired = true
-	b.ActiveSignIn = true
-	b.SignInEnded = false
-	b.PairingGone = false
-	b.PairingReplaced = false
-	b.QRMode = true
-	b.Account = ""
-	b.Cookies = nil
-	err := b.saveBackendLocked()
 	b.mu.Unlock()
 	return err
 }
@@ -1168,9 +1085,6 @@ func (b *FakeBackend) CheckSignIn(ctx context.Context, _ string, _ zerolog.Logge
 	defer b.mu.Unlock()
 	if !b.Paired {
 		return "", ErrNotPaired
-	}
-	if b.QRMode {
-		return "", errNotGoogleSignIn
 	}
 	email, err := b.resolveEmailLocked(cookies)
 	if err != nil {
@@ -1190,10 +1104,6 @@ func (b *FakeBackend) RefreshSignIn(ctx context.Context, _ string, _ zerolog.Log
 	if !b.Paired {
 		b.mu.Unlock()
 		return "", ErrNotPaired
-	}
-	if b.QRMode {
-		b.mu.Unlock()
-		return "", errNotGoogleSignIn
 	}
 	email, err := b.resolveEmailLocked(cookies)
 	if err != nil {
@@ -1230,9 +1140,6 @@ func (b *FakeBackend) StoreSignIn(_ string, cookies map[string]string) error {
 	if !b.Paired {
 		return ErrNotPaired
 	}
-	if b.QRMode {
-		return nil
-	}
 	if b.Cookies == nil {
 		b.Cookies = map[string]string{}
 	}
@@ -1260,7 +1167,6 @@ func (b *FakeBackend) Unpair(ctx context.Context, sessionPath string, _ zerolog.
 	b.SignInEnded = false
 	b.PairingGone = false
 	b.PairingReplaced = false
-	b.QRMode = false
 	b.Account = ""
 	b.Cookies = nil
 	if err := b.saveBackendLocked(); err != nil && b.UnpairErr == nil {

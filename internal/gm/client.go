@@ -33,7 +33,6 @@ const (
 	conversationPageSize = 100
 	messagePageSize      = 100
 	rpcTimeout           = 90 * time.Second
-	qrLifetime           = 30 * time.Second
 
 	// Requests that take 3-5 seconds on an awake phone can take 20-40 on an idle or busy one.
 	// After a few that slow in a row, msgprune suggests keeping the phone awake (once per run).
@@ -60,9 +59,6 @@ func (LiveBackend) Open(ctx context.Context, sessionPath string, log zerolog.Log
 }
 func (LiveBackend) PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string, cb PairCallbacks) error {
 	return PairWithGoogle(ctx, sessionPath, log, cookies, cb.OnAccount, cb.OnEmoji, cb.OnConfirmed)
-}
-func (LiveBackend) PairWithQR(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
-	return Pair(ctx, sessionPath, log, showQR, maxAttempts)
 }
 func (LiveBackend) CheckSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error) {
 	return CheckSignIn(ctx, sessionPath, log, cookies)
@@ -124,66 +120,6 @@ func classifyFetchConfigErr(err error) error {
 		return fmt.Errorf("%w: %w", ErrNetwork, err)
 	}
 	return fmt.Errorf("%w: %w", ErrSignInRejected, err)
-}
-
-// Pair links msgprune to a phone with a QR code, like Messages for Web, and saves the session.
-// showQR is called with the code to display (a fresh one every 30 seconds).
-func Pair(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error {
-	ctx = log.WithContext(ctx)
-	auth := libgm.NewAuthData()
-	cli := libgm.NewClient(auth, nil, log, httpClientSettings)
-	cli.SetEventHandler(func(evt any) { log.Debug().Type("event", evt).Msg("event while pairing") })
-	paired := make(chan *gmproto.PairedData, 1)
-	callback := func(data *gmproto.PairedData) {
-		select {
-		case paired <- data:
-		default:
-		}
-	}
-	cli.PairCallback.Store(&callback)
-	if err := cli.FetchConfig(ctx); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) {
-			return fmt.Errorf("%w: %w", ErrNetwork, err)
-		}
-		return fmt.Errorf("couldn't reach Google Messages (is this computer online?): %w", err)
-	}
-	pollCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer cli.Disconnect()
-	code, err := cli.StartLogin(pollCtx)
-	if err != nil {
-		return fmt.Errorf("couldn't start pairing: %w", err)
-	}
-	showQR(code, 1)
-	timer := time.NewTimer(qrLifetime)
-	defer timer.Stop()
-	for attempt := 1; ; {
-		select {
-		case <-paired:
-			if err := saveAuth(sessionPath, auth); err != nil {
-				return err
-			}
-			// Give the phone a moment to store the pairing before anything reconnects.
-			time.Sleep(3 * time.Second)
-			return nil
-		case <-timer.C:
-			attempt++
-			if attempt > maxAttempts {
-				return errors.New("timed out waiting for the QR code to be scanned; run `msgprune pair` to try again")
-			}
-			if code, err = cli.RefreshPhoneRelay(); err != nil {
-				return fmt.Errorf("couldn't refresh the QR code: %w", err)
-			}
-			showQR(code, attempt)
-			timer.Reset(qrLifetime)
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 }
 
 // PairWithGoogle links msgprune to the phone through the Google account behind cookies (the
@@ -276,10 +212,10 @@ func classifyGaiaStartErr(email string, err error) error {
 			"Google Messages while online, and try again", err)
 	case errors.Is(err, libgm.ErrHadMultipleDevices):
 		return fmt.Errorf("multiple phones are linked to %s in Google Messages and none answered in time (%w). "+
-			"Remove old devices under Messages > Device pairing or try QR pairing", email, err)
+			"Remove old devices under Messages > Device pairing and try again", email, err)
 	case errors.Is(err, events.ErrCallerNoPermission):
 		return fmt.Errorf("Google didn't allow pairing for %s (%w). Sign in again with the Google account your phone's "+
-			"Messages uses, or try QR pairing", email, err)
+			"Messages uses and try again", email, err)
 	case errors.Is(err, libgm.ErrPairingInitTimeout):
 		return fmt.Errorf("your phone didn't answer (%w). Check it's on and online, then run `msgprune pair` again", err)
 	default:
@@ -300,7 +236,7 @@ func classifyGaiaFinishErr(email string, err error) error {
 	case errors.Is(err, libgm.ErrPhoneNotFound):
 		return fmt.Errorf("couldn't find your phone linked to %s in Google Messages (%w)", email, err)
 	case errors.Is(err, events.ErrCallerNoPermission):
-		return fmt.Errorf("Google didn't allow pairing for %s (%w). Sign in again or try QR pairing", email, err)
+		return fmt.Errorf("Google didn't allow pairing for %s (%w). Sign in again and retry", email, err)
 	default:
 		return fmt.Errorf("pairing didn't finish: %w", err)
 	}
@@ -473,10 +409,6 @@ func (c *Client) handleEvent(evt any) {
 		c.fail(ErrUnpaired)
 	case *events.GaiaLoggedOut:
 		c.fail(ErrSignInEnded)
-	case *events.AccountChange:
-		if c.auth != nil && !c.auth.IsGoogleAccount() && e.GetEnabled() && !e.IsFake {
-			c.fail(ErrSwitchedToGoogle)
-		}
 	case *events.AuthTokenRefreshed:
 		c.save()
 	case *libgm.WrappedMessage:
@@ -865,7 +797,7 @@ func (c *Client) DownloadMessageMedia(ctx context.Context, msg Message, mediaInd
 					return nil, ctx.Err()
 				}
 				if errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) ||
-					errors.Is(err, ErrSwitchedToGoogle) || errors.Is(err, ErrConnectionLost) {
+					errors.Is(err, ErrConnectionLost) {
 					return nil, err
 				}
 				c.log.Debug().Err(err).Str("msg", msg.ID).Msg("Fallback attachment poll failed; continuing to wait")
@@ -898,7 +830,7 @@ func (c *Client) Close() error {
 }
 
 // credentialError: with a Google sign-in, rejected credentials mean the sign-in went stale (the
-// pairing itself is fine); with QR pairing they mean the pairing is gone.
+// pairing itself is fine); otherwise the pairing is no longer valid.
 func (c *Client) credentialError() error {
 	if c.auth.IsGoogleAccount() {
 		return ErrSignInEnded
@@ -1138,7 +1070,7 @@ func writeAuth(path string, auth *libgm.AuthData) error {
 func IsTransient(err error) bool {
 	if err == nil || errors.Is(err, ErrSignInEnded) || errors.Is(err, ErrUnpaired) || errors.Is(err, ErrNotPaired) ||
 		errors.Is(err, ErrSignInRejected) || errors.Is(err, ErrWrongAccount) || errors.Is(err, ErrPairingReplaced) ||
-		errors.Is(err, ErrSwitchedToGoogle) || errors.Is(err, context.Canceled) {
+		errors.Is(err, context.Canceled) {
 		return false
 	}
 	if errors.Is(err, libgm.ErrPhoneNotResponding) || errors.Is(err, ErrNoResponse) || errors.Is(err, ErrConnectionLost) ||

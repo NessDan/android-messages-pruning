@@ -41,10 +41,10 @@ On a Mac, this installs `msgprune.app` into `~/Applications`, clears macOS's dow
 
 ## What's built in
 
-- **3 simple ways to connect** right inside the browser UI:
-  1. **Scan QR code** (easiest - point your phone camera at the QR code on screen, no Google sign-in on your computer, and it never expires during long scans)
-  2. **1-click Google sign-in window** (opens a clean temporary popup window, sign in once, tap the matching emoji on your phone - no Chrome extension or DevTools needed)
-  3. **Optional browser extension** (one-click connect and stays signed in automatically while the tab is open) - plus manual copy/paste as a fallback
+- **Easy Google Account connection** right inside the browser UI:
+  1. **Recommended - built-in browser extension (Chrome, Edge, Brave):** 1-minute one-time setup, uses the Google sign-in your browser already has, connects in one click, and keeps msgprune signed in automatically during multi-hour scans and cleanups
+  2. **Separate Google sign-in window:** opens a temporary browser window to sign in once and tap the matching emoji on your phone (no extension setup needed)
+  3. **Manual fallback (Firefox, Safari, or any browser):** copy the `config?pli=1` request by hand and paste or click **Paste from clipboard & connect**
 - **Smart cleanup presets:** one click to pick **Try 5 oldest videos**, **Videos older than 1 year**, **Photos & videos older than 2 years**, or **6+ months old (backup first)**, plus full filters for kind, age/custom date, pinned chats, group chats, sent/received, RCS/MMS, and searchable Skip/Only conversations.
 - **Native folder picker & on-demand backup before delete:** pick any backup folder with your OS folder chooser (or use the default `~/Pictures/msgprune-backups` folder and open it right from the page). msgprune saves a verified copy of each attachment before deleting it - even older photos and videos are requested straight from your phone (`GetFullSizeImage`) before deletion. If a copy fails, that message stays untouched.
 - **Built-in USB Cable Mode (Phone Doctor & MMS Cleaner):** switch to the **USB / Other Apps** tab at the top of the page. No Python needed. Great for Samsung Messages, non-Google SMS apps, checking where your storage actually lives, and stripping attachments out of old MMS messages that have both a photo and a text caption.
@@ -56,11 +56,11 @@ When msgprune opens in your browser (`http://127.0.0.1:<port>` - only reachable 
 
 ### 1. Connect your phone
 
-Pick whichever option fits you best:
+Google Messages pairs through your Google account (you sign in, then tap a matching emoji on your phone). Pick the option that fits your browser:
 
-- **Scan QR code (easiest):** click **Scan QR code**, then on your phone open **Google Messages > profile picture > Device pairing > QR code scanner** (if your phone is set to Google Account pairing, tap **Switch to QR pairing** first). No Google cookies on your computer, and long runs won't pause to refresh a sign-in.
-- **1-click Google sign-in window:** click **Open sign-in window**, sign in to the same Google account your phone's Messages uses, and tap the matching emoji on your phone. msgprune closes the temporary window and deletes its temp profile right away.
-- **Optional browser extension (Chrome, Edge, Brave):** if you pair with your Google account and have a huge history, the small [msgprune sign-in helper](#the-optional-browser-extension) keeps msgprune signed in automatically while the tab stays open.
+- **Recommended - msgprune browser extension (Chrome, Edge, Brave):** Step 1 walks you through loading the built-in [msgprune sign-in helper](#the-browser-extension-recommended) once (about a minute). After that, connecting is **one click** using the Google account you are already signed into, and the extension keeps msgprune signed in automatically throughout multi-hour scans and cleanups.
+- **Alternative - separate Google sign-in window:** click **Open Google sign-in window**, sign in to the same Google account your phone's Messages uses, and tap the matching emoji on your phone. msgprune closes the temporary window and deletes its temp profile right away.
+- **Fallback (Firefox, Safari, or manual):** expand **Or copy the sign-in by hand** to copy the `config?pli=1` request from DevTools and connect from your clipboard.
 
 <p align="center">
   <img src="docs/images/app-connect.png" width="760" alt="msgprune Step 1 Connect your phone showing one-click connection options">
@@ -112,33 +112,33 @@ Google Messages keeps RCS media in private storage that USB/ADB cannot reach wit
 
 In **Google Messages** mode, msgprune pairs just like Messages for Web and asks your phone to delete the specific media-only messages you picked. In RCS chats every photo or video is its own message separate from the text around it, so your words stay intact. (Old MMS messages that carry a photo and a text caption together are left alone in Google Messages mode - use **USB / Other Apps** mode if you want to strip just the photo part from those.)
 
-## The optional browser extension
+## The browser extension (recommended)
 
-If you use Google Account pairing instead of QR code pairing, your browser rotates its Google sign-in about every 20 minutes while it stays open. The optional **msgprune sign-in helper** extension (Chrome, Edge, Brave) hands msgprune your sign-in in one click and keeps passing fresh ones while msgprune's tab stays open.
+Your browser rotates its Google sign-in about every 20 minutes while it stays open. The built-in **msgprune sign-in helper** extension (Chrome, Edge, Brave) is the easiest way to use msgprune - it uses the Google sign-in your browser already has, connects in one click, and keeps passing fresh sign-ins while msgprune's tab stays open so long scans never stop.
 
 <img src="docs/images/extension-question.png" width="380" align="right" alt="The extension approval dialog asking whether to share your Google sign-in with msgprune on 127.0.0.1">
 
 **Installing it (once, about a minute):**
 
 1. Open `chrome://extensions` and turn on **Developer mode** (top right).
-2. Click **Load unpacked** and choose msgprune's `extension` folder (msgprune has a **Show the folder** button right in Step 1: `%AppData%\msgprune\extension` on Windows, `~/Library/Application Support/msgprune/extension` on Mac, `~/.config/msgprune/extension` on Linux). Pick that folder itself, not a copy - it contains the key tying the extension to your msgprune.
-3. Back in msgprune, click **I've added it**.
+2. Click **Show the folder** in msgprune Step 1 and drag the `extension` folder straight onto `chrome://extensions` - or click **Load unpacked** and choose that folder (`%AppData%\msgprune\extension` on Windows, `~/Library/Application Support/msgprune/extension` on Mac, `~/.config/msgprune/extension` on Linux). Use that folder itself, not a copy - it contains the key tying the extension to your msgprune.
+3. Back in msgprune, click **I've added it**, then click **Connect**.
 
 **Privacy & security:** the extension only reads the Google Messages auth cookies (6 required, 7 optional), never reads or edits web pages, sends nothing anywhere itself, only talks to your local msgprune after proving the 32-byte key in `install.json`, asks you to click **Allow** once per run, and encrypts the cookies with AES-256-GCM so nothing else on your computer can read them. Click **Stop sharing** in the extension popup any time to revoke it.
 
 <br clear="right">
 
 <details>
-<summary><b>Manual fallback: copy the sign-in by hand (no QR, no popup, no extension)</b></summary>
+<summary><b>Manual fallback: copy the sign-in by hand (Firefox, Safari, or no extension)</b></summary>
 <br>
 
-If you'd rather not use QR pairing, the sign-in popup window, or the extension:
+If you are using Firefox or Safari, or would rather not use the extension or sign-in window:
 
 1. Open [this Google sign-in page](https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config) and pick the Google account your phone's Messages uses (it lands on plain text).
 2. Right-click anywhere on the page and click **Inspect**.
 3. Open the **Network** tab and reload (`Ctrl+R` on Windows/Linux, `Cmd+R` on Mac).
 4. Right-click **config?pli=1** at the top of the list and choose **Copy > Copy all as cURL** (in Firefox: **Copy Value > Copy as cURL**).
-5. Paste it into the box under **Copy the sign-in by hand** in msgprune. Once a long scan or cleanup starts, closing that browser window helps the copied sign-in last longer.
+5. Click **Paste from clipboard & connect** (or paste into the box) under **Copy the sign-in by hand** in msgprune. Once a long scan or cleanup starts, closing that browser window helps the copied sign-in last longer.
 
 </details>
 
@@ -188,8 +188,7 @@ Everything the wireless Web App does is also a terminal command, sharing the sam
 ```bash
 msgprune                                       # open the Web App in your browser (default)
 msgprune --demo                                # try the Web App on the built-in demo phone
-msgprune pair --qr                             # pair by scanning a QR code (--png qr.png optional)
-msgprune pair --window                         # pair with the 1-click Google sign-in window
+msgprune pair --window                         # pair with a temporary Google sign-in window
 msgprune pair                                  # pair by copying a cURL request (or --paste)
 msgprune scan                                  # count attachments (resumable, --refresh re-reads all)
 msgprune prune --types video --older-than 2y   # dry-run preview (changes nothing)
@@ -216,7 +215,7 @@ msgprune unpair                                # unlink from your phone and remo
 | `--apply` / `--yes` | Actually delete (`--yes` skips the typed `delete` prompt, CLI only) |
 | `--no-check` | CLI only: trust delete responses at 1/sec without notices or read-back |
 
-Other flags: `app` (`--port N`, `--no-browser`), `pair` (`--force`, `--qr`, `--png FILE`, `--window`, `--paste`), `scan` (`--refresh`, `--top N`, `--workers N`, `--page-size 1..100`), global (`--demo`, `--data-dir DIR`, `--verbose`, `--fake-backend`, `--fake-config SPEC`). For bug reports, `msgprune inspect` prints anonymized attachment metadata with no names, numbers, or text.
+Other flags: `app` (`--port N`, `--no-browser`), `pair` (`--force`, `--window`, `--paste`), `scan` (`--refresh`, `--top N`, `--workers N`, `--page-size 1..100`), global (`--demo`, `--data-dir DIR`, `--verbose`, `--fake-backend`, `--fake-config SPEC`). For bug reports, `msgprune inspect` prints anonymized attachment metadata with no names, numbers, or text.
 
 </details>
 

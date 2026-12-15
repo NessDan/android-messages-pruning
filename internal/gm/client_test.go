@@ -792,59 +792,6 @@ func TestClientConversationsIncludesSpamFolder(t *testing.T) {
 	}
 }
 
-func TestHandleEventAccountChange(t *testing.T) {
-	t.Run("qr_session_enabled_triggers_switched_to_google", func(t *testing.T) {
-		qrAuth := libgm.NewAuthData()
-		c := &Client{auth: qrAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
-		c.handleEvent(&events.AccountChange{
-			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Account: "user@example.com", Enabled: true},
-			IsFake:                        false,
-		})
-		select {
-		case err := <-c.fatal:
-			if !errors.Is(err, ErrSwitchedToGoogle) {
-				t.Fatalf("fatal = %v; want ErrSwitchedToGoogle", err)
-			}
-			if IsTransient(err) {
-				t.Fatal("ErrSwitchedToGoogle must not be transient")
-			}
-		default:
-			t.Fatal("expected ErrSwitchedToGoogle on fatal channel")
-		}
-	})
-
-	t.Run("fake_or_disabled_or_google_session_ignored", func(t *testing.T) {
-		qrAuth := libgm.NewAuthData()
-		cQR := &Client{auth: qrAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
-		cQR.handleEvent(&events.AccountChange{
-			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: true},
-			IsFake:                        true,
-		})
-		cQR.handleEvent(&events.AccountChange{
-			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: false},
-			IsFake:                        false,
-		})
-		select {
-		case err := <-cQR.fatal:
-			t.Fatalf("unexpected fatal error on QR session: %v", err)
-		default:
-		}
-
-		googleAuth := libgm.NewAuthData()
-		googleAuth.DestRegID[0] = 1
-		cGoogle := &Client{auth: googleAuth, log: zerolog.Nop(), fatal: make(chan error, 4)}
-		cGoogle.handleEvent(&events.AccountChange{
-			AccountChangeOrSomethingEvent: &gmproto.AccountChangeOrSomethingEvent{Enabled: true},
-			IsFake:                        false,
-		})
-		select {
-		case err := <-cGoogle.fatal:
-			t.Fatalf("unexpected fatal error on Google session: %v", err)
-		default:
-		}
-	})
-}
-
 func TestClassifyFetchConfigErr(t *testing.T) {
 	cases := []struct {
 		name string

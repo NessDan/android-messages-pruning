@@ -126,16 +126,6 @@ function formatBytes(bytes) {
   return `${v.toFixed(digits)} ${units[i]}`;
 }
 
-function svgToDataUrl(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return "";
-  if (s.startsWith("data:")) return s;
-  const withNs = /^<svg(?![^>]*\bxmlns=)/i.test(s)
-    ? s.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"')
-    : s;
-  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(withNs);
-}
-
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -233,7 +223,6 @@ function render() {
 
 let connectAgain = false;
 let pairSubmitting = false;
-let lastQrSvg = "";
 let opened = ""; // which way to connect was last opened for the person; after that, their own choice stays
 let wasForm = false; // whether the ways to connect were showing at the last look
 
@@ -242,6 +231,7 @@ function renderConnect(s) {
   const demo = s.connection === "demo";
   const connected = s.connection === "paired" || demo;
   const form = !job && !demo && !(connected && !connectAgain); // the ways to connect are showing
+  const offer = !job && !demo && !helper.found && canHaveHelper && !!(s.extension && s.extension.dir);
   $("connect-demo").hidden = !demo;
   $("connect-done").hidden = s.connection !== "paired" || !!job || connectAgain;
   $("unpair-row").hidden = !((s.connection === "paired" || s.connection === "signin-ended") && !demo && !job);
@@ -252,48 +242,57 @@ function renderConnect(s) {
   } else if (helper.found) {
     intro.textContent = "msgprune connects the way Messages for Web does, through your Google account. Press Connect, " +
       "allow the extension to share this browser's sign-in, then tap an emoji on your phone.";
+  } else if (offer) {
+    intro.textContent = "msgprune connects through your Google account, the way Messages for Web does. Add the msgprune " +
+      "extension below for one-click connecting that stays signed in automatically, then tap the matching emoji on your phone.";
   } else {
-    intro.textContent = "msgprune connects the way Messages for Web does. Scan a QR code directly, open a Google sign-in window, " +
-      "or copy this browser's Google sign-in.";
+    intro.textContent = "msgprune connects through your Google account, the way Messages for Web does. Sign in below, " +
+      "then tap the matching emoji on your phone.";
   }
   $("helper-ready").hidden = !form || !helper.found;
   $("helper-go").disabled = busy() || helper.busy;
   $("helper-wait").hidden = !helper.asking;
 
-  // Effortless connection cards: QR code + 1-click Google sign-in window.
-  $("connect-quick").hidden = !form;
-  $("qr-way").hidden = !form;
-  $("qr-go").disabled = busy() || pairSubmitting;
-  const showWindow = form && s.browserAvailable !== false;
-  $("window-way").hidden = !showWindow;
-  $("window-go").disabled = busy() || pairSubmitting;
-
-  // Offer the extension where it would work and isn't there yet.
-  const offer = !job && !demo && !helper.found && canHaveHelper && !!(s.extension && s.extension.dir);
+  // Recommended #1 path in Chromium browsers: the msgprune extension.
   const setup = $("helper-setup");
   setup.hidden = !offer;
   if (offer) {
     $("helper-setup-title").textContent = helper.there ? "Add the msgprune extension again, from this folder"
-      : form ? "Easiest: add the msgprune extension" : "Stay signed in during long runs: add the msgprune extension";
+      : form ? "Add the msgprune browser extension (once, ~1 minute)" : "Stay signed in during long runs: add the msgprune extension";
     $("helper-dir").textContent = s.extension.dir;
     say($("helper-setup-error"), setupError);
   }
+
+  // Secondary Google sign-in window option (no extension needed).
+  const showWindow = form && s.browserAvailable !== false;
+  const windowWay = $("window-way");
+  windowWay.hidden = !showWindow;
+  $("window-go").disabled = busy() || pairSubmitting;
+  $("window-title").textContent = helper.found || offer
+    ? "Or sign in in a separate Google window"
+    : "Sign in in a separate Google window";
+
   const manual = $("connect-form");
   manual.hidden = !form;
-  $("manual-title").textContent = helper.found || offer ? "Or copy the sign-in by hand" : "Copy the sign-in by hand";
+  $("manual-title").textContent = helper.found || offer || showWindow
+    ? "Or copy the sign-in by hand"
+    : "Copy the sign-in by hand";
   // Open the recommended way once; after that, what the person opened stays, also through a
   // pairing that fails (their pasted sign-in is in the hand-copy steps).
   const want = helper.found ? "helper" : offer ? "offer" : "manual";
   if (form && want !== opened) {
     opened = want;
-    manual.open = want === "manual";
     setup.open = want === "offer" || !!setupError;
+    windowWay.open = want === "manual" && showWindow;
+    manual.open = want === "manual";
   } else if (!form && wasForm) {
     setup.open = false; // connected, or connecting: fold the steps away
+    windowWay.open = false;
   }
   wasForm = form;
   $("connect-job").hidden = !job;
   $("connect-go").disabled = busy();
+  $("connect-clipboard").disabled = busy();
   // A pairing that just failed: say so right here, with what's needed for another try still there.
   const last = s.job && s.job.kind === "pair" && !s.job.running ? s.job : null;
   let failed = connectError;
@@ -304,19 +303,9 @@ function renderConnect(s) {
   say($("connect-error"), form ? failed : null);
   if (job) {
     $("connect-line").textContent = job.line || "Working…";
-    const hasQR = !!job.qrSvg;
-    $("qr-box").hidden = !hasQR;
-    if (hasQR && job.qrSvg !== lastQrSvg) {
-      lastQrSvg = job.qrSvg;
-      $("qr-img").src = svgToDataUrl(job.qrSvg);
-    } else if (!hasQR) {
-      lastQrSvg = "";
-    }
     $("emoji").hidden = !job.emoji;
     $("emoji").textContent = job.emoji || "";
     $("emoji-help").hidden = !job.emoji;
-  } else {
-    lastQrSvg = "";
   }
   $("scan").classList.toggle("inactive", !connected && !s.scan);
 }
@@ -1432,23 +1421,6 @@ async function copyText(button, text) {
   setTimeout(() => { if (!quitting) button.textContent = button.dataset.label; }, 1500);
 }
 
-$("qr-go").addEventListener("click", async () => {
-  if (quitting || pairSubmitting || busy()) return;
-  connectError = null;
-  pairSubmitting = true;
-  render();
-  try {
-    await api("connect/qr", {});
-  } catch (e) {
-    if (quitting) return;
-    connectError = e.message;
-  } finally {
-    pairSubmitting = false;
-  }
-  if (quitting) return;
-  refresh();
-});
-
 $("window-go").addEventListener("click", async () => {
   if (quitting || pairSubmitting || busy()) return;
   connectError = null;
@@ -1475,6 +1447,25 @@ $("connect-go").addEventListener("click", async () => {
   } catch (e) {
     if (quitting) return;
     connectError = e.message;
+  }
+  if (quitting) return;
+  refresh();
+});
+
+$("connect-clipboard").addEventListener("click", async () => {
+  if (quitting || busy()) return;
+  connectError = null;
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      throw new Error("This browser doesn't allow direct clipboard paste. Paste into the box above and press Connect.");
+    }
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text) throw new Error("Your clipboard is empty. Copy the request in DevTools first, then try again.");
+    $("connect-paste").value = text;
+    await api("connect", { signin: text, again: connectAgain });
+  } catch (e) {
+    if (quitting) return;
+    connectError = e.message || "Couldn't read the clipboard. Paste into the box above and press Connect.";
   }
   if (quitting) return;
   refresh();

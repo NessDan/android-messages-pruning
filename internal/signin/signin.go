@@ -108,7 +108,8 @@ func browserLaunchArgs(profile string) []string {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--new-window",
-		"--app=" + LoginURL,
+		"--window-size=560,720",
+		LoginURL,
 	}
 }
 
@@ -176,7 +177,21 @@ func WithBrowser(ctx context.Context, browser string, waiting func()) (map[strin
 			return nil, fmt.Errorf("couldn't read cookies from the browser window: %w", err)
 		}
 		if got, missing := pick(all); len(missing) == 0 {
-			_ = send(ctx, conn, id+1, "Browser.close") // closes the window; the profile is deleted after
+			// Give the final config?pli=1 redirect a brief beat to commit optional rotation cookies
+			// (__Secure-1PSIDTS, SIDCC, etc.) before closing the temporary window.
+			select {
+			case <-ctx.Done():
+				_ = cmd.Process.Kill()
+				<-exited
+				return nil, ctx.Err()
+			case <-time.After(400 * time.Millisecond):
+			}
+			if settled, err := browserCookies(ctx, conn, id+1); err == nil {
+				if got2, missing2 := pick(settled); len(missing2) == 0 {
+					got = got2
+				}
+			}
+			_ = send(ctx, conn, id+2, "Browser.close") // closes the window; the profile is deleted after
 			stop()
 			return got, nil
 		}

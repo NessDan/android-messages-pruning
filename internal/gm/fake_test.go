@@ -643,11 +643,8 @@ func TestFakeOnDemandPartIDAndMissingKey(t *testing.T) {
 	}
 }
 
-func TestFakeBackendPairWithQRAndWindowSignInCookies(t *testing.T) {
-	ctx := context.Background()
-	log := zerolog.Nop()
+func TestFakeBackendWindowSignInCookies(t *testing.T) {
 	dir := t.TempDir()
-	session := filepath.Join(dir, "session.json")
 
 	// Default WindowSignInCookies returns standard valid fake cookies.
 	bDefault, err := NewFakeBackend(dir, FakeConfig{ConfirmDelayMs: 15})
@@ -671,50 +668,5 @@ func TestFakeBackendPairWithQRAndWindowSignInCookies(t *testing.T) {
 	gotCustom := bCustom.WindowSignInCookies()
 	if gotCustom["SID"] != "custom-sid" || gotCustom["OSID"] != "custom-osid" {
 		t.Fatalf("custom WindowSignInCookies = %v", gotCustom)
-	}
-
-	// PairWithQR emits expected URL, respects confirmDelayMs, and writes a valid non-Google session.json.
-	var gotCode string
-	var gotAttempt int
-	start := time.Now()
-	if err := bDefault.PairWithQR(ctx, session, log, func(code string, attempt int) {
-		gotCode, gotAttempt = code, attempt
-	}, 3); err != nil {
-		t.Fatalf("PairWithQR: %v", err)
-	}
-	if time.Since(start) < 10*time.Millisecond {
-		t.Fatalf("PairWithQR returned too quickly; confirmDelayMs not honoured")
-	}
-	if gotCode != "https://support.google.com/messages/?p=web_computer#?c=FAKE_QR_CODE" || gotAttempt != 1 {
-		t.Fatalf("showQR got (%q, %d)", gotCode, gotAttempt)
-	}
-	if !bDefault.HasPairing(session) || !bDefault.HasActiveSignIn(session) {
-		t.Fatal("FakeBackend should report HasPairing and HasActiveSignIn after PairWithQR")
-	}
-	if !HasPairing(session) || !HasActiveSignIn(session) {
-		t.Fatal("session.json on disk should report HasPairing and HasActiveSignIn")
-	}
-	auth, err := loadAuth(session)
-	if err != nil {
-		t.Fatalf("loadAuth(session): %v", err)
-	}
-	if auth.IsGoogleAccount() {
-		t.Fatal("QR session.json must have IsGoogleAccount() == false")
-	}
-
-	// PairWithQR respects ctx cancellation while waiting.
-	cancelCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer cancel()
-	bSlow := &FakeBackend{ConfirmDelay: time.Second}
-	if err := bSlow.PairWithQR(cancelCtx, "", log, nil, 1); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("cancelled PairWithQR = %v; want DeadlineExceeded", err)
-	}
-
-	// Unpair cleans up session.json.
-	if err := bDefault.Unpair(ctx, session, log); err != nil {
-		t.Fatalf("Unpair: %v", err)
-	}
-	if _, err := os.Stat(session); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected session.json removed after Unpair, stat=%v", err)
 	}
 }

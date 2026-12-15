@@ -161,7 +161,6 @@ type Backend interface {
 	HasActiveSignIn(sessionPath string) bool
 	Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice Notice) (Source, error)
 	PairWithGoogle(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string, cb PairCallbacks) error
-	PairWithQR(ctx context.Context, sessionPath string, log zerolog.Logger, showQR func(code string, attempt int), maxAttempts int) error
 	CheckSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error)
 	RefreshSignIn(ctx context.Context, sessionPath string, log zerolog.Logger, cookies map[string]string) (string, error)
 	StoreSignIn(sessionPath string, cookies map[string]string) error
@@ -188,7 +187,6 @@ var (
 	ErrSignInNotRecognised = errors.New("Google didn't recognise the sign-in (it may have expired)")
 	ErrWrongAccount        = errors.New("that sign-in is for a different Google account")
 	ErrNetwork             = errors.New("couldn't reach Google Messages")
-	ErrSwitchedToGoogle    = errors.New("your phone is set to Google Account pairing; connect with Google Sign-In, or tap 'Switch to QR pairing' under Device pairing on your phone")
 
 	// Canonical aliases.
 	ErrNoPairing      = ErrNotPaired

@@ -413,54 +413,7 @@ describe("Tier 1 Web App & Chrome Extension", () => {
     }
   });
 
-  it("[web][F5] QR code pairing (#qr-go -> /api/connect/qr) renders #qr-img SVG and pairs offline", async (t) => {
-    if (!requireCap(t, caps, "fakeBackend", "M2")) return;
-    if (!requireCap(t, caps, "fakeFaultInjection", "M2")) return;
-    assert.ok(chromePath, "Chrome executable required");
-    const tmp = makeTempDir("msgprune-t1w-qr-");
-    cleanups.push(() => removeDir(tmp));
-    const cfgPath = join(tmp, "fake-qr.json");
-    writeFileSync(
-      cfgPath,
-      JSON.stringify({ confirmDelayMs: 1200, fastTimers: true }),
-      "utf8"
-    );
-    const srv = await startAppServer(bin, ["--fake-backend", "--data-dir", tmp], {
-      isolatedHome: tmp,
-      env: { MSGPRUNE_FAKE_CONFIG: cfgPath },
-    });
-    const browser = CdpBrowser.launch({ chromePath });
-    try {
-      const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
-      await until("qr-go visible", () => tab.isVisible("qr-go"));
-      await tab.click("qr-go");
-      await until(
-        "qr-img SVG rendered",
-        async () => {
-          if (!(await tab.isVisible("qr-box"))) return false;
-          const src = await tab.run(`document.getElementById("qr-img")?.getAttribute("src") || ""`);
-          return src.startsWith("data:image/svg+xml") ? src : false;
-        },
-        10000
-      );
-      const src = await tab.run(`document.getElementById("qr-img").getAttribute("src")`);
-      const svgText = decodeURIComponent(src.slice(src.indexOf(",") + 1));
-      assert.match(svgText, /<svg\b/);
-      assert.match(svgText, /<rect\b/);
-      await until(
-        "Phone connected after QR pairing",
-        async () => (await tab.text("connection")) === "Phone connected",
-        15000
-      );
-      assert.ok(await tab.isVisible("connect-done"));
-      tab.assertNoUncaughtErrors();
-    } finally {
-      await browser.close();
-      await srv.stop();
-    }
-  });
-
-  it("[web][F5] 1-click Google Sign-In Window (#window-go -> /api/connect/window) pairs offline", async (t) => {
+  it("[web][F5] Google Sign-In Window (#window-go -> /api/connect/window) pairs offline and QR pairing is absent", async (t) => {
     if (!requireCap(t, caps, "fakeBackend", "M2")) return;
     assert.ok(chromePath, "Chrome executable required");
     const tmp = makeTempDir("msgprune-t1w-win-");
@@ -479,8 +432,15 @@ describe("Tier 1 Web App & Chrome Extension", () => {
     try {
       const st = await apiFetch(srv.baseUrl, srv.key, "state");
       assert.equal(st.json.browserAvailable, true);
+      const qrRes = await apiFetch(srv.baseUrl, srv.key, "connect/qr", { method: "POST", body: {} });
+      assert.ok(
+        qrRes.status === 404 || qrRes.status === 405,
+        `retired /api/connect/qr route must return 404 or 405, got ${qrRes.status}`
+      );
       const tab = await browser.openTab(`${srv.baseUrl}/#k=${srv.key}`);
       await until("window-go visible", () => tab.isVisible("window-go"));
+      assert.equal(await tab.run(`document.getElementById("qr-go")`), null, "qr-go must not exist");
+      assert.equal(await tab.run(`document.getElementById("qr-way")`), null, "qr-way must not exist");
       await tab.click("window-go");
       await until(
         "Phone connected after window sign-in",

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -17,9 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mdp/qrterminal/v3"
 	"github.com/rs/zerolog"
-	"rsc.io/qr"
 
 	"github.com/NessDan/android-messages-pruning/internal/gm"
 	"github.com/NessDan/android-messages-pruning/internal/prune"
@@ -29,7 +26,7 @@ import (
 	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
 
-var version = "0.2.0"
+var version = "0.2.1"
 
 const usage = `msgprune: free up space in Google Messages by deleting photos and videos,
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.
@@ -289,8 +286,6 @@ func cmdPair(ctx context.Context, args []string) error {
 	force := fs.Bool("force", false, "pair again even if already paired")
 	window := fs.Bool("window", false, "instead, sign in to Google in a separate temporary browser window msgprune opens")
 	paste := fs.Bool("paste", false, "paste the copied request into the terminal instead of reading it from the clipboard")
-	qrMode := fs.Bool("qr", false, "use the older QR-code pairing (only if your phone still shows \"QR code scanner\")")
-	png := fs.String("png", "", "with --qr: also save the QR code as a PNG image at this path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -306,9 +301,6 @@ func cmdPair(ctx context.Context, args []string) error {
 	log, closeLog := c.logger()
 	defer closeLog()
 	b := c.gmBackend()
-	if *qrMode {
-		return pairWithQR(ctx, b, session, log, *png)
-	}
 	var reuse map[string]string
 	if b.HasPairing(session) && !*force {
 		// Already paired: just give the pairing a fresh sign-in (no emoji), and check it still works.
@@ -565,52 +557,6 @@ func demoPair() {
 	fmt.Println()
 	pairedMessage()
 	fmt.Println("(Demo: nothing was opened or paired. Try: msgprune --demo scan)")
-}
-
-func pairWithQR(ctx context.Context, b gm.Backend, session string, log zerolog.Logger, png string) error {
-	tty := ui.IsTerminal(os.Stdout)
-	show := func(code string, attempt int) {
-		pairScreen(code, attempt, tty)
-		fmt.Printf("A new code appears every 30 seconds (this is code %d). Ctrl-C to cancel.\n", attempt)
-		if png != "" {
-			if img, err := qr.Encode(code, qr.L); err == nil {
-				img.Scale = 8
-				_ = os.WriteFile(png, img.PNG(), 0o600)
-				fmt.Printf("The code is also saved as an image: %s\n", png)
-			}
-		}
-	}
-	if err := b.PairWithQR(ctx, session, log, show, 10); err != nil {
-		return err
-	}
-	if tty {
-		fmt.Print("\033[2J\033[H")
-	}
-	pairedMessage()
-	return nil
-}
-
-func pairScreen(code string, attempt int, clear bool) {
-	if clear {
-		fmt.Print("\033[2J\033[H") // clear the screen for each fresh code
-	}
-	fmt.Println("Link msgprune to your phone, the same way Messages for Web links:")
-	fmt.Println()
-	fmt.Println("  1. On your phone, open Google Messages.")
-	fmt.Println("  2. Tap your profile picture (top right), then Device pairing.")
-	fmt.Println("  3. Tap QR code scanner and point it at this code:")
-	fmt.Println()
-	printQR(code)
-}
-
-// printQR draws the code in white-on-black blocks so it scans on light and dark terminals alike.
-func printQR(code string) {
-	var buf bytes.Buffer
-	qrterminal.GenerateHalfBlock(code, qrterminal.L, &buf)
-	for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
-		fmt.Printf("  \033[97;40m%s\033[0m\n", line)
-	}
-	fmt.Println()
 }
 
 // ----- scan ---------------------------------------------------------------------------------------

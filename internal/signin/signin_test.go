@@ -146,7 +146,7 @@ func TestOptionalCookiesAccepted(t *testing.T) {
 	}
 }
 
-func TestWindowsBrowserCandidatesAndAppFlag(t *testing.T) {
+func TestWindowsBrowserCandidatesAndLaunchArgs(t *testing.T) {
 	env := map[string]string{
 		"ProgramFiles":      `C:\Program Files (x86)`,
 		"ProgramW6432":      `C:\Program Files`,
@@ -174,10 +174,13 @@ func TestWindowsBrowserCandidatesAndAppFlag(t *testing.T) {
 	}
 
 	args := browserLaunchArgs("/tmp/profile")
-	if !slices.Contains(args, "--app="+LoginURL) {
-		t.Fatalf("browserLaunchArgs missing --app=%s: %v", LoginURL, args)
+	if !slices.Contains(args, LoginURL) {
+		t.Fatalf("browserLaunchArgs missing LoginURL %s: %v", LoginURL, args)
 	}
-	if slices.Contains(args, LoginURL) {
-		t.Fatalf("browserLaunchArgs should not include bare LoginURL: %v", args)
+	if !slices.Contains(args, "--window-size=560,720") {
+		t.Fatalf("browserLaunchArgs missing --window-size=560,720: %v", args)
+	}
+	if slices.Contains(args, "--app="+LoginURL) {
+		t.Fatalf("browserLaunchArgs must not use --app= (hides HTTPS address bar and can bounce cross-origin redirects): %v", args)
 	}
 }
