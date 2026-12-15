@@ -34,7 +34,7 @@ jobs:
             bin="msgprune"; [ "$os" = windows ] && bin="msgprune.exe"
             mkdir -p "build/$name"
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "build/$name/$bin" ./cmd/msgprune
+              -ldflags "-s -w -X main.version=${ver}" -o "build/$name/$bin" ./cmd/msgprune
             cp README.md LICENSE "build/$name/"
             if [ "$os" = windows ]; then
               (cd build && zip -qr "../dist/$name.zip" "$name")
