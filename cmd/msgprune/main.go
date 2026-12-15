@@ -26,7 +26,7 @@ import (
 	"github.com/NessDan/android-messages-pruning/internal/ui"
 )
 
-var version = "0.2.1"
+var version = "0.2.2"
 
 const usage = `msgprune: free up space in Google Messages by deleting photos and videos,
 keeping every message that has text. Connects like Messages for Web; nothing to install on the phone.

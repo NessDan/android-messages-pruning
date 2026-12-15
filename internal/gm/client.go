@@ -302,7 +302,11 @@ func Open(ctx context.Context, sessionPath string, log zerolog.Logger, notice No
 	} else if auth.IsGoogleAccount() && c.cli.Config.GetDeviceInfo().GetEmail() == "" {
 		return nil, ErrSignInEnded
 	}
-	if err := c.cli.Connect(ctx); err != nil {
+	// Connect using a logger-carrying background context rather than the caller's job context so
+	// canceling a scan/prune job lets Client.Close() call c.cli.Disconnect() cleanly (setting libgm's
+	// stopLongPolling flag first) instead of aborting ReceiveMessages mid-request and blocking for
+	// libgm's 10-second retry sleep.
+	if err := c.cli.Connect(log.WithContext(context.Background())); err != nil {
 		if isCredentialError(err) {
 			return nil, c.credentialError()
 		}

@@ -296,9 +296,15 @@ describe("Tier 1 Web App & Chrome Extension", () => {
       assert.equal(await tab.run(`document.getElementById("confirm-go").disabled`), true);
       await tab.setInput("confirm-word", "wrong");
       assert.equal(await tab.run(`document.getElementById("confirm-go").disabled`), true);
+      // Cancel button must be type="button" so pressing Enter after typing 'delete' submits Delete, not Cancel.
+      assert.equal(
+        await tab.run(`document.getElementById("confirm-cancel").getAttribute("type")`),
+        "button"
+      );
       await tab.setInput("confirm-word", "delete");
       assert.equal(await tab.run(`document.getElementById("confirm-go").disabled`), false);
-      await tab.click("confirm-go");
+      // Submitting the form (equivalent to pressing Enter in #confirm-word) must confirm and run deletion.
+      await tab.run(`document.querySelector("#confirm form").requestSubmit()`);
 
       await until("delete-result visible", () => tab.isVisible("delete-result"), 20000);
       assert.match(await tab.text("delete-result"), /Deleted .* No message with text was touched/);

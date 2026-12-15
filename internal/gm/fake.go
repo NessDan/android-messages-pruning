@@ -44,12 +44,13 @@ type Fake struct {
 
 	PageSize int
 	// Test knobs.
-	RefuseDeletes bool // DeleteMessage fails with ErrDeleteRefused
-	IgnoreDeletes bool // DeleteMessage says yes but the message stays (StillThere keeps finding it)
-	FailAfter     int  // if > 0, every delete after this many fails
-	Deletes       int  // successful DeleteMessage calls
-	Pages         int  // pages of messages served
-	StopAfter     int  // if > 0, asking for more pages than this fails with ErrNoResponse
+	RefuseDeletes      bool // DeleteMessage fails with ErrDeleteRefused
+	IgnoreDeletes      bool // DeleteMessage says yes but the message stays (StillThere keeps finding it)
+	IgnoreDeletesAfter int  // if > 0, deletes after this many say yes without removing the message
+	FailAfter          int  // if > 0, every delete after this many fails
+	Deletes            int  // successful DeleteMessage calls
+	Pages              int  // pages of messages served
+	StopAfter          int  // if > 0, asking for more pages than this fails with ErrNoResponse
 	// MessagesErr / FailMessagesAfter allow injecting errors (such as ErrSignInEnded) during scan.
 	MessagesErr       error
 	FailMessagesAfter int
@@ -247,7 +248,7 @@ func (f *Fake) DeleteMessage(ctx context.Context, msg Message) error {
 		return ErrDeleteRefused
 	}
 	f.Deletes++
-	if f.IgnoreDeletes {
+	if f.IgnoreDeletes || (f.IgnoreDeletesAfter > 0 && f.Deletes > f.IgnoreDeletesAfter) {
 		return nil
 	}
 	f.deleted[msg.ID] = true

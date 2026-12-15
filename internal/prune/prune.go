@@ -681,6 +681,7 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 	refused, failed, saveFailed := 0, 0, 0 // in a row
 	canVerify := false                     // byReadBack: the read-back has found a message, so it can confirm deletions
 	unseen := 0                            // byReadBack: messages it didn't find before that
+	reconciledViaReadBack := false         // byNotices: push notices paused (e.g. locked screen) and StillThere reconciled them
 
 	accept := func(c Candidate, info map[string]any) {
 		res.Deleted++
@@ -690,6 +691,28 @@ func Apply(ctx context.Context, cands []Candidate, o Options) (res Result, err e
 		if o.SaveInv != nil && res.Deleted%25 == 0 && time.Since(lastInvSave) >= 5*time.Second {
 			_ = o.SaveInv()
 			lastInvSave = time.Now()
+		}
+	}
+	// unaccept reverses accept when StillThere confirms the phone never actually removed a message.
+	unaccept := func(c Candidate) {
+		found := false
+		for _, m := range c.Conv.Items {
+			if m.ID == c.Msg.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			c.Conv.Items = append(c.Conv.Items, c.Msg)
+		}
+		for j := len(accepted) - 1; j >= 0; j-- {
+			if accepted[j].Msg.ID == c.Msg.ID {
+				accepted = append(accepted[:j], accepted[j+1:]...)
+				if res.Deleted > 0 {
+					res.Deleted--
+				}
+				break
+			}
 		}
 	}
 	confirmed := func(n int) {
@@ -786,10 +809,137 @@ loop:
 		gone := false
 		switch {
 		case mode == byNotices:
+			// reconcileOutstanding probes unconfirmed deletions via StillThere when push notices
+			// stop arriving (e.g. Android screen locked): confirms already-deleted messages,
+			// retries still-present messages once, and restores persistently undeleted items to
+			// inventory.json before stopping.
+			reconcileOutstanding := func() (bool, error) {
+				if o.NoCheck || len(p.outstanding) == 0 {
+					return false, nil
+				}
+				sawPresent := false
+				for _, id := range p.oldestIDs() {
+					if n := p.take(); n > 0 {
+						confirmed(n)
+					}
+					if !sawPresent && len(p.outstanding) <= cfg.resumeBelow && !p.silent() {
+						break
+					}
+					d, ok := p.outstanding[id]
+					if !ok {
+						continue
+					}
+					show(i, fmt.Sprintf("%s · checking unconfirmed deletions on your phone (%d left)", head, len(p.outstanding)))
+					asked := time.Now()
+					present, checkErr := o.Source.StillThere(ctx, d.cand.Msg)
+					if ctx.Err() != nil {
+						res.Interrupted = true
+						return true, nil
+					}
+					if checkErr != nil {
+						if signedOut(checkErr) {
+							progress.Done("")
+							journal("connection_lost", merge(d.info, map[string]any{"error": checkErr.Error()}))
+							return false, checkErr
+						}
+						return false, nil
+					}
+					if time.Since(asked) > cfg.slowReadBack {
+						return false, nil
+					}
+					if !present {
+						if p.got(id) {
+							confirmed(1)
+							reconciledViaReadBack = true
+							journal("confirmed_readback", d.info)
+						}
+						continue
+					}
+					sawPresent = true
+					reconciledViaReadBack = true
+					if !d.retried {
+						delErr := o.Source.DeleteMessage(ctx, d.cand.Msg)
+						if ctx.Err() != nil {
+							res.Interrupted = true
+							return true, nil
+						}
+						if delErr != nil {
+							if signedOut(delErr) {
+								progress.Done("")
+								journal("connection_lost", merge(d.info, map[string]any{"error": delErr.Error()}))
+								return false, delErr
+							}
+							if errors.Is(delErr, gm.ErrDeleteRefused) {
+								still, rerr := o.Source.StillThere(ctx, d.cand.Msg)
+								if ctx.Err() != nil {
+									res.Interrupted = true
+									return true, nil
+								}
+								if rerr == nil && !still {
+									if p.got(id) {
+										confirmed(1)
+										reconciledViaReadBack = true
+										journal("confirmed_readback", d.info)
+									}
+									continue
+								}
+							}
+						} else {
+							d.sent = time.Now()
+							d.retried = true
+							p.outstanding[id] = d
+							p.waitingSince = d.sent
+							journal("retried_delete", d.info)
+						}
+						continue
+					}
+					if time.Since(d.sent) >= cfg.stillThereGrace {
+						restored := 0
+						for _, remID := range p.oldestIDs() {
+							rd, exists := p.outstanding[remID]
+							if !exists {
+								continue
+							}
+							remPresent := remID == id
+							if !remPresent {
+								pStill, pErr := o.Source.StillThere(ctx, rd.cand.Msg)
+								if pErr == nil && !pStill {
+									if p.got(remID) {
+										confirmed(1)
+										reconciledViaReadBack = true
+										journal("confirmed_readback", rd.info)
+									}
+									continue
+								}
+								remPresent = true
+							}
+							if remPresent {
+								unaccept(rd.cand)
+								p.forget(remID)
+								journal("restored_unconfirmed", rd.info)
+								restored++
+							}
+						}
+						return false, fmt.Errorf("%w: the phone accepted %s without removing them (restored to your scan list); "+
+							"unlock Google Messages on your phone and try again", ErrStopped, ui.Plural(restored, "deletion", "deletions"))
+					}
+				}
+				return false, nil
+			}
 			if p.silent() {
-				progress.Done("")
-				return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
-					"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+				interrupted, rerr := reconcileOutstanding()
+				if interrupted {
+					break loop
+				}
+				if rerr != nil {
+					progress.Done("")
+					return res, rerr
+				}
+				if p.silent() {
+					progress.Done("")
+					return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
+						"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+				}
 			}
 			for _, d := range p.expire() {
 				journal("unconfirmed", d.info)
@@ -797,24 +947,35 @@ loop:
 			if len(p.outstanding) > cfg.maxBehind {
 				journal("paused", map[string]any{"unconfirmed": len(p.outstanding)})
 			}
+			pauseIdle := time.Now()
 			for len(p.outstanding) > cfg.maxBehind || p.silent() {
 				if p.silent() {
-					progress.Done("")
-					return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
-						"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+					interrupted, rerr := reconcileOutstanding()
+					if interrupted {
+						break loop
+					}
+					if rerr != nil {
+						progress.Done("")
+						return res, rerr
+					}
+					if p.silent() {
+						progress.Done("")
+						return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
+							"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
+					}
+					pauseIdle = time.Now()
+					if len(p.outstanding) <= cfg.resumeBelow {
+						break
+					}
 				}
 				show(i, fmt.Sprintf("%s · letting the phone catch up (%d unconfirmed)", head, len(p.outstanding)))
 				select {
 				case id := <-p.notices:
 					if p.got(id) {
 						confirmed(1)
+						pauseIdle = time.Now()
 					}
 				case <-time.After(cfg.noticeTick):
-					if p.silent() {
-						progress.Done("")
-						return res, fmt.Errorf("%w: the phone hasn't confirmed a deletion for %s, so msgprune stopped. "+
-							"Run the same command again later to carry on", ErrStopped, ui.Duration(cfg.silenceStop))
-					}
 					for _, d := range p.expire() {
 						journal("unconfirmed", d.info)
 					}
@@ -824,6 +985,20 @@ loop:
 				}
 				if len(p.outstanding) <= cfg.resumeBelow {
 					break
+				}
+				if !o.NoCheck && len(p.outstanding) > cfg.maxBehind && time.Since(pauseIdle) >= cfg.reconcileWait {
+					interrupted, rerr := reconcileOutstanding()
+					if interrupted {
+						break loop
+					}
+					if rerr != nil {
+						progress.Done("")
+						return res, rerr
+					}
+					pauseIdle = time.Now()
+					if len(p.outstanding) <= cfg.resumeBelow {
+						break
+					}
 				}
 			}
 		case mode == unchecked:
@@ -927,7 +1102,7 @@ loop:
 		switch mode {
 		case learning:
 			// Does this phone confirm deletions with notices? The first one tells.
-			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
+			p.sent(c.Msg.ID, pending{sent: time.Now(), cand: c, info: info})
 			n, ok := p.waitFor(ctx, c.Msg.ID, cfg.firstNotice, confirming)
 			confirmed(n)
 			if ok {
@@ -961,7 +1136,7 @@ loop:
 			accept(c, info)
 			journal("checking", map[string]any{"by": "read-back"})
 		case byNotices:
-			p.sent(c.Msg.ID, pending{sent: time.Now(), info: info})
+			p.sent(c.Msg.ID, pending{sent: time.Now(), cand: c, info: info})
 			accept(c, info)
 			pacedCount++
 			n, _ := p.waitFor(ctx, c.Msg.ID, cfg.noticeWait, confirming)
@@ -991,6 +1166,7 @@ loop:
 	// Wait for the last notices, for as long as they keep coming (up to finishWait between two).
 	if mode == byNotices && !res.Interrupted {
 		deadline := time.Now().Add(cfg.finishWait)
+		finishIdle := time.Now()
 	wait:
 		for len(p.outstanding) > 0 && time.Now().Before(deadline) {
 			show(len(cands), fmt.Sprintf("Deleted %s/%s · waiting for the phone to confirm the last %d",
@@ -1000,8 +1176,30 @@ loop:
 				if p.got(id) {
 					confirmed(1)
 					deadline = time.Now().Add(cfg.finishWait) // still coming: keep waiting
+					finishIdle = time.Now()
 				}
 			case <-time.After(cfg.noticeTick):
+				if reconciledViaReadBack && !o.NoCheck && time.Since(finishIdle) >= cfg.reconcileWait {
+					for _, id := range p.oldestIDs() {
+						d, ok := p.outstanding[id]
+						if !ok {
+							continue
+						}
+						present, checkErr := o.Source.StillThere(ctx, d.cand.Msg)
+						if ctx.Err() != nil {
+							res.Interrupted = true
+							break wait
+						}
+						if checkErr != nil {
+							break
+						}
+						if !present && p.got(id) {
+							confirmed(1)
+							journal("confirmed_readback", d.info)
+						}
+					}
+					finishIdle = time.Now()
+				}
 			case <-ctx.Done():
 				res.Interrupted = true
 				break wait

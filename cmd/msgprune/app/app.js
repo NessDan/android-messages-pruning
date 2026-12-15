@@ -137,12 +137,12 @@ function el(tag, attrs, ...children) {
   return e;
 }
 
-function showAlert(msg) {
+function showAlert(msg, forceScroll) {
   const a = $("alert");
   const changed = (msg || "") !== a.textContent;
   a.textContent = msg || "";
   a.hidden = !msg;
-  if (msg && changed) a.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
+  if (msg && (changed || forceScroll)) a.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
 }
 
 // ----- state --------------------------------------------------------------------------------------
@@ -1321,7 +1321,19 @@ $("usb-delete-go").addEventListener("click", () => {
   $("usb-confirm-what").textContent = `${plural(usbPreviewCount, "attachment", "attachments")} (${formatBytes(usbPreviewBytes)})`;
   $("usb-confirm-word").value = "";
   $("usb-confirm-go").disabled = true;
+  $("usb-confirm").returnValue = "";
   $("usb-confirm").showModal();
+  $("usb-confirm-word").focus();
+});
+
+$("usb-confirm-cancel").addEventListener("click", () => {
+  $("usb-confirm").close("cancel");
+});
+
+$("usb-confirm").querySelector("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if ($("usb-confirm-word").value.trim().toLowerCase() !== "delete") return;
+  $("usb-confirm").close("ok");
 });
 
 $("usb-confirm-word").addEventListener("input", (e) => {
@@ -1344,6 +1356,7 @@ async function act(fn) {
   } catch (e) {
     if (quitting) return;
     actionError = e.message;
+    showAlert(actionError, true);
   }
   if (quitting) return;
   refresh();
@@ -1527,7 +1540,17 @@ $("delete-go").addEventListener("click", () => {
   $("confirm-what").textContent = plural(previewCount, "message", "messages");
   $("confirm-word").value = "";
   $("confirm-go").disabled = true;
+  $("confirm").returnValue = "";
   $("confirm").showModal();
+  $("confirm-word").focus();
+});
+$("confirm-cancel").addEventListener("click", () => {
+  $("confirm").close("cancel");
+});
+$("confirm").querySelector("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if ($("confirm-word").value.trim().toLowerCase() !== "delete") return;
+  $("confirm").close("ok");
 });
 $("confirm-word").addEventListener("input", (e) => {
   $("confirm-go").disabled = e.target.value.trim().toLowerCase() !== "delete";

@@ -2,6 +2,7 @@ package prune
 
 import (
 	"context"
+	"sort"
 	"time"
 )
 
@@ -13,14 +14,15 @@ import (
 // without waiting made the notices fall minutes behind, and every other request then waited
 // behind them for hours.
 var (
-	noticeWait  = time.Second      // wait this long for each deletion's notice, then go on
-	maxBehind   = 25               // more unconfirmed deletions than this: pause until the phone catches up
-	resumeBelow = 5                // ... to this many
-	lostAfter   = 10 * time.Minute // a notice that hasn't come by then won't: that deletion stays unconfirmed
-	silenceStop = 5 * time.Minute  // no notice at all for this long, with deletions unconfirmed: stop
-	firstNotice = 30 * time.Second // no notice for the first deletion by then: the phone doesn't send them
-	finishWait  = 30 * time.Second // at the end, how long to wait for notices still on their way
-	noticeTick  = time.Second      // how often the status line updates while waiting
+	noticeWait    = time.Second      // wait this long for each deletion's notice, then go on
+	maxBehind     = 25               // more unconfirmed deletions than this: pause until the phone catches up
+	resumeBelow   = 5                // ... to this many
+	lostAfter     = 10 * time.Minute // a notice that hasn't come by then won't: that deletion stays unconfirmed
+	silenceStop   = 5 * time.Minute  // no notice at all for this long, with deletions unconfirmed: stop
+	firstNotice   = 30 * time.Second // no notice for the first deletion by then: the phone doesn't send them
+	finishWait    = 30 * time.Second // at the end, how long to wait for notices still on their way
+	noticeTick    = time.Second      // how often the status line updates while waiting
+	reconcileWait = 3 * time.Second  // while paused with >maxBehind unconfirmed, wait this long before checking StillThere
 )
 
 type pacing struct {
@@ -32,6 +34,7 @@ type pacing struct {
 	firstNotice     time.Duration
 	finishWait      time.Duration
 	noticeTick      time.Duration
+	reconcileWait   time.Duration
 	checkedPace     time.Duration
 	slowReadBack    time.Duration
 	cooldown        time.Duration
@@ -51,6 +54,7 @@ func defaultPacing(fast bool) pacing {
 			firstNotice:     50 * time.Millisecond,
 			finishWait:      100 * time.Millisecond,
 			noticeTick:      5 * time.Millisecond,
+			reconcileWait:   30 * time.Millisecond,
 			checkedPace:     time.Millisecond,
 			slowReadBack:    20 * time.Millisecond,
 			cooldown:        time.Millisecond,
@@ -68,6 +72,7 @@ func defaultPacing(fast bool) pacing {
 		firstNotice:     firstNotice,
 		finishWait:      finishWait,
 		noticeTick:      noticeTick,
+		reconcileWait:   reconcileWait,
 		checkedPace:     checkedPace,
 		slowReadBack:    slowReadBack,
 		cooldown:        cooldown,
@@ -79,8 +84,10 @@ func defaultPacing(fast bool) pacing {
 
 // pending is a deletion the phone accepted but hasn't confirmed yet.
 type pending struct {
-	sent time.Time
-	info map[string]any
+	sent    time.Time
+	cand    Candidate
+	info    map[string]any
+	retried bool
 }
 
 type pacer struct {
@@ -147,6 +154,22 @@ func (p *pacer) expire() []pending {
 // has come for silenceStop since we began waiting for them.
 func (p *pacer) silent() bool {
 	return len(p.outstanding) > 0 && !p.waitingSince.IsZero() && time.Since(p.waitingSince) >= p.cfg.silenceStop
+}
+
+// oldestIDs returns outstanding deletion IDs sorted oldest-sent first.
+func (p *pacer) oldestIDs() []string {
+	ids := make([]string, 0, len(p.outstanding))
+	for id := range p.outstanding {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := p.outstanding[ids[i]].sent, p.outstanding[ids[j]].sent
+		if !a.Equal(b) {
+			return a.Before(b)
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
 }
 
 // take handles the notices that have arrived and returns how many deletions they confirm.

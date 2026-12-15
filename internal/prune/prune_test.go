@@ -36,6 +36,7 @@ func TestMain(m *testing.M) {
 	slowReadBack, cooldown, checkedPace = 20*time.Millisecond, time.Millisecond, time.Millisecond
 	noticeWait, firstNotice, finishWait, noticeTick = 50*time.Millisecond, 50*time.Millisecond, 200*time.Millisecond, 5*time.Millisecond
 	lostAfter, silenceStop, maxBehind, resumeBelow = time.Second, 300*time.Millisecond, 5, 1
+	reconcileWait = 30 * time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -376,6 +377,7 @@ func TestPausesWhenThePhoneFallsBehind(t *testing.T) {
 func TestStopsWhenTheNoticesStop(t *testing.T) {
 	phone := manyVideos(30)
 	phone.NoticesUntil = 4
+	phone.SilentReads = 1 << 30 // phone stopped both pushing notices and answering read-backs
 	inv := scanned(t, phone)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
 	if !errors.Is(err, ErrStopped) || res.Confirmed != 4 || res.Deleted != 4+maxBehind+1 {
@@ -483,6 +485,7 @@ func TestSilenceStopWorksWithProductionRatios(t *testing.T) {
 
 	phone := manyVideos(30)
 	phone.NoticesUntil = 4
+	phone.SilentReads = 1 << 30 // phone stopped both pushing notices and answering read-backs
 	inv := scanned(t, phone)
 	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
 	if !errors.Is(err, ErrStopped) || res.Confirmed != 4 {
@@ -1357,5 +1360,93 @@ func TestResultDeletedKindsPartialRun(t *testing.T) {
 	}
 	if res.DeletedKinds != "1 video, 1 photo" {
 		t.Fatalf("DeletedKinds = %q; want %q", res.DeletedKinds, "1 video, 1 photo")
+	}
+}
+
+// When Android's screen locks, Google Messages keeps accepting DeleteMessage and answering
+// FetchMessages (StillThere) while suppressing MESSAGE_DELETED push notices. Apply must
+// verify those unconfirmed deletions via StillThere and finish all 30 without stalling.
+func TestLockedScreenStoppedNoticesContinuesViaReadBack(t *testing.T) {
+	phone := manyVideos(30)
+	phone.NoticesUntil = 4
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if err != nil {
+		t.Fatalf("Apply failed instead of reconciling via StillThere: err=%v res=%+v", err, res)
+	}
+	if res.Deleted != 30 || res.Confirmed != 30 || res.Unconfirmed != 0 || res.Failed != 0 {
+		t.Fatalf("got res=%+v; want 30 deleted, 30 confirmed, 0 unconfirmed, 0 failed", res)
+	}
+	if left := Select(inv, DefaultFilters()); len(left) != 0 {
+		t.Fatalf("%d candidates left in inventory", len(left))
+	}
+	if ev := journalEvents(t, res.Journal); ev["confirmed_readback"] == 0 {
+		t.Fatalf("expected confirmed_readback events in journal, got %v", ev)
+	}
+}
+
+// dropOnceSource drops DeleteMessage (returning nil without deleting or emitting a notice)
+// on the first attempt for messages in dropIDs, then deletes normally on retry (simulating
+// a phone that dropped requests while sleeping and succeeds once unlocked).
+type dropOnceSource struct {
+	*gm.Fake
+	dropIDs map[string]bool
+	dropped map[string]bool
+}
+
+func (d *dropOnceSource) DeleteMessage(ctx context.Context, msg gm.Message) error {
+	if d.dropIDs[msg.ID] && !d.dropped[msg.ID] {
+		d.dropped[msg.ID] = true
+		return nil
+	}
+	return d.Fake.DeleteMessage(ctx, msg)
+}
+
+func TestLockedScreenDroppedDeletesRetriesAndRecovers(t *testing.T) {
+	phone := manyVideos(12)
+	dropIDs := map[string]bool{}
+	for i := 4; i < 10; i++ {
+		dropIDs[fmt.Sprintf("m%03d", i)] = true
+	}
+	inv := scanned(t, phone)
+	opts := applyOpts(t, phone, inv)
+	opts.Source = &dropOnceSource{Fake: phone, dropIDs: dropIDs, dropped: map[string]bool{}}
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), opts)
+	if err != nil {
+		t.Fatalf("Apply should retry dropped deletes and recover; err=%v res=%+v", err, res)
+	}
+	if res.Deleted != 12 || res.Confirmed != 12 || res.Unconfirmed != 0 {
+		t.Fatalf("got res=%+v; want 12 deleted, 12 confirmed, 0 unconfirmed", res)
+	}
+	if ev := journalEvents(t, res.Journal); ev["retried_delete"] != 6 {
+		t.Fatalf("expected 6 retried_delete events, got %v", ev)
+	}
+	after := scanned(t, phone)
+	if left := Select(after, DefaultFilters()); len(left) != 0 {
+		t.Fatalf("%d messages still on phone after recovery: %v", len(left), ids(left))
+	}
+}
+
+// If a sleeping phone keeps accepting DeleteMessage without removing messages even after retry,
+// Apply stops safely and restores every still-present item back into inventory.json so nothing
+// disappears from the scan list.
+func TestLockedScreenPersistentIgnoredDeletesRestoresInventory(t *testing.T) {
+	phone := manyVideos(30)
+	phone.NoticesUntil = 4
+	phone.IgnoreDeletesAfter = 4
+	inv := scanned(t, phone)
+	res, err := Apply(context.Background(), Select(inv, DefaultFilters()), applyOpts(t, phone, inv))
+	if !errors.Is(err, ErrStopped) {
+		t.Fatalf("want ErrStopped when phone ignores deletes, got err=%v res=%+v", err, res)
+	}
+	if res.Deleted != 4 || res.Confirmed != 4 || res.Unconfirmed != 0 {
+		t.Fatalf("want 4 deleted/confirmed after restoring ignored items, got res=%+v", res)
+	}
+	left := Select(inv, DefaultFilters())
+	if len(left) != 26 {
+		t.Fatalf("expected all 26 undeleted messages restored to inventory, got %d", len(left))
+	}
+	if ev := journalEvents(t, res.Journal); ev["restored_unconfirmed"] != maxBehind+1 {
+		t.Fatalf("expected %d restored_unconfirmed events, got %v", maxBehind+1, ev)
 	}
 }

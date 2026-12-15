@@ -507,6 +507,7 @@ func (a *app) stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.job != nil && a.job.Running {
+		a.job.Line = "Stopping…"
 		a.job.cancel()
 	}
 }
